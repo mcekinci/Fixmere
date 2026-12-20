@@ -1,0 +1,45 @@
+Waymark 0.9.9.2 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- The PE Builder is now part of Waymark: open Home > Waymark PE. There is
+  no separate PE Builder ZIP. It finds WayNet driver packs next to a
+  portable Waymark, and Choose folder... adds a pack from anywhere.
+- WayFix has 25 new repairs for network, Windows, Store apps, startup,
+  devices and privacy settings, each checked first and shown for review.
+  Undo now works for 30 days, also after a restart, and History lists
+  every change. System File Repair runs DISM and SFC with a plain
+  summary, also from Waymark PE.
+- In Waymark PE, WayFix repairs the installed Windows' registry instead
+  of Waymark PE's own.
+- Home shows a Findings card: what WayLog, Drive Health, WDIAG, WayBSOD
+  and WayFix found on this PC, with one job report to copy or save.
+- WDIAG shows a one-line verdict per area, compared with the previous
+  run, a graph of temperature, clock and power during Burn-in, the
+  Windows Memory Diagnostic result and a guided before-and-after
+  Thermal check for paste work.
+- WayRemove lists Store apps in their own tab and removes them for this
+  account.
+- WaySense uses family colours, folding device sections and up to three
+  timeline series.
+- WayNet asks where to save a new driver pack: on the USB stick next to
+  Waymark, or on this PC. Waymark checks for updates every time it
+  starts, and settings are kept in %LOCALAPPDATA%\Waymark\settings.ini
+  instead of the registry.
+- WaySense reads motherboard temperatures and fans from supported
+  Nuvoton and ITE chips, and DDR5 memory temperatures, through PawnIO.
+- The PE Builder writes the USB stick itself, only to the stick you
+  confirmed, and the stick starts on both UEFI and older BIOS PCs. It
+  stops if the stick or the card in a card reader is changed.
+- 0.9.9.1 and 0.9.9.2 also carry the fixes from a full review of 0.9.9: safer
+  WayFix repairs and Undo, Findings cleanup that leaves other files
+  alone, a complete job report, and WDIAG, WayNet and layout fixes.
+- 0.9.9.2 polishes the screens: WayFix explains each item in full and
+  has a clearer History list, Home shows whole findings in a narrow
+  window, the WDIAG graph tells its lines apart in High Contrast, and
+  Setup says plainly what removing settings forgets.

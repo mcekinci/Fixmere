@@ -1,0 +1,4 @@
+#pragma once
+#define FIXMERE_VERSION_TEXT L"0.9.9.6"
+#define FIXMERE_FILE_VERSION 0,9,9,6
+#define FIXMERE_VERSION_ASCII "0.9.9.6"

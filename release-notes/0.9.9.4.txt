@@ -1,0 +1,62 @@
+Waymark 0.9.9.4 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- Offline Windows that were not shut down cleanly: the Offline Registry
+  Viewer, Account Recovery, Product Keys, WayBSOD and Windows Recovery
+  now read their registry. Waymark copies the hive's log files with its
+  private copy and lets Windows replay them; the original stays unchanged.
+- Waymark PE: tools now find their own working folder. Before, the
+  Offline Registry Viewer, reports and settings failed inside PE
+  because Windows PE does not set LOCALAPPDATA.
+- Windows Recovery in Waymark PE: Choose now lists the EFI system
+  partition of the Windows being repaired even when it has no drive
+  letter, and gives it one, so Repair UEFI boot files can be used.
+- Windows Recovery no longer refuses Windows 10 and 11 servicing
+  repairs: their file versions were read as 6.2. WayBSOD shows the right
+  Windows version too.
+- WayDisk: Grow waits for the restored volume before resizing it, and
+  no longer reports a grown NTFS volume as unverified.
+- WayLog gives each finding ordered "What to try" steps with the reason,
+  chosen from the evidence. It names a likely drive when Windows did not
+  record one, or says so.
+- Home counts blue screens and unexpected restarts the way WayLog does,
+  and its menu opens the System overview. Desktop Information is removed.
+- WayMon: Crash history lists the programs that crashed or hung this
+  week; a status legend explains the Status column.
+- WayNet checks its driver packs faster by reusing earlier checks while
+  the files are unchanged; installs still check everything in full.
+- WayRemove: a User apps / System apps switch on Programs and Store apps
+  replaces "Show system components". Leftover scans now also find the
+  install folder of programs that record none (offered, not ticked),
+  and offer the program's Start Menu folder and a folder of the same
+  name in Documents (never ticked: it may hold your own files).
+- WayRemove Batch remove: tick programs and Store apps together, then
+  remove them in one run. Quiet uninstallers run first (MSI programs
+  now always count as quiet); programs without one open their own
+  uninstaller one after another. A restore point is offered first.
+  Often-unwanted software (antivirus trials, bundled extras,
+  preinstalled games and promo apps) is marked, and Tick suggested
+  ticks it for review; nothing is ticked on its own. An Often unwanted
+  view next to User apps / System apps lists only that software.
+- WayRemove detection is smarter and works offline. "Often unwanted"
+  now also covers an antivirus that Windows Security reports as off,
+  expired or out of date, and broken entries whose uninstaller and
+  folder are gone (left to Forced removal). A second, softer level,
+  "Worth a look", marks trials, software that came with the PC and
+  was never opened, programs not opened for over a year, and extra
+  Office languages; it is never ticked automatically. Details show
+  when a program was last opened and whether it came with the PC.
+- WayRemove removes Store apps on PCs where the account has a single
+  administrator token (UAC turned off, the built-in Administrator).
+- Windows Recovery's boot code repair (Bootsect) and MBR to GPT now
+  work on disks that report no serial number, such as virtual disks and
+  many USB and SD adapters. Such a disk is matched by its number, size
+  and MBR signature, and the review says so.
+- About shows the author and links to the project page and issues, and
+  never shows the Windows user name.

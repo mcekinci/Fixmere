@@ -1,0 +1,6 @@
+Fixmere 0.9.9.6
+
+- The suite and tools have new names. Existing installations can move to Fixmere through the update channel.
+- Windows Recovery wraps longer guidance, including the steps to free a drive letter in PE.
+- Recovery Hub can start tools when Local AppData is missing from its environment.
+- Disk supports keyboard and wheel navigation in Clone and starts Save report in Documents without a session Desktop.

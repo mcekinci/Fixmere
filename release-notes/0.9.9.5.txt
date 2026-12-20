@@ -1,0 +1,181 @@
+Waymark 0.9.9.5 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- Waymark PE Builder: if Waymark cannot tell which disk holds Windows,
+  the builder, the Windows media or the work folder, no USB stick is
+  offered, so a disk in use can never be picked by mistake. A failed
+  final write to the stick is now reported, and a stick that was
+  already erased when a build stopped or was closed says so.
+- Windows Recovery in Waymark PE: boot repairs no longer save their
+  backups to the temporary X: drive, which is lost at restart. Choose
+  a report folder on a USB stick or another disk.
+- Portable updates: if an update is stopped part-way (power loss or a
+  closed process), the next update first puts the original files back.
+- WayRemove: when Windows keeps a restore point from the last 24 hours
+  instead of making a new one, WayRemove shows its time and asks before
+  running the uninstallers.
+- Setup no longer deletes look-alike files in a folder it then refuses.
+  Uninstall and "Remove from this PC" say when settings could not be
+  deleted, and a stuck Apps & features entry gets a step that works.
+- Offline registry: the Registry Viewer says when a registry log could
+  not be copied, and stale private hive copies from a closed tool are
+  cleaned up. If the viewer runs out of space while copying a hive,
+  it shows how much space the copy needs and what to close.
+- Release checks: every release now also runs the unit tests, the
+  Python release tests and the updater test with throwaway keys, and
+  builds the published source on its own. The build receipt records
+  the compiler, Windows SDK, Python, seed, source hash and update key
+  hash. Release notes ship in the published source.
+- Contributors can build the public edition without the update key
+  (release.ps1 -LocalTest). Those downloads are marked local-test and
+  cannot be scanned, uploaded or offered as updates.
+- Offline Account Recovery: the selected account now shows its last
+  sign-in, when its password was set, failed sign-ins and password
+  settings, and whether it is a Microsoft account or a local one. A new
+  Sign-in help button explains what to do for a Microsoft account, a
+  PIN or Windows Hello, a domain account or a BitLocker-locked disk.
+  Failed reads and unreadable accounts are reported separately from an
+  empty account list. If the registry log files cannot be copied, the
+  accounts are shown read-only and no change can be made.
+- Waymark PE Builder: on PCs where new folders belong to the user and
+  not to Administrators, the builder refused its own work folder and
+  every build failed. It now hands the folder it creates to
+  Administrators, and never leaves a refused folder behind.
+- Windows Recovery no longer reports "No boot entry starts this
+  Windows" on BIOS PCs where Windows and its boot files share one
+  partition.
+- Windows Recovery: when MBR2GPT finishes without printing anything,
+  the output and the report now show the newest lines of its own logs,
+  so a failed check or conversion says why.
+- Windows Recovery: "Open output" and "Open report" now work in Waymark
+  PE, which has no program set for text files; they fall back to
+  Notepad.
+- A tool that finishes without printing anything now says so, instead
+  of "Waiting for tool output...".
+- Waymark PE: "Change...", "Choose..." and "Another location..." in
+  Windows Recovery, Account Recovery and the Registry Viewer opened an
+  empty folder list, because Windows PE has no working folder dialog.
+  They now offer a menu of each ready drive and its Windows folder; you
+  can still type any path in the box.
+- Windows Recovery: the system partition "Choose..." menu no longer
+  offers the Waymark PE CD drive.
+- Windows Recovery: a boot repair after a failed MBR2GPT run no longer
+  stops with "The boot files could not be backed up". MBR2GPT can leave
+  the disk's boot store locked; Waymark now releases it first.
+- Windows Recovery: when MBR2GPT stops on a boot entry it cannot read,
+  the output suggests repairing the BIOS boot files first. In testing,
+  the check and the conversion then succeeded.
+- Reading an offline Windows (Windows Recovery, Account Recovery,
+  product keys, the registry viewer) no longer leaves a Waymark-Hive
+  folder behind in %LOCALAPPDATA%\Waymark. Windows writes extra log
+  files next to the private registry copy; Waymark now removes them,
+  and clears folders an earlier version left behind.
+- WayRemove: the third view is now called "Flagged for review". It shows
+  both "Often unwanted" and "Worth a look" programs; Tick suggested still
+  ticks only the often-unwanted ones.
+- WayRemove no longer says a program was "never opened". It says there
+  are no recorded launches in the Start and Explorer history, because
+  that history can be cleared and some programs start another way.
+- WayNet: a pack checked at an earlier launch and unchanged since shows
+  "Verified earlier". More > Check pack fully checks every file again.
+  Installing a driver always checks the files in full, as before.
+- README: the Updates section now describes the in-app Download and
+  install, and the check at each start.
+- WayRemove: an antivirus that Windows Security reports as off or
+  expired is still flagged "Often unwanted", but Tick suggested no longer
+  ticks it. Check what protects the PC before removing it.
+- Home: System overview in the ... menu opens again. The menu item
+  shared an id with the ... button, so choosing it reopened the menu.
+- WayBSOD: a crash saved as both a small dump and MEMORY.DMP is counted
+  once, and its driver list comes from the small dump.
+- WayBSOD: newer Windows writes full driver paths in dumps. WayBSOD now
+  reads the file name, so drivers show their publisher and the Windows
+  kernel and hardware error reporter are no longer named as the cause.
+- WayBSOD: 0x80 NMI_HARDWARE_FAILURE is explained, with what to try.
+- WayBSOD: the On the stack column shows in High Contrast too.
+- WayRemove: on a normal administrator account (UAC on), Store apps
+  and per-user programs are removed again. Windows refused the
+  standard-user rights WayRemove passed on (error 267); it now uses the
+  signed-in account's own rights.
+- WayRemove: when Waymark runs with another administrator's password,
+  per-user programs are refused before anything starts, as Store apps
+  already were. The result of a removal no longer disappears when the
+  Store list refreshes.
+- WayFix: Undo of Proxy Reset puts the proxy back. A setting Windows
+  recreated on its own is left as it is and no longer stops the rest
+  of the Undo.
+- WayFix: Store App Re-register says when apps were skipped because
+  they were open, and to close them and run it again.
+- WayRemove: an uninstaller in a Windows folder (System32) no longer
+  gets the "folder may be writable" warning on normal UAC PCs. History
+  lists cleanups by date and time.
+- WayStart: Explorer's hidden desktop.ini is no longer listed as a
+  startup item. Messages read as sentences, and Undo history names the
+  item each change was made to.
+- WayPrivacy: when Undo keeps a setting changed after Apply, it names
+  the setting as shown in the window.
+- WayFile: Profile backup puts each profile in its own folder in the
+  destination. The status line clears when a drive is reconnected. The
+  production report leaves out an empty Chipset line.
+
+- WayBSOD keeps separate small dumps for rapid successive crashes with
+  the same stop code, and combines a larger dump with a small dump
+  only when the match is clear.
+- WayBSOD explains that you must start the selected offline Windows
+  installation to verify paging.
+- Window Identifier shows the enclosing window for a child control.
+- Map Network Drive makes mapped drives visible in Explorer and explains
+  network errors in plain language. It says when a drive may still
+  need to be disconnected in Explorer.
+- WayFix gives a clearer hint when Home opens a display preset. The
+  display setting now reverts after 15 seconds unless you choose Keep.
+- Home and several tools leave room for the taskbar at 200% scaling.
+- WayRemove keeps list rows readable at larger display sizes.
+- The portable launcher explains what to do when its unpacked cache
+  cannot be used.
+- WayLate no longer closes unexpectedly when you start a second run.
+- WayLate labels System as PID 4. WayMon says when a process selected
+  in WayLate has already ended.
+- WayDisk refreshes the disk and image lists after Done. Its confirmation
+  shows the warning when a previous write left the disk incomplete.
+  Saved capture reports explain failures and include live-source details.
+- WayDisk can capture or clone the running Windows disk when Windows
+  holds the EFI partition open. It requires matching EFI reads and
+  keeps the original EFI data when resuming a capture that saved it.
+- WayDisk confirmation questions remain visible at high DPI, and the
+  verification result stays visible after the image list refreshes.
+- WayDisk shows only the ticked partitions as replaced after a
+  partition-only restore. A fixed disk capture ends with Done.
+- Windows Recovery lists matching boot partitions on the same disk
+  first and labels EFI partitions on another disk. Its window fits
+  within the monitor work area when the display scale changes.
+
+- Waymark PE Builder fixes a bug in published 0.9.9.4. One click on
+  Build ISO started and then cancelled the build. One click now starts
+  the build once.
+- WayNet finds nested network driver packages in Waymark PE. Add drivers
+  and WayDisk's Add folder let you choose a drive and type a subfolder.
+- Map Network Drive asks once when you click Disconnect.
+- WayDisk scrolls long disk lists, shows RAW disks and previews the
+  image's partition style. It blocks a restore to the disk holding the
+  image. With FAT32 last, the preview explains why Grow cannot extend
+  it. The saved report includes the full restore result.
+- Windows Recovery can read an EFI boot store without assigning a
+  drive letter and identifies boot stores on another disk.
+- All tools search finds Waymark PE Builder and Windows Recovery.
+
+- WayNet reuses its earlier import of the same driver package when the
+  folder and files are unchanged. Before making a new copy, it checks
+  free space on the import drive and explains what to do if it is full.
+  A typed path that does not exist says the folder was not found.
+- WayDisk says when the folder you add contains no Waymark images.
+- Windows Recovery says when another disk's boot store starts the
+  selected Windows and names the disk the computer must start from.
+  In PE, if G: through W: are all in use, it explains how to free a
+  letter or enter the partition path.

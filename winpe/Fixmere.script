@@ -1,0 +1,26 @@
+﻿[Main]
+Title=Fixmere Recovery
+Description=Native x64 recovery launcher, offline recovery tools and signed network packages.
+Author=Fixmere
+Version=0.8.6
+Level=5
+Selected=True
+Mandatory=False
+
+[Process]
+If,Not,%SourceArch%,Equal,x64,Halt,"This Fixmere PE payload requires an x64 Windows source."
+If,Not,ExistFile,"%BaseDir%\Custom\Fixmere\FixmerePE.exe",Halt,"Fixmere PE payload is missing."
+DirCopy,"%BaseDir%\Custom\Fixmere","%TargetPrograms%"
+RequireFileEx,AppendList,\Windows\System32\drvload.exe
+RequireFileEx,AppendList,\Windows\System32\wpeutil.exe
+RequireFileEx,AppendList,\Windows\System32\bcdboot.exe
+RequireFileEx,AppendList,\Windows\System32\sfc.exe
+RequireFileEx,AppendList,\Windows\System32\sfc.dll
+RequireFileEx,AppendList,\Windows\System32\sfc_os.dll
+RequireFileEx,AppendList,\Windows\System32\opengl32.dll
+RequireFileEx,AppendList,\Windows\System32\glu32.dll
+RequireFileEx,ExtractList
+AddShortcut,Desktop,"","Fixmere Recovery","%PEPrograms%\Fixmere\FixmerePE.exe","","%PEPrograms%\Fixmere"
+AddShortcut,StartMenu,"Fixmere","Fixmere Recovery","%PEPrograms%\Fixmere\FixmerePE.exe","","%PEPrograms%\Fixmere"
+AddShortcut,StartMenu,"Fixmere","Fixmere Files","%PEPrograms%\Fixmere\Apps\Files\X64\FixmereFiles.exe","","%PEPrograms%\Fixmere\Apps\Files\X64"
+AddAutoRun,PostShell,NoWait,"Opening Fixmere Recovery...","%PEPrograms%\Fixmere\FixmerePE.exe"

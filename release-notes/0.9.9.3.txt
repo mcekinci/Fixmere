@@ -1,0 +1,29 @@
+Waymark 0.9.9.3 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- Waymark can update itself: Home finds a newer release, shows what is
+  new and, after you choose Download and install, downloads the same
+  distribution you use, checks its signature and checksum, and restarts.
+  The standalone File Manager checks from More > Help. Waymark PE opens
+  the release page instead. SHA256SUMS.txt.sig is the new signature.
+- WayLog opens on findings: what is wrong and what to try, with the
+  raw System and App events under All events. It names a disconnected
+  drive (model, bus, size, last 4 characters of the serial) from what
+  Windows recorded, and shows clean wording instead of raw event text.
+- WayBSOD keeps separate crashes apart, looks in every dump location,
+  explains missing or damaged dumps, warns when crash dumps are off and
+  opens the new WayFix Crash Dump Setup (small dumps, with Undo).
+- Drive Health lists the drives seen on this PC and shows changes since
+  the last visit (wear, spare, media errors, hours, temperature). The
+  readings stay in %LOCALAPPDATA%\Waymark; Clear history removes them.
+- WayNet can keep a shared driver pack in C:\Waymark\WayNet when the
+  technician chooses it, shows sizes in GB, hides revealed adapters
+  again and no longer leaves a gap after Dismiss.
+- WaySense has graph presets; WayLate has Unpin and Jump to worst spike;
+  WayMon fits small windows and explains its status letters.

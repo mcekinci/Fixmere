@@ -1,0 +1,146 @@
+#include "publisher_identity.hpp"
+#include "build_version.hpp"
+#include <windows.h>
+#ifdef FIXMERE_PE_STARTER
+STRINGTABLE
+BEGIN
+ 4901 "pe"
+END
+#endif
+#ifndef FIXMERE_APP_NAME
+#define FIXMERE_APP_NAME "Fixmere"
+#endif
+#ifndef FIXMERE_APP_ICON
+#define FIXMERE_APP_ICON "icons/fixmere.ico"
+#endif
+1 ICON FIXMERE_APP_ICON
+// FIXMERE_ICON_GALLERY embeds every icon (Home, PE Hub); other programs pass FIXMERE_ICON_<id> for the few they draw.
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_101)
+101 ICON "icons/fixmere.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_102)
+102 ICON "icons/files.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_104)
+104 ICON "icons/toolkit.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_105)
+105 ICON "icons/support.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_106)
+106 ICON "icons/network.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_107)
+107 ICON "icons/image.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_108)
+108 ICON "icons/windows.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_109)
+109 ICON "icons/recovery.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_110)
+110 ICON "icons/hardware.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_111)
+111 ICON "icons/crash.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_112)
+112 ICON "icons/configure.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_113)
+113 ICON "icons/startup.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_114)
+114 ICON "icons/analyzer.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_115)
+115 ICON "icons/cleaner.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_116)
+116 ICON "icons/search.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_117)
+117 ICON "icons/profile.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_118)
+118 ICON "icons/shadow.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_119)
+119 ICON "icons/streams.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_120)
+120 ICON "icons/computer.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_121)
+121 ICON "icons/winpe.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_122)
+122 ICON "icons/fixes.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_123)
+123 ICON "icons/events.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_124)
+124 ICON "icons/health.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_125)
+125 ICON "icons/keys.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_126)
+126 ICON "icons/netdrive.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_127)
+127 ICON "icons/identify.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_128)
+128 ICON "icons/pixels.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_129)
+129 ICON "icons/keyboard.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_130)
+130 ICON "icons/registry.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_131)
+131 ICON "icons/partitions.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_132)
+132 ICON "icons/sensors.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_133)
+133 ICON "icons/verify.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_134)
+134 ICON "icons/clone.ico"
+135 ICON "icons/privacy.ico"
+#endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_136)
+136 ICON "icons/latency.ico"
+#endif
+
+1 VERSIONINFO
+ FILEVERSION FIXMERE_FILE_VERSION
+ PRODUCTVERSION FIXMERE_FILE_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904b0"
+  BEGIN
+   VALUE "CompanyName", FIXMERE_PUBLISHER_TEXT L"\0"
+   VALUE "FileDescription", FIXMERE_APP_NAME "\0"
+   VALUE "FileVersion", FIXMERE_VERSION_TEXT L"\0"
+   VALUE "ProductVersion", FIXMERE_VERSION_TEXT L"\0"
+   VALUE "ProductName", "Fixmere\0"
+   VALUE "InternalName", "Fixmere\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END

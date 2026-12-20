@@ -1,0 +1,31 @@
+Waymark 0.9.7.8 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- WayLog (formerly Event Log) explains events in plain language. A
+  findings strip links related events into one likely cause, such as a
+  drive lost while Windows was writing to it. Repeated events fold into
+  one row, and each event has a detail card with what it means, what to
+  try and buttons that open the right tool.
+- One built-in knowledge base explains common event IDs, stop codes and
+  error codes in WayLog, WayBSOD, WayFix, WDIAG, WayLate and Drive
+  Health. It works offline and in Waymark PE. Tools open each other on
+  the exact item, for example WayLog to Drive Health for a volume.
+- WayDisk lets only one window write to a disk at a time, checks NTFS
+  before Grow and shows the resulting layout after a clone or restore.
+  Boot repairs publish a BCD edit only when every step succeeds, and
+  Bootsect checks it still has the reviewed volume before it starts.
+- Waymark still asks for administrator access once, at start. Every
+  tool it starts is checked against the hashes it ships with first.
+  Setup checks every installed file against those hashes after copying.
+- WayMon has clearer columns, a memory bar scaled to the PC's RAM and
+  short status chips. Dropdown lists use the Waymark style.
+- Exported reports hide more personal data: computer names, profile
+  paths and full serial numbers unless you ask for them. WayNet keeps a
+  rollback record before it changes an adapter. Home's update panel is
+  clearer and retries an offline check.

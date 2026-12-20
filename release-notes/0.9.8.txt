@@ -1,0 +1,29 @@
+Waymark 0.9.8 for Windows
+
+- This is the public edition. Free and open source (MIT); third-party
+  components under their own licences, see THIRD-PARTY-NOTICES.txt.
+- Public beta. Try Waymark on a test PC first, and keep a backup
+  before you capture, restore or clone a disk, or repair boot files.
+  Report problems and ideas at https://github.com/mcekinci/Waymark/issues.
+- The programs are not code-signed yet, so Windows SmartScreen may warn
+  on first start. Check each download against SHA256SUMS.txt.
+- New one-click PE Builder (WaymarkPEBuilder.exe in the PE Builder
+  ZIP). Accept one administrator prompt, then save an ISO or make a USB
+  stick. It builds from this PC's Windows recovery image or from Windows
+  installation media you select, with no Windows ADK or Python needed.
+  It can add network drivers and PawnIO temperatures. Before it erases a
+  USB stick it names the exact disk and checks it again right before
+  writing. The ISO starts with Secure Boot (UEFI) and on BIOS PCs.
+- WayStart shows only the startup items a technician can act on.
+- WayNet keeps going past a damaged driver package, needs less free
+  space for the driver pack and fills the window.
+- WayLog uses a two-pane layout with findings cards and no filler text.
+- WaySense groups sensors by device and shows one row per processor
+  core.
+- Setup --quiet reinstalls into the folder Waymark is already installed
+  in. The script PE builder reports a missing output drive, finds the
+  portable Waymark-Data driver pack and says when a driver folder adds
+  no drivers.
+- The whole release now builds from the public source plus one small,
+  hash-pinned download of third-party files (the public seed), without
+  any earlier Waymark release.

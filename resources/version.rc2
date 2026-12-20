@@ -1,0 +1,36 @@
+#include "publisher_identity.hpp"
+// Version information for Fixmere Setup and its uninstaller (file properties, and the name the UAC prompt shows).
+// Keep the numbers equal to FIXMERE_VERSION_TEXT in build_version.hpp; tools\release\release.ps1 compares them.
+#include <winver.h>
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,9,9,6
+ PRODUCTVERSION 0,9,9,6
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", FIXMERE_PUBLISHER_TEXT
+#ifdef FIXMERE_SETUP
+   VALUE "FileDescription", "Fixmere Setup"
+   VALUE "OriginalFilename", "Fixmere-Setup.exe"
+#else
+   VALUE "FileDescription", "Uninstall Fixmere"
+   VALUE "OriginalFilename", "Uninstall Fixmere.exe"
+#endif
+   VALUE "FileVersion", "0.9.9.6"
+   VALUE "ProductName", "Fixmere"
+   VALUE "ProductVersion", "0.9.9.6"
+   VALUE "LegalCopyright", FIXMERE_PUBLISHER_TEXT
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
