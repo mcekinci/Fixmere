@@ -30,13 +30,14 @@ int main(){
  Window w;CHECK(w.create(hooks,environment));w.refresh();drain(w);const auto list=w.control(Entries);
  // 2 entries in one group plus one line for the location that could not be read (the deliberate change from the old flat list)
  CHECK(w.controller().visibleCount()==2&&ListView_GetItemCount(list)==3&&ListView_GetGroupCount(list)==2);CHECK(groupHeader(list,1).find(L"could not be read")!=std::wstring::npos);CHECK(w.bannerTone()==2&&w.bannerText().find(L"Could not read Machine Run64")!=std::wstring::npos);
+ CHECK(value(w.control(Banner))==w.bannerText()); // for screen readers
+ {auto partly=data;partly.sources[1].state=State::Partial;Hooks h;h.inventory=[&](const std::shared_ptr<Operation>&){return partly;};Window p;CHECK(p.create(h));p.refresh();drain(p);CHECK(p.bannerText().find(L"Could not read part of Machine Run64")!=std::wstring::npos&&value(p.control(Banner))==p.bannerText());SendMessageW(p.hwnd(),WM_CLOSE,0,0);}
  ListView_SetItemState(list,0,LVIS_SELECTED,LVIS_SELECTED);CHECK(IsWindowEnabled(w.control(Toggle))&&value(w.control(Toggle))==L"Disable");CHECK(value(w.control(Details)).find(L"hidden")!=std::wstring::npos);
  CHECK(w.menuEnabled(Item::ShowValues)&&w.menuEnabled(Item::CopyDetails)&&!w.menuEnabled(Item::OpenLocation)&&!w.menuEnabled(Item::StartManual));w.run(Item::ShowValues);CHECK(value(w.control(Details)).find(L" tail")!=std::wstring::npos);w.run(Item::CopyDetails);CHECK(copies==1&&copied.find(L"after")!=std::wstring::npos&&copied.find(wchar_t(0))==std::wstring::npos);
  SendMessageW(w.control(Details),EM_SETSEL,0,4);SendMessageW(w.control(Details),WM_COPY,0,0);CHECK(copies==2&&copied==L"Same");SetWindowTextW(w.control(Filter),L"NOT FOUND");CHECK(ListView_GetItemCount(list)==0&&!IsWindowEnabled(w.control(Toggle)));SetWindowTextW(w.control(Filter),L"SAME NAME");CHECK(w.controller().visibleCount()==2);SetWindowTextW(w.control(Filter),L"");CHECK(ListView_GetItemCount(list)==3);
  click(w,Toggle);drain(w);CHECK(writes==1&&questions==1&&w.bannerTone()==1);
  // Add startup item: the window hands the dialog result to the add hook and reports the outcome
  CHECK(IsWindowEnabled(w.control(Add)));click(w,Add);drain(w);CHECK(dialogShown&&adds==1&&received.name==L"Brand new"&&received.program==L"C:/tool.exe"&&!received.allUsers&&w.bannerTone()==1);
- click(w,AddonsTab);CHECK(ListView_GetItemCount(list)==1&&!IsWindowEnabled(w.control(Toggle))&&!shown(w.control(Toggle))&&!shown(w.control(Add)));ListView_SetItemState(list,0,LVIS_SELECTED,LVIS_SELECTED);CHECK(value(w.control(Details)).find(L"Full addon detail")!=std::wstring::npos);
  click(w,UndoTab);ListView_SetItemState(list,0,LVIS_SELECTED,LVIS_SELECTED);CHECK(IsWindowEnabled(w.control(Undo))&&value(w.control(Toggle))==L"Recheck"&&value(w.control(Undo))==L"Restore");click(w,Undo);drain(w);CHECK(writes==2&&!IsWindowEnabled(w.control(Undo)));
  data.recovery[0].state=RecoveryState::Incomplete;data.recovery[0].resolveCopy=true;
  w.refresh();drain(w);ListView_SetItemState(list,0,LVIS_SELECTED,LVIS_SELECTED);
@@ -58,7 +59,7 @@ int main(){
   const int discord=rowNamed(view,L"Discord"),onedrive=rowNamed(view,L"Spotify");CHECK(discord>=0&&onedrive>=0&&rowNamed(view,L"OneDrive")>=0&&rowNamed(view,L"RtkAudUService")>=0&&rowNamed(view,L"SecurityHealth")>=0&&cellText(view,discord,3)==L"Disabled"&&cellText(view,onedrive,3)==L"Enabled"&&cellText(view,onedrive,1)==L"Spotify AB"&&cellText(view,onedrive,2).find(L"Spotify.exe")!=std::wstring::npos);
   ListView_SetItemState(view,discord,LVIS_SELECTED,LVIS_SELECTED);CHECK(value(g.control(Toggle))==L"Enable"&&IsWindowEnabled(g.control(Delete))&&GetPropW(g.control(Delete),L"FixmerePrimary")&&GetPropW(g.control(Delete),L"FixmereDanger"));
   ListView_SetItemState(view,onedrive,LVIS_SELECTED,LVIS_SELECTED);CHECK(value(g.control(Toggle))==L"Disable");CHECK(!IsWindowEnabled(g.control(Add))); // no add hook on this window
-  CHECK(GetPropW(g.control(LocationsTab),L"FixmereSelected")&&!GetPropW(g.control(LocationsTab),L"FixmerePrimary")&&!GetPropW(g.control(AddonsTab),L"FixmereSelected"));
+  CHECK(GetPropW(g.control(LocationsTab),L"FixmereSelected")&&!GetPropW(g.control(LocationsTab),L"FixmerePrimary")&&!GetPropW(g.control(UndoTab),L"FixmereSelected"));
   click(g,UndoTab);ListView_SetItemState(view,0,LVIS_SELECTED,LVIS_SELECTED);const auto undoKey=g.controller().selectedKey();
   click(g,SystemTab);CHECK(ListView_GetItemCount(view)==0&&shown(g.control(ShowWindows))&&g.bannerText()==L"3 Windows items hidden");
   CHECK(SendMessageW(g.control(ShowWindows),BM_GETCHECK,0,0)==BST_UNCHECKED&&GetPropW(g.control(ShowWindows),L"FixmereToggle"));

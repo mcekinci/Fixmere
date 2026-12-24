@@ -52,6 +52,9 @@ static void storeApps() {
     check(storeProgram(line, L"", L"", L"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", app), "a removable Store app is offered");
     check(app.store && app.name == L"Contoso.Notes" && app.publisher == L"Contoso Ltd" && !app.systemComponent && app.source == Source::HKCU, "names fall back to the package and certificate");
     check(app.quietUninstall == L"\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"Remove-AppxPackage -Package 'Contoso.Notes_2.1.0.0_x64__abc123'\"", "removal is Remove-AppxPackage for the package");
+    check(packageFamily(L"Contoso.Notes_1.2.0.0_x64__8wekyb3d8bbwe") == L"Contoso.Notes_8wekyb3d8bbwe" &&
+          packageFamily(L"Contoso.Notes_1.2.0.0_neutral_split.scale-100_8wekyb3d8bbwe") == L"Contoso.Notes_8wekyb3d8bbwe" &&
+          packageFamily(L"plain") == L"plain", "a package full name gives the family name Start uses");
     check(storeProgram(line, L" Notes ", L"Contoso", L"", app) && app.name == L"Notes" && app.publisher == L"Contoso" && app.quietUninstall.empty(), "display names win; no PowerShell, no command");
     line.framework = true;
     check(storeProgram(line, L"", L"", L"ps.exe", app) && app.systemComponent && hidden(app), "frameworks show only with system entries");

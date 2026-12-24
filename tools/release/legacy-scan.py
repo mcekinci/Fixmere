@@ -111,6 +111,9 @@ def require(condition):
         raise ValueError('unsupported PE structure')
 
 
+FUNC_INFO = (0x19930520, 0x19930521, 0x19930522)  # the first word of MSVC's x86 C++ exception records
+
+
 class Image:
     """Only accept file-backed, unambiguous mappings in conventional x86/x64 images."""
 
@@ -400,19 +403,54 @@ class Image:
     def relocated(self, addr, pos):
         target = self.word(pos) - self.base
         require(addr % 4 == 0 and self.map(target)[1].code() and not self.directory_overlap(target, 1))
+        return self.one_relocation(addr)
+
+    def handler_stub(self, addr, pos, stop):
+        # MSVC x86 C++ exception stub: mov eax, offset FuncInfo; jmp handler. Only bytes inside the relocated
+        # address count, and the address must lead to the compiler's FuncInfo record.
+        for field in range(max(pos-3, 1), pos+1):
+            if stop > field+4 or self.raw[field-1] != 0xb8 or self.raw[field+4] != 0xe9:
+                continue
+            start = addr - (pos-field)
+            jump = start + 9 + struct.unpack_from('<i', self.raw, field+5)[0]
+            try:
+                if (self.map(start-1, 10)[1].code() and self.map(jump)[1].code()
+                        and self.word(self.data(self.word(field) - self.base, 36)) in FUNC_INFO
+                        and self.one_relocation(start)):
+                    return True
+            except (ValueError, struct.error):
+                continue
+        return False
+
+    def unwind_pointer(self, addr, pos, stop):
+        # The same FuncInfo record: magic, state count, then the relocated address of its unwind map (8 bytes a state).
+        field = pos - addr % 4
+        start = addr - addr % 4
+        try:
+            if stop > field+4 or self.word(self.data(start-8, 36)) not in FUNC_INFO:
+                return False
+            states = self.word(field-4)
+            self.data(self.word(field) - self.base, 8*states)
+            return 0 < states < 65536 and self.one_relocation(start)
+        except (ValueError, struct.error):  # not this record: the caller still tries the other fields
+            return False
+
+    def one_relocation(self, addr):
+        return sum(found == addr for found in self.relocations()) == 1
+
+    def relocations(self):
+        # Where the linker stored 32-bit addresses (HIGHLOW base relocations), as RVAs.
         page_dir, size = self.dirs[5]
         start, section = self.map(page_dir, size)
         require(section.readonly() and not page_dir % 4)
         stop = start + size
-        hits = 0
         while start < stop:
             page, length = struct.unpack_from('<II', self.raw, start)
             require(not page % 4096 and length >= 8 and not length % 4 and start+length <= stop)
             for entry, in struct.iter_unpack('<H', self.raw[start+8:start+length]):
-                if entry >> 12 == 3 and page + (entry & 4095) == addr:
-                    hits += 1
+                if entry >> 12 == 3:
+                    yield page + (entry & 4095)
             start += length
-        return hits == 1
 
     def rich(self, pos):
         end = pos+1
@@ -445,8 +483,12 @@ class Image:
                 return
             self.check_names(addr)
             if not self.wide:
+                if s.readonly() and self.unwind_pointer(addr, pos, stop):
+                    return 'exception unwind-map address'
                 if s.readonly() and self.relocated(addr, pos):
                     return 'HIGHLOW code pointer'
+                if s.code() and self.handler_stub(addr, pos, stop):
+                    return 'exception-handler stub address'
                 return
             reason = None
             starts, handlers = set(), set()

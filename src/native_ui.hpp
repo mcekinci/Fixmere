@@ -11,6 +11,7 @@
 #undef max
 #endif
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <type_traits>
@@ -39,7 +40,8 @@ inline COLORREF tintSoft(){return tokenColor(RGB(247,249,251),COLOR_WINDOW);}   
 inline COLORREF tintFill(){return tokenColor(RGB(234,239,244),COLOR_BTNFACE);}  // tracks, markers
 inline COLORREF tintAccent(){return tokenColor(RGB(234,243,251),COLOR_BTNFACE);} // selected row, selected button
 inline COLORREF hairline(){return tokenColor(RGB(221,227,233),COLOR_WINDOWTEXT);}    // card edge, divider
-inline COLORREF rule(){return tokenColor(RGB(190,200,210),COLOR_WINDOWTEXT);}         // outline of an empty control
+inline COLORREF rule(){return tokenColor(RGB(190,200,210),COLOR_WINDOWTEXT);}         // quiet line: a connector, a step not reached yet
+inline COLORREF controlEdge(){return tokenColor(RGB(116,134,153),COLOR_WINDOWTEXT);}  // outline of a control that can be used: 3.7:1 on white, 3.4:1 on the ground
 inline COLORREF ruleStrong(){return tokenColor(RGB(150,165,180),COLOR_WINDOWTEXT);}   // tree lines, quiet icons
 inline void awareness(){using F=BOOL(WINAPI*)(HANDLE);auto f=(F)GetProcAddress(GetModuleHandleW(L"user32.dll"),"SetProcessDpiAwarenessContext");if(f)f((HANDLE)-4);else SetProcessDPIAware();}
 inline UINT windowDpi(HWND w){using F=UINT(WINAPI*)(HWND);auto f=(F)GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetDpiForWindow");return f?f(w):96;}
@@ -99,7 +101,11 @@ inline void changeDpi(HWND w,WPARAM value,LPARAM bounds){
  if(bounds){auto r=reinterpret_cast<RECT*>(bounds);SetWindowPos(w,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);}
 }
 inline HWND text(HWND w,const wchar_t* value,int id,HFONT font=nullptr,DWORD extra=0){HWND c=CreateWindowExW(0,L"STATIC",value,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|extra,0,0,1,1,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)(font?font:body),FALSE);if(font)SetPropW(c,L"FixmereFont",(HANDLE)(INT_PTR)(font==title?1:font==section?2:font==captionFont?3:font==strong?4:0));return c;}
-inline LRESULT CALLBACK buttonProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){if(msg==WM_ERASEBKGND)return 1;if(msg==WM_MOUSEMOVE){if(!GetPropW(w,L"FixmereHover")){SetPropW(w,L"FixmereHover",(HANDLE)1);TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,w,0};TrackMouseEvent(&t);InvalidateRect(w,nullptr,FALSE);}}if(msg==WM_MOUSELEAVE){RemovePropW(w,L"FixmereHover");InvalidateRect(w,nullptr,FALSE);}if(msg==WM_NCDESTROY){RemovePropW(w,L"FixmereHover");RemovePropW(w,L"FixmerePrimary");RemovePropW(w,L"FixmereDanger");RemovePropW(w,L"FixmereSelected");RemovePropW(w,L"FixmereGlyph");RemovePropW(w,L"FixmereGlyphColor");RemovePropW(w,L"FixmereGlyphOutline");RemovePropW(w,L"FixmereNav");for(auto p:{L"FixmereGlyphOnly",L"FixmereTile",L"FixmereTileIcon",L"FixmereTileText",L"FixmereTileState",L"FixmereTileLevel",L"FixmereTileFlat",L"FixmereTileRow",L"FixmereTileBadge",L"FixmereLink",L"FixmereLargeTileIcons"})RemovePropW(w,p);RemoveWindowSubclass(w,buttonProc,1);}return DefSubclassProc(w,msg,wp,lp);}
+inline void glideEnd(HWND=nullptr);
+inline LRESULT CALLBACK buttonProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){if(msg==WM_ERASEBKGND)return 1;if(msg==WM_MOUSEMOVE){if(!GetPropW(w,L"FixmereHover")){SetPropW(w,L"FixmereHover",(HANDLE)1);TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,w,0};TrackMouseEvent(&t);InvalidateRect(w,nullptr,FALSE);}}if(msg==WM_MOUSELEAVE){RemovePropW(w,L"FixmereHover");InvalidateRect(w,nullptr,FALSE);}
+ /* Enter presses the focused button: an owner-drawn button cannot be a dialog's default button, so Windows does not do it */
+ if(msg==WM_GETDLGCODE&&lp&&wp==VK_RETURN)return DefSubclassProc(w,msg,wp,lp)|DLGC_WANTMESSAGE;if(msg==WM_KEYDOWN&&wp==VK_RETURN){if(!(lp&(1<<30)))PostMessageW(w,BM_CLICK,0,0);return 0;}
+ if(msg==WM_NCDESTROY){glideEnd(w);RemovePropW(w,L"FixmereHover");RemovePropW(w,L"FixmerePrimary");RemovePropW(w,L"FixmereDanger");RemovePropW(w,L"FixmereSelected");RemovePropW(w,L"FixmereGlides");RemovePropW(w,L"FixmereGlyph");RemovePropW(w,L"FixmereGlyphColor");RemovePropW(w,L"FixmereGlyphOutline");RemovePropW(w,L"FixmereNav");for(auto p:{L"FixmereGlyphOnly",L"FixmereTile",L"FixmereTileIcon",L"FixmereTileText",L"FixmereTileState",L"FixmereTileLevel",L"FixmereTileFlat",L"FixmereTileRow",L"FixmereTileBadge",L"FixmereLink",L"FixmereLargeTileIcons"})RemovePropW(w,p);RemoveWindowSubclass(w,buttonProc,1);}return DefSubclassProc(w,msg,wp,lp);}
 inline HWND button(HWND w,const wchar_t* value,int id,bool primary=false){HWND c=CreateWindowExW(0,L"BUTTON",value,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW|BS_NOTIFY,0,0,1,1,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)body,FALSE);if(primary)SetPropW(c,L"FixmerePrimary",(HANDLE)1);SetWindowSubclass(c,buttonProc,1,0);return c;}
 // Surface windows: a light ground with white rounded cards (rects registered by the layout code)
 // and flat text fields whose rounded frame is painted by the parent.
@@ -115,11 +121,21 @@ inline void actionBar(HWND w,int y){auto&v=barList();v.erase(std::remove_if(v.be
 inline bool onCard(HWND c){HWND parent=GetParent(c);RECT r{};GetWindowRect(c,&r);MapWindowPoints(nullptr,parent,reinterpret_cast<POINT*>(&r),2);POINT mid{(r.left+r.right)/2,(r.top+r.bottom)/2};for(auto&entry:cardList())if(entry.first==parent&&PtInRect(&entry.second,mid))return true;for(auto&bar:barList())if(bar.first==parent&&mid.y>=bar.second)return true;return false;}
 inline COLORREF surfaceBack(HWND c){HWND parent=GetParent(c);if(highContrast)return GetSysColor(COLOR_WINDOW);if(GetPropW(parent,L"FixmereSurface"))return onCard(c)?white:ground;return GetPropW(parent,L"FixmereCanvas")?ground:white;}
 inline LRESULT CALLBACK fieldProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){if(m==WM_SETFOCUS||m==WM_KILLFOCUS||m==WM_ENABLE){for(auto&f:fieldList())if(f.first==w){RECT r=f.second;InflateRect(&r,d(2),d(2));InvalidateRect(GetParent(w),&r,FALSE);}}if(m==WM_NCDESTROY){auto&v=fieldList();v.erase(std::remove_if(v.begin(),v.end(),[w](const std::pair<HWND,RECT>&f){return f.first==w;}),v.end());RemovePropW(w,L"FixmereField");RemoveWindowSubclass(w,fieldProc,7);}return DefSubclassProc(w,m,wp,lp);}
+// The edit sits inside its painted frame: a press or drag that starts in the padding goes to the edit, and the pointer is a text cursor there too.
+inline LRESULT CALLBACK fieldParentProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR){
+ if(m==WM_LBUTTONDOWN||(m==WM_SETCURSOR&&HWND(wp)==w&&LOWORD(lp)==HTCLIENT)){POINT p{static_cast<short>(LOWORD(lp)),static_cast<short>(HIWORD(lp))};if(m==WM_SETCURSOR){GetCursorPos(&p);ScreenToClient(w,&p);}
+  for(auto&f:fieldList())if(GetParent(f.first)==w&&PtInRect(&f.second,p)&&IsWindowVisible(f.first)&&IsWindowEnabled(f.first)){
+   if(m==WM_SETCURSOR){SetCursor(LoadCursorW(nullptr,MAKEINTRESOURCEW(32513))/* IDC_IBEAM; some tools build without UNICODE */);return TRUE;}
+   const HWND edit=f.first;RECT r{};GetClientRect(edit,&r);MapWindowPoints(w,edit,&p,1);p={std::clamp<LONG>(p.x,0,std::max<LONG>(r.right-1,0)),std::clamp<LONG>(p.y,0,std::max<LONG>(r.bottom-1,0))};
+   SendMessageW(edit,m,wp,MAKELPARAM(p.x,p.y));return 0;}}
+ if(m==WM_NCDESTROY)RemoveWindowSubclass(w,fieldParentProc,id);
+ return DefSubclassProc(w,m,wp,lp);}
 // A single-line edit without the sunken 3D border; ui::place() then treats its rect as the frame.
-inline void field(HWND c){SetWindowLongPtrW(c,GWL_EXSTYLE,GetWindowLongPtrW(c,GWL_EXSTYLE)&~WS_EX_CLIENTEDGE);SetWindowLongPtrW(c,GWL_STYLE,GetWindowLongPtrW(c,GWL_STYLE)&~WS_BORDER);SetWindowPos(c,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED);SetPropW(c,L"FixmereField",(HANDLE)1);SetWindowSubclass(c,fieldProc,7,0);}
+inline void field(HWND c){SetWindowLongPtrW(c,GWL_EXSTYLE,GetWindowLongPtrW(c,GWL_EXSTYLE)&~WS_EX_CLIENTEDGE);SetWindowLongPtrW(c,GWL_STYLE,GetWindowLongPtrW(c,GWL_STYLE)&~WS_BORDER);SetWindowPos(c,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED);SetPropW(c,L"FixmereField",(HANDLE)1);SetWindowSubclass(c,fieldProc,7,0);SetWindowSubclass(GetParent(c),fieldParentProc,13,0);}
 inline void plain(HWND c){SetWindowLongPtrW(c,GWL_EXSTYLE,GetWindowLongPtrW(c,GWL_EXSTYLE)&~WS_EX_CLIENTEDGE);SetWindowPos(c,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_FRAMECHANGED);}
-// Outline of a text field: accent while focused, the rule colour when enabled, the hairline when disabled (system colours in High Contrast).
-inline COLORREF fieldEdge(bool focus,bool on){return focus?accent:on?rule():hairline();}
+// Outline of a text field: accent while focused, the control edge when enabled, the hairline when disabled (system colours in High Contrast).
+inline COLORREF fieldEdge(bool focus,bool on){return focus?accent:on?controlEdge():hairline();}
+inline HWND glideParent();inline void drawGlide(HDC);
 inline bool paintSurface(HWND w,UINT m,LRESULT&result){
  if(!GetPropW(w,L"FixmereSurface")||(m!=WM_PAINT&&m!=WM_ERASEBKGND))return false;result=1;if(m==WM_ERASEBKGND)return true;
  PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);RECT c{};GetClientRect(w,&c);HDC mem=CreateCompatibleDC(dc);HBITMAP bitmap=CreateCompatibleBitmap(dc,std::max<LONG>(c.right,1),std::max<LONG>(c.bottom,1));auto oldBitmap=SelectObject(mem,bitmap);
@@ -127,7 +143,11 @@ inline bool paintSurface(HWND w,UINT m,LRESULT&result){
  for(auto&entry:cardList())if(entry.first==w)roundRect(mem,entry.second,d(8),white,hairline());
  for(auto&bar:barList())if(bar.first==w&&!highContrast){RECT band{0,bar.second,c.right,c.bottom};FillRect(mem,&band,paper);RECT rule{0,bar.second,c.right,bar.second+1};HBRUSH line=CreateSolidBrush(hairline());FillRect(mem,&rule,line);DeleteObject(line);}
  for(auto&f:fieldList())if(GetParent(f.first)==w&&IsWindowVisible(f.first)){bool focus=GetFocus()==f.first,on=IsWindowEnabled(f.first)!=FALSE;roundRect(mem,f.second,d(5),white,fieldEdge(focus,on),focus?float(d(2)):1.f);}
+ if(glideParent()==w)drawGlide(mem); // a repaint during a glide keeps the pill in the gaps between the buttons
  BitBlt(dc,0,0,c.right,c.bottom,mem,0,0,SRCCOPY);SelectObject(mem,oldBitmap);DeleteObject(bitmap);DeleteDC(mem);EndPaint(w,&ps);result=0;return true;}
+// Fill of a choice card, the same feedback as a selected button; the outline says which one is chosen.
+inline COLORREF choiceFill(bool chosen,const DRAWITEMSTRUCT* q){if(highContrast)return GetSysColor(chosen?COLOR_BTNFACE:COLOR_WINDOW);if(q->itemState&ODS_DISABLED)return chosen?tintAccent():white;
+ return q->itemState&ODS_SELECTED?RGB(214,230,245):GetPropW(q->hwndItem,L"FixmereHover")?RGB(222,236,249):chosen?tintAccent():white;}
 // Status tones: 0 information, 1 success, 2 warning, 3 error. tint is the soft fill, strongColor the icon and accent.
 inline void tone(int level,COLORREF&tint,COLORREF&strongColor){progress_card::tone(highContrast,level,tint,strongColor);}
 inline wchar_t toneGlyph(int level){static const wchar_t g[]={0xE946,0xE73E,0xE7BA,0xE783};return g[std::clamp(level,0,3)];}
@@ -185,6 +205,60 @@ inline void drawTile(DRAWITEMSTRUCT*p,bool hot,bool pressed,bool disabled){RECT 
 // Owner-drawn statics paint into a memory bitmap that is copied in one step: no half-drawn frames, no flicker.
 template<class Draw> inline void buffered(DRAWITEMSTRUCT*p,Draw draw){const RECT out=p->rcItem;const int w=std::max<int>(1,out.right-out.left),h=std::max<int>(1,out.bottom-out.top);HDC mem=CreateCompatibleDC(p->hDC);HBITMAP bitmap=CreateCompatibleBitmap(p->hDC,w,h);auto old=SelectObject(mem,bitmap);
  DRAWITEMSTRUCT copy=*p;copy.hDC=mem;copy.rcItem={0,0,w,h};draw(&copy);BitBlt(p->hDC,out.left,out.top,w,h,mem,0,0,SRCCOPY);SelectObject(mem,old);DeleteObject(bitmap);DeleteDC(mem);}
+// ---- Motion: the chosen tab's pill glides, switches slide with a slight stretch ----
+// Off when Windows' animations are off, in high contrast and in Windows PE.
+inline bool glideOn();
+inline bool motionOn(){static const bool pe=[]{HKEY k{};const bool yes=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\MiniNT",0,KEY_READ,&k)==ERROR_SUCCESS;if(k)RegCloseKey(k);return yes;}();
+ return !pe&&!highContrast&&glideOn();}
+#ifdef FIXMERE_MOTION_TEST
+inline double motionClock=0; // the tests move the clock themselves
+inline double motionMs(){return motionClock;}
+#else
+inline double motionMs(){LARGE_INTEGER now,rate;QueryPerformanceCounter(&now);QueryPerformanceFrequency(&rate);return double(now.QuadPart)*1000/double(rate.QuadPart);}
+#endif
+inline double easeOut(double t){t=1-std::clamp(t,0.,1.);return 1-t*t*t;}
+inline COLORREF blend(COLORREF a,COLORREF b,double t){auto c=[&](int x,int y){return BYTE(x+(y-x)*t+.5);};return RGB(c(GetRValue(a),GetRValue(b)),c(GetGValue(a),GetGValue(b)),c(GetBValue(a),GetBValue(b)));}
+// The pill gathers speed before it slows down: with a plain ease-out it jumped a fifth of the way in the first frame.
+inline double glideEase(double t){return easeOut(std::pow(std::clamp(t,0.,1.),1.5));}
+struct Tab {HWND w;RECT at;};
+struct Glide {std::vector<Tab> row;HWND target=nullptr,parent=nullptr;RECT from{},to{};double start=0;bool plain=false;}; // start 0: waits for the first tick, so work done by the click does not eat the motion; rects in the parent's client pixels
+inline Glide& glide(){static Glide g;return g;} // one row moves at a time: the user can only press one
+constexpr double GlideMs=240,ToggleMs=160;constexpr UINT_PTR GlideTimer=0x46474C,ToggleTimer=0x465447;
+inline RECT inParent(HWND c){RECT r{};GetWindowRect(c,&r);MapWindowPoints(nullptr,GetParent(c),reinterpret_cast<POINT*>(&r),2);return r;}
+inline double glideShare(){auto& g=glide();return g.start?std::clamp((motionMs()-g.start)/GlideMs,0.,1.):0;}
+inline RECT glideNow(){auto& g=glide();const double t=glideEase(glideShare());auto at=[&](LONG a,LONG b){return LONG(std::lround(a+(b-a)*t));};return {at(g.from.left,g.to.left),at(g.from.top,g.to.top),at(g.from.right,g.to.right),at(g.from.bottom,g.to.bottom)};}
+inline bool same(const RECT& a,const RECT& b){return EqualRect(&a,&b)!=FALSE;}
+// A row that moved (resize, scroll, DPI), was hidden or disabled, or motion turned off: from then on everything paints at rest, and the next tick ends the glide.
+inline bool glideLive(){auto& g=glide();if(!g.target||!IsWindowEnabled(g.target)||!motionOn())return false;for(auto& t:g.row)if(!IsWindowVisible(t.w)||!same(inParent(t.w),t.at))return false;return true;}
+inline bool gliding(HWND c){auto& g=glide();return g.target&&std::any_of(g.row.begin(),g.row.end(),[c](const Tab& t){return t.w==c;})&&glideLive();}
+inline HWND glideParent(){return glideLive()?glide().parent:nullptr;}
+inline RECT glideArea(){RECT all{};for(auto& t:glide().row)UnionRect(&all,&all,&t.at);return all;}
+inline bool drawButtonDirect(LPARAM);
+// The whole row in the parent's pixels: the buttons at rest, the pill over them, then the captions on top of the pill.
+inline void drawGlide(HDC dc){auto& g=glide();const RECT all=glideArea();HBRUSH back=CreateSolidBrush(surfaceBack(g.target));FillRect(dc,&all,back);DeleteObject(back);
+ auto flags=[](HWND c)->UINT{return (IsWindowEnabled(c)?0:ODS_DISABLED)|(SendMessageW(c,BM_GETSTATE,0,0)&BST_PUSHED?ODS_SELECTED:0)|(GetFocus()==c&&!(SendMessageW(c,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)?ODS_FOCUS:0);};
+ POINT origin{};GetViewportOrgEx(dc,&origin);g.plain=true;for(auto& [c,at]:g.row){DRAWITEMSTRUCT p{};p.CtlType=ODT_BUTTON;p.hwndItem=c;p.hDC=dc;p.rcItem={0,0,at.right-at.left,at.bottom-at.top};p.itemState=flags(c)&~UINT(ODS_FOCUS);
+  const int one=SaveDC(dc);SetViewportOrgEx(dc,origin.x+at.left,origin.y+at.top,nullptr);IntersectClipRect(dc,0,0,p.rcItem.right,p.rcItem.bottom);drawButtonDirect(LPARAM(&p));RestoreDC(dc,one);}g.plain=false;
+ // On the way the dark outline softens so it does not cut through the letters, and the fill turns to what the button under the pointer has at rest.
+ const RECT pill=glideNow();const double t=glideEase(glideShare());const COLORREF end=flags(g.target)&ODS_SELECTED?RGB(214,230,245):GetPropW(g.target,L"FixmereHover")?RGB(222,236,249):tintAccent();
+ const int edge=SaveDC(dc);IntersectClipRect(dc,pill.left,pill.top,pill.right,pill.bottom); // a button cuts the outer part of its outline off as well
+ roundRect(dc,pill,d(6),blend(tintAccent(),end,t),blend(accent,tintAccent(),.72*std::sin(3.14159265*t)),float(d(2)));RestoreDC(dc,edge);
+ const int state=SaveDC(dc);SelectObject(dc,body);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,accent);for(auto& [c,at]:g.row){RECT r=at;wchar_t caption[256]{};GetWindowTextW(c,caption,256);
+  if(flags(c)&ODS_FOCUS){RECT focus=r;InflateRect(&focus,-d(4),-d(4));DrawFocusRect(dc,&focus);}
+  const int one=SaveDC(dc);IntersectClipRect(dc,pill.left,pill.top,pill.right,pill.bottom);InflateRect(&r,-d(8),0);DrawTextW(dc,caption,-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);RestoreDC(dc,one);}
+ RestoreDC(dc,state);}
+// One copy to the screen, gaps and buttons together, so no part of the pill runs ahead. Then wait for the screen's next refresh: one step per refresh.
+inline void glideFrame(){HWND parent=glide().parent;const RECT all=glideArea();const int w=all.right-all.left,h=all.bottom-all.top;HDC dc=parent&&w>0&&h>0?GetDCEx(parent,nullptr,DCX_CACHE|DCX_CLIPSIBLINGS):nullptr;if(!dc)return;
+ HDC mem=CreateCompatibleDC(dc);HBITMAP bmp=CreateCompatibleBitmap(dc,w,h);auto old=SelectObject(mem,bmp);SetViewportOrgEx(mem,-all.left,-all.top,nullptr);drawGlide(mem);SetViewportOrgEx(mem,0,0,nullptr);BitBlt(dc,all.left,all.top,w,h,mem,0,0,SRCCOPY);
+ SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);ReleaseDC(parent,dc);GdiFlush();
+ static const auto flush=[]{HMODULE m=LoadLibraryExW(L"dwmapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);return m?reinterpret_cast<HRESULT(WINAPI*)()>(reinterpret_cast<void*>(GetProcAddress(m,"DwmFlush"))):nullptr;}();if(flush)flush();}
+// Puts the row at rest: nothing of the moving pill stays in the gaps or on the buttons.
+inline void glideEnd(HWND only){auto& g=glide();if(!g.target||(only&&std::none_of(g.row.begin(),g.row.end(),[only](const Tab& t){return t.w==only;})))return;
+ const bool still=!only&&glideLive();const Glide was=std::move(g);g=Glide{};KillTimer(was.target,GlideTimer);RECT all{};for(auto& t:was.row)UnionRect(&all,&all,&t.at); // cleared first: every paint below is at rest
+ if(still){if(HDC dc=GetDCEx(was.parent,nullptr,DCX_CACHE|DCX_CLIPCHILDREN|DCX_CLIPSIBLINGS)){HBRUSH back=CreateSolidBrush(surfaceBack(was.target));FillRect(dc,&all,back);DeleteObject(back);ReleaseDC(was.parent,dc);}}
+ else{InvalidateRect(was.parent,&all,FALSE);for(auto& t:was.row)if(t.w!=only&&IsWindow(t.w)){const RECT now=inParent(t.w);UnionRect(&all,&all,&now);}InvalidateRect(was.parent,&all,FALSE);}
+ for(auto& t:was.row)if(t.w!=only&&IsWindow(t.w))InvalidateRect(t.w,nullptr,FALSE);}
+inline void CALLBACK glideTick(HWND w,UINT,UINT_PTR id,DWORD){auto& g=glide();if(g.target!=w){KillTimer(w,id);return;}if(!g.start)g.start=motionMs();if(motionMs()-g.start>=GlideMs||!glideLive())glideEnd();else glideFrame();}
 inline bool drawButtonDirect(LPARAM lp){auto p=(DRAWITEMSTRUCT*)lp;if(!p||p->CtlType!=ODT_BUTTON)return false;bool disabled=(p->itemState&ODS_DISABLED)!=0,primary=GetPropW(p->hwndItem,L"FixmerePrimary")!=nullptr,hot=GetPropW(p->hwndItem,L"FixmereHover")!=nullptr,pressed=(p->itemState&ODS_SELECTED)!=0,danger=primary&&GetPropW(p->hwndItem,L"FixmereDanger")!=nullptr,chosen=!primary&&GetPropW(p->hwndItem,L"FixmereSelected")!=nullptr; // FixmereSelected: the chosen one of a group (accent outline, tinted fill); FixmerePrimary stays the main action
  if(GetPropW(p->hwndItem,L"FixmereTile")){drawTile(p,hot,pressed,disabled);return true;}
  // Rounded buttons: hover and press deepen the fill; disabled buttons fade instead of turning grey and heavy.
@@ -221,6 +295,9 @@ inline bool drawButtonDirect(LPARAM lp){auto p=(DRAWITEMSTRUCT*)lp;if(!p||p->Ctl
  // Danger (red) marks primary actions that erase data.
  COLORREF fill=danger?(disabled?fixmere_colors::ref(fixmere_colors::dangerOff):pressed?fixmere_colors::ref(fixmere_colors::dangerDown):hot?fixmere_colors::ref(fixmere_colors::dangerHot):fixmere_colors::ref(fixmere_colors::danger)):primary?(disabled?fixmere_colors::ref(fixmere_colors::accentOff):pressed?fixmere_colors::ref(fixmere_colors::accentDown):hot?fixmere_colors::ref(fixmere_colors::accentHot):accent):(disabled?white:pressed?fixmere_colors::ref(fixmere_colors::buttonDown):hot?fixmere_colors::ref(fixmere_colors::buttonHot):white);
  COLORREF fg=primary?white:disabled?fixmere_colors::ref(fixmere_colors::textOff):ink;COLORREF edge=primary?fill:disabled?fixmere_colors::ref(fixmere_colors::buttonOff):hot||pressed?fixmere_colors::ref(fixmere_colors::buttonEdgeHot):fixmere_colors::ref(fixmere_colors::buttonEdge);
+ if(chosen&&!highContrast)SetPropW(p->hwndItem,L"FixmereGlides",(HANDLE)1); // a tool that paints its own cards gets here only in high contrast, so its row does not glide
+ if(glide().plain)chosen=false;
+ else if(gliding(p->hwndItem)){const RECT at=inParent(p->hwndItem);const int state=SaveDC(p->hDC);POINT o{};GetViewportOrgEx(p->hDC,&o);IntersectClipRect(p->hDC,p->rcItem.left,p->rcItem.top,p->rcItem.right,p->rcItem.bottom);SetViewportOrgEx(p->hDC,o.x-at.left+p->rcItem.left,o.y-at.top+p->rcItem.top,nullptr);drawGlide(p->hDC);RestoreDC(p->hDC,state);return true;}
  if(chosen){fill=disabled?tintAccent():pressed?RGB(214,230,245):hot?RGB(222,236,249):tintAccent();fg=disabled?RGB(146,157,168):accent;edge=disabled?RGB(156,178,198):accent;}
  if(highContrast){back=GetSysColor(COLOR_WINDOW);fill=GetSysColor(disabled?COLOR_BTNFACE:primary?COLOR_HIGHLIGHT:COLOR_WINDOW);fg=GetSysColor(disabled?COLOR_GRAYTEXT:primary?COLOR_HIGHLIGHTTEXT:COLOR_WINDOWTEXT);edge=GetSysColor(chosen?COLOR_HIGHLIGHT:COLOR_WINDOWTEXT);}
  HBRUSH b=CreateSolidBrush(back);FillRect(p->hDC,&p->rcItem,b);DeleteObject(b);roundRect(p->hDC,p->rcItem,d(6),fill,edge,chosen?float(d(highContrast?3:2)):1.f);
@@ -230,7 +307,15 @@ inline bool drawButtonDirect(LPARAM lp){auto p=(DRAWITEMSTRUCT*)lp;if(!p||p->Ctl
 inline bool drawButton(LPARAM lp){auto p=(DRAWITEMSTRUCT*)lp;if(!p||p->CtlType!=ODT_BUTTON)return false;bool drawn=false;COLORREF lastText=CLR_INVALID;buffered(p,[&](DRAWITEMSTRUCT* q){drawn=drawButtonDirect(reinterpret_cast<LPARAM>(q));lastText=GetTextColor(q->hDC);});if(lastText!=CLR_INVALID)SetTextColor(p->hDC,lastText);return drawn;} // the text colour stays set on the caller's DC, as before
 // ---- shared kit (Fable review batch 0) ----
 // One chosen segment in a row of tab buttons: accent outline and tinted fill, never the primary style.
-inline void choose(HWND* group,int n,int chosen){for(int i=0;i<n;++i){if(!group[i])continue;if(i==chosen)SetPropW(group[i],L"FixmereSelected",(HANDLE)1);else RemovePropW(group[i],L"FixmereSelected");InvalidateRect(group[i],nullptr,FALSE);}}
+inline void choose(HWND* group,int n,int chosen){
+ HWND before=nullptr,after=chosen>=0&&chosen<n?group[chosen]:nullptr;for(int i=0;i<n;++i)if(group[i]&&i!=chosen&&GetPropW(group[i],L"FixmereSelected"))before=group[i];
+ if(before){auto& g=glide();const RECT was=inParent(before),start=gliding(before)&&g.target==before?glideNow():was,to=after?inParent(after):RECT{};
+  if(after&&to.top==was.top&&(gliding(before)||GetPropW(before,L"FixmereGlides"))&&IsWindowVisible(before)&&IsWindowVisible(after)&&motionOn()){
+   if(g.target==before&&glideLive())KillTimer(before,GlideTimer);else glideEnd();
+   g.row.clear();for(int i=0;i<n;++i)if(group[i]&&IsWindowVisible(group[i])&&inParent(group[i]).top==to.top)g.row.push_back({group[i],inParent(group[i])});
+   g.target=after;g.parent=GetParent(after);g.from=start;g.to=to;g.start=0;if(!SetTimer(after,GlideTimer,10,glideTick))g.target=nullptr;}
+  else if(g.target==before)glideEnd();}
+ for(int i=0;i<n;++i){if(!group[i])continue;if(i==chosen)SetPropW(group[i],L"FixmereSelected",(HANDLE)1);else RemovePropW(group[i],L"FixmereSelected");InvalidateRect(group[i],nullptr,FALSE);}}
 // Quiet icon + label button (no outline); the glyph takes `colour`. bare: icon only, name it with a tooltip.
 inline HWND glyphButton(HWND w,const wchar_t* label,int id,wchar_t g,COLORREF colour=RGB(20,83,135),bool bare=false){HWND c=button(w,label,id);SetPropW(c,L"FixmereGlyph",(HANDLE)(INT_PTR)g);SetPropW(c,L"FixmereGlyphColor",(HANDLE)(UINT_PTR)(colour|0x1000000));if(bare)SetPropW(c,L"FixmereGlyphOnly",(HANDLE)1);return c;}
 // A key figure: the value large in the tone colour (level -1: ink), its label small and muted underneath.
@@ -272,17 +357,34 @@ inline bool glideOn(){BOOL on=TRUE;SystemParametersInfoW(SPI_GETCLIENTAREAANIMAT
 inline int glideStep(int current,int target){const int left=target-current;if(!left)return current;const int move=left/3;return current+(move?move:(left>0?1:-1));}
 // A window with no page scroll hands the wheel to its list wherever the pointer is; the guard stops a list that passes it back up.
 inline LRESULT forwardWheel(HWND list,UINT m,WPARAM a,LPARAM b){static bool in=false;if(!in){in=true;SendMessageW(list,m,a,b);in=false;}return 0;}
+struct Slide {int was=-1;bool moving=false;double from=0,start=0;}; // was: the state last drawn, -1 before the first paint; start 0 waits for the first tick, like Glide
+inline Slide* slideOf(HWND w){return static_cast<Slide*>(GetPropW(w,L"FixmereSlide"));}
+inline double slideNow(const Slide& s){return s.moving?s.from+(s.was-s.from)*(s.start?easeOut((motionMs()-s.start)/ToggleMs):0):s.was;}
+inline void CALLBACK slideTick(HWND w,UINT,UINT_PTR id,DWORD){auto* s=slideOf(w);if(!s||!s->moving){KillTimer(w,id);return;}if(!s->start)s->start=motionMs();if(motionMs()-s->start>=ToggleMs){s->moving=false;KillTimer(w,id);}
+ RECT r{};GetClientRect(w,&r);r.right=std::min<LONG>(r.right,d(40));InvalidateRect(w,&r,FALSE);UpdateWindow(w);}
+inline LRESULT CALLBACK slideProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR){if(m==BM_SETCHECK&&!IsWindowVisible(w))if(auto* s=slideOf(w)){s->was=-1;s->moving=false;} /* set while hidden: shown at rest */
+ if(m==WM_NCDESTROY){KillTimer(w,ToggleTimer);delete static_cast<Slide*>(RemovePropW(w,L"FixmereSlide"));RemoveWindowSubclass(w,slideProc,id);}return DefSubclassProc(w,m,a,b);}
+// 0 = off, 1 = on, between = sliding. A change starts from where the knob is now, so a quick second press does not jump.
+inline double slidePosition(HWND w,bool on){auto* s=slideOf(w);if(!s)return on;if(s->moving&&!motionOn())s->moving=false;if(s->was!=int(on)){const double from=slideNow(*s);s->moving=s->was>=0&&motionOn()&&SetTimer(w,ToggleTimer,10,slideTick);s->from=from;s->start=0;s->was=on;}return slideNow(*s);}
 // Checkboxes drawn as switches through comctl6 custom draw. The control stays a real checkbox, so the
 // keyboard, BM_GETCHECK / BM_SETCHECK and screen readers work as before.
-inline void toggle(HWND c){SetPropW(c,L"FixmereToggle",(HANDLE)1);}
+inline void toggle(HWND c){SetPropW(c,L"FixmereToggle",(HANDLE)1);if(c&&!slideOf(c)){auto* s=new Slide;if(!SetPropW(c,L"FixmereSlide",s)||!SetWindowSubclass(c,slideProc,0x4654,0)){RemovePropW(c,L"FixmereSlide");delete s;}}} // without it the switch still works, at once
 inline bool customDraw(LPARAM lp,LRESULT&result){auto c=reinterpret_cast<NMCUSTOMDRAW*>(lp);if(c->hdr.code!=NM_CUSTOMDRAW||!GetPropW(c->hdr.hwndFrom,L"FixmereToggle"))return false;result=CDRF_DODEFAULT;if(c->dwDrawStage!=CDDS_PREPAINT)return true;
  HWND b=c->hdr.hwndFrom;RECT r{};GetClientRect(b,&r);HDC dc=c->hdc;const bool on=SendMessageW(b,BM_GETCHECK,0,0)==BST_CHECKED,disabled=!IsWindowEnabled(b),hot=(c->uItemState&CDIS_HOT)!=0,focus=(c->uItemState&CDIS_FOCUS)!=0&&!(SendMessageW(b,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS);
- HBRUSH back=CreateSolidBrush(surfaceBack(b));FillRect(dc,&r,back);DeleteObject(back);
  const int h=d(20),w=d(36),top=(r.top+r.bottom-h)/2;const RECT track{r.left+d(1),top,r.left+d(1)+w,top+h};
- COLORREF fill=on?(disabled?RGB(168,188,206):hot?RGB(15,69,114):accent):white,edge=on?fill:disabled?RGB(214,220,226):hot?RGB(96,114,132):RGB(134,150,166);
- if(highContrast){fill=GetSysColor(on?COLOR_HIGHLIGHT:COLOR_WINDOW);edge=GetSysColor(COLOR_WINDOWTEXT);}
- roundRect(dc,track,h/2,fill,edge,1.3f);const int k=on?d(12):d(10),kt=top+(h-k)/2;const RECT knob=on?RECT{track.right-d(4)-k,kt,track.right-d(4),kt+k}:RECT{track.left+d(5),kt,track.left+d(5)+k,kt+k};
- roundRect(dc,knob,k/2,highContrast?GetSysColor(on?COLOR_HIGHLIGHTTEXT:disabled?COLOR_GRAYTEXT:COLOR_WINDOWTEXT):on?white:disabled?RGB(200,208,216):edge,CLR_NONE);
+ HBRUSH back=CreateSolidBrush(surfaceBack(b));RECT text=r;text.left=std::min(r.right,LONG(track.right+d(2)));FillRect(dc,&text,back);
+ {const double p=slidePosition(b,on);const RECT cell{r.left,r.top,text.left,r.bottom};const int cw=std::max<int>(1,cell.right-cell.left),ch=std::max<int>(1,cell.bottom-cell.top);
+  HDC mem=CreateCompatibleDC(dc);HBITMAP bmp=CreateCompatibleBitmap(dc,cw,ch);auto was=SelectObject(mem,bmp);SetViewportOrgEx(mem,-cell.left,-cell.top,nullptr);FillRect(mem,&cell,back);
+  const COLORREF onFill=disabled?RGB(168,188,206):hot?RGB(15,69,114):accent,offEdge=disabled?RGB(214,220,226):hot?RGB(96,114,132):controlEdge();
+  COLORREF fill=blend(white,onFill,p),edge=blend(offEdge,onFill,p),dot=blend(disabled?RGB(200,208,216):offEdge,white,p);
+  if(highContrast){fill=GetSysColor(on?COLOR_HIGHLIGHT:COLOR_WINDOW);edge=GetSysColor(COLOR_WINDOWTEXT);dot=GetSysColor(on?COLOR_HIGHLIGHTTEXT:disabled?COLOR_GRAYTEXT:COLOR_WINDOWTEXT);}
+  roundRect(mem,track,h/2,fill,edge,1.3f);
+  // The knob goes from its place at rest on one side to the other; halfway it is longest and a little flatter.
+  const double squash=std::sin(3.14159265*p),grow=d(5)*squash,flat=d(1)*squash,kOff=d(10),kOn=d(12),k=kOff+(kOn-kOff)*p;
+  const double mid=(track.left+d(5)+kOff/2.0)+((track.right-d(4)-kOn/2.0)-(track.left+d(5)+kOff/2.0))*p;
+  RECT knob{LONG(std::lround(mid-(k+grow)/2)),0,0,0};knob.right=knob.left+LONG(std::lround(k+grow));const int kh=int(std::lround(k-flat));knob.top=top+(h-kh)/2;knob.bottom=knob.top+kh;
+  roundRect(mem,knob,kh/2,dot,CLR_NONE);SetViewportOrgEx(mem,0,0,nullptr);BitBlt(dc,cell.left,cell.top,cw,ch,mem,0,0,SRCCOPY);SelectObject(mem,was);DeleteObject(bmp);DeleteDC(mem);}
+ DeleteObject(back);
  wchar_t caption[256]{};GetWindowTextW(b,caption,256);RECT t{track.right+d(10),r.top,r.right,r.bottom};auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(b,WM_GETFONT,0,0)));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,highContrast?GetSysColor(disabled?COLOR_GRAYTEXT:COLOR_WINDOWTEXT):disabled?RGB(146,157,168):ink);
  const UINT lines=(GetWindowLongW(b,GWL_STYLE)&BS_MULTILINE)?DT_WORDBREAK:DT_SINGLELINE|DT_END_ELLIPSIS; // BS_MULTILINE: a long label wraps beside the switch instead of being cut
  RECT f=t;DrawTextW(dc,caption,-1,&f,DT_LEFT|DT_CALCRECT|DT_NOPREFIX|(lines&~DT_END_ELLIPSIS));f.right=std::min(f.right,t.right);OffsetRect(&f,0,std::max<LONG>(0,(r.bottom-r.top-(f.bottom-f.top))/2));if(lines&DT_SINGLELINE)f=t;
@@ -296,7 +398,11 @@ inline LRESULT CALLBACK listProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_
   if(c->dwDrawStage==CDDS_PREPAINT){RECT r{};GetClientRect(header,&r);paint(r);return CDRF_NOTIFYITEMDRAW|CDRF_NOTIFYPOSTPAINT;}
   if(c->dwDrawStage==CDDS_ITEMPREPAINT){RECT r=c->rc;paint(r);wchar_t text[128]{};HDITEMW item{};item.mask=HDI_TEXT|HDI_FORMAT;item.pszText=text;item.cchTextMax=128;SendMessageW(header,HDM_GETITEMW,c->dwItemSpec,reinterpret_cast<LPARAM>(&item));
    const bool right=(item.fmt&HDF_JUSTIFYMASK)==HDF_RIGHT; // a number column's title sits over its right-aligned values
-   auto old=SelectObject(c->hdc,strong);SetBkMode(c->hdc,TRANSPARENT);SetTextColor(c->hdc,muted);r.left+=d(right?4:c->dwItemSpec?8:10);r.right-=d(right?7:4);DrawTextW(c->hdc,text,-1,&r,(right?DT_RIGHT:DT_LEFT)|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(c->hdc,old);return CDRF_SKIPDEFAULT;}
+   auto old=SelectObject(c->hdc,strong);SetBkMode(c->hdc,TRANSPARENT);SetTextColor(c->hdc,muted);r.left+=d(right?4:c->dwItemSpec?8:10);r.right-=d(right?7:4);
+   const int sorted=item.fmt&(HDF_SORTUP|HDF_SORTDOWN),room=sorted?d(14):0;if(right)r.left+=room;else r.right-=room; // the sort arrow keeps its place beside a shortened title
+   DrawTextW(c->hdc,text,-1,&r,(right?DT_RIGHT:DT_LEFT)|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+   if(sorted){SIZE s{};GetTextExtentPoint32W(c->hdc,text,int(wcslen(text)),&s);const LONG x=right?std::max(r.left,r.right-s.cx)-room:std::min(r.right,r.left+s.cx);glyph(c->hdc,RECT{x,r.top,x+room,r.bottom},sorted&HDF_SORTUP?wchar_t(0xE70E):wchar_t(0xE70D),muted,8);}
+   SelectObject(c->hdc,old);return CDRF_SKIPDEFAULT;}
   if(c->dwDrawStage==CDDS_POSTPAINT){RECT r{},last{};GetClientRect(header,&r);const int n=int(SendMessageW(header,HDM_GETITEMCOUNT,0,0));if(n>0&&SendMessageW(header,HDM_GETITEMRECT,n-1,reinterpret_cast<LPARAM>(&last)))r.left=last.right;if(r.right>r.left)paint(r);return CDRF_DODEFAULT;}}}
  if(m==WM_NCDESTROY)RemoveWindowSubclass(w,listProc,8);return DefSubclassProc(w,m,a,b);}
 inline void polishList(HWND list){SetWindowSubclass(list,listProc,8,0);reportListColors(list);InvalidateRect(list,nullptr,TRUE);}
@@ -367,7 +473,7 @@ inline LRESULT CALLBACK comboProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PTR,DWO
  switch(m){
  case WM_PAINT:{PAINTSTRUCT ps;HDC dc=BeginPaint(w,&ps);RECT r{};GetClientRect(w,&r);HDC mem=CreateCompatibleDC(dc);HBITMAP bmp=CreateCompatibleBitmap(dc,r.right,r.bottom);auto oldBitmap=SelectObject(mem,bmp);
   HBRUSH back=CreateSolidBrush(surfaceBack(w));FillRect(mem,&r,back);DeleteObject(back);const bool on=IsWindowEnabled(w)!=FALSE,focus=GetFocus()==w;RECT box=r;InflateRect(&box,-1,-1);
-  roundRect(mem,box,d(6),on?white:RGB(245,247,249),focus?accent:RGB(196,206,216),focus?1.6f:1.f);
+  roundRect(mem,box,d(6),on?white:RGB(245,247,249),focus?accent:on?controlEdge():RGB(196,206,216),focus?1.6f:1.f);
   const auto t=comboItem(w,int(SendMessageW(w,CB_GETCURSEL,0,0)));
   auto oldFont=SelectObject(mem,(HFONT)SendMessageW(w,WM_GETFONT,0,0));SetBkMode(mem,TRANSPARENT);SetTextColor(mem,on?ink:muted);RECT text{r.left+d(10),r.top,r.right-d(30),r.bottom};DrawTextW(mem,t.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(mem,oldFont);
   glyph(mem,RECT{r.right-d(30),r.top,r.right-d(8),r.bottom},0xE70D,on?muted:RGB(170,180,190),10);BitBlt(dc,0,0,r.right,r.bottom,mem,0,0,SRCCOPY);SelectObject(mem,oldBitmap);DeleteObject(bmp);DeleteDC(mem);EndPaint(w,&ps);return 0;}
@@ -398,7 +504,8 @@ inline LRESULT CALLBACK comboOwnerProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PT
         GetTextExtentPoint32W(dc,text.c_str(),int(text.size()),&size);longest=std::max(longest,size.cx);
        }
        SelectObject(dc,font);ReleaseDC(combo,dc);
-       const auto needed=longest+d(56);
+       RECT work{};MONITORINFO screen{sizeof(screen)};if(GetMonitorInfoW(MonitorFromWindow(combo,MONITOR_DEFAULTTONEAREST),&screen))work=screen.rcWork;
+       const auto needed=std::min<LONG>(longest+d(56),work.right>work.left?work.right-work.left:longest+d(56)); // a longer name ends in an ellipsis
        if(needed>stockWidth&&SendMessageW(combo,CB_SETDROPPEDWIDTH,WPARAM(needed),0)!=CB_ERR)
         SetPropW(info.hwndList,L"FixmereStockDropWidth",reinterpret_cast<HANDLE>(stockWidth));
       }
@@ -439,7 +546,8 @@ inline LRESULT CALLBACK scrollProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWOR
 inline void autoScroll(HWND e){SetWindowSubclass(e,scrollProc,9,0);fitScroll(e);}
 // Explorer theme: slim Windows 11 scroll bars, row hover and soft selection for lists, trees and text boxes.
 inline void modern(HWND c){SetWindowTheme(c,L"Explorer",nullptr);}
-inline LRESULT color(HDC dc,HWND control){SetBkMode(dc,TRANSPARENT);auto role=(INT_PTR)GetPropW(control,L"FixmereTextRole");SetTextColor(dc,role==1?muted:role==2?accent:ink);if(GetPropW(control,L"FixmereField")&&!highContrast){SetBkColor(dc,white);return (LRESULT)paper;}if(GetPropW(GetParent(control),L"FixmereSurface"))return (LRESULT)(onCard(control)?paper:canvas);return (LRESULT)(GetPropW(control,L"FixmereCanvas")?canvas:paper);}
+inline LRESULT color(HDC dc,HWND control){SetBkMode(dc,TRANSPARENT);if(highContrast)SetBkColor(dc,GetSysColor(COLOR_WINDOW)); /* a closed combo box fills behind its text with this colour */
+ auto role=(INT_PTR)GetPropW(control,L"FixmereTextRole");SetTextColor(dc,role==1?muted:role==2?accent:ink);if(GetPropW(control,L"FixmereField")&&!highContrast){SetBkColor(dc,white);return (LRESULT)paper;}if(GetPropW(GetParent(control),L"FixmereSurface"))return (LRESULT)(onCard(control)?paper:canvas);return (LRESULT)(GetPropW(control,L"FixmereCanvas")?canvas:paper);}
 // Moves a child only when its rectangle changes, without copying its old pixels: a layout pass repaints only what moved.
 // Immediate, not deferred: layouts read a child's size back straight after placing it.
 inline void placePx(HWND c,int x,int y,int w,int h){w=std::max(w,1);h=std::max(h,1);RECT r{};GetWindowRect(c,&r);MapWindowPoints(nullptr,GetAncestor(c,GA_PARENT),reinterpret_cast<POINT*>(&r),2);if(r.left==x&&r.top==y&&r.right-r.left==w&&r.bottom-r.top==h)return;SetWindowPos(c,nullptr,x,y,w,h,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS);}
@@ -487,6 +595,8 @@ inline int askConfig(const TASKDIALOGCONFIG& c){int pressed=IDCANCEL;return SUCC
 inline int ask(HWND owner,const wchar_t*caption,const wchar_t*instruction,const wchar_t*content,const std::wstring&expanded,TASKDIALOG_BUTTON yes,const wchar_t*no){TASKDIALOG_BUTTON buttons[]={yes,{IDCANCEL,no}};
  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=owner;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=caption;c.pszMainIcon=TD_WARNING_ICON;c.pszMainInstruction=instruction;c.pszContent=content;
  if(!expanded.empty())c.pszExpandedInformation=expanded.c_str();c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=IDCANCEL;return askConfig(c);}
+// Save report without a usable report folder: ask before the report replaces what is on the clipboard.
+inline bool offerCopy(HWND owner,const wchar_t*caption,bool noFolder){return ask(owner,caption,noFolder?L"No report folder is set":L"The report could not be saved",L"Copy the report instead? It replaces what is on the clipboard now. Preferences sets the report folder.",L"",{200,L"Copy report"},L"Cancel")==200;}
 // One-button notice (OK is the default and Esc closes it). `icon` is a TD_*_ICON; `content` may be empty.
 inline int notify(HWND owner,const wchar_t*caption,const wchar_t*instruction,const wchar_t*content,PCWSTR icon){TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=owner;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.dwCommonButtons=TDCBF_OK_BUTTON;c.nDefaultButton=IDOK;c.pszWindowTitle=caption;c.pszMainIcon=icon;c.pszMainInstruction=instruction;if(content&&*content)c.pszContent=content;return askConfig(c);}
 // Width in pixels of `s` in `f`, measured on window `w` (call after ui::init so fonts are scaled).
@@ -507,6 +617,21 @@ inline void fitColumns(HWND list){
 }
 // DIP a button needs for its caption plus padding (the unit ui::place takes).
 inline int fitButton(HWND b){wchar_t t[64]{};GetWindowTextW(b,t,64);return MulDiv(textPx(b,body,t)+d(28)+(GetPropW(b,L"FixmereGlyph")?d(26):0),96,int(dpi));}
+// DIP a one-line label needs for its own text and font, so a heading is never cut by a fixed width.
+inline int labelWidth(HWND c){wchar_t t[128]{};GetWindowTextW(c,t,128);return MulDiv(textPx(c,reinterpret_cast<HFONT>(SendMessageW(c,WM_GETFONT,0,0)),t),96,int(dpi))+4;}
+// A status line beside the footer buttons: one or two wrapped lines, centred on the box the layout gives it.
+inline LRESULT CALLBACK centredProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR){
+ if(m==WM_NCDESTROY)RemoveWindowSubclass(w,centredProc,id);
+ if(m==WM_SETTEXT){const auto done=DefSubclassProc(w,m,a,b);InvalidateRect(w,nullptr,FALSE);return done;}
+ if(m!=WM_PAINT&&m!=WM_PRINTCLIENT)return DefSubclassProc(w,m,a,b);
+ PAINTSTRUCT p{};HDC dc=m==WM_PAINT?BeginPaint(w,&p):reinterpret_cast<HDC>(a);
+ RECT r{};GetClientRect(w,&r);std::wstring s(size_t(GetWindowTextLengthW(w)),L'\0');if(!s.empty())GetWindowTextW(w,s.data(),int(s.size()+1));
+ const auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(w,WM_GETFONT,0,0)));
+ FillRect(dc,&r,reinterpret_cast<HBRUSH>(SendMessageW(GetParent(w),WM_CTLCOLORSTATIC,reinterpret_cast<WPARAM>(dc),reinterpret_cast<LPARAM>(w))));
+ RECT need=r;DrawTextW(dc,s.c_str(),-1,&need,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+ r.top+=(std::max)(0L,(r.bottom-need.bottom)/2);DrawTextW(dc,s.c_str(),-1,&r,DT_WORDBREAK|DT_NOPREFIX);
+ SelectObject(dc,old);if(m==WM_PAINT)EndPaint(w,&p);return 0;}
+inline void centred(HWND c){SetWindowSubclass(c,centredProc,13,0);}
 // Width of a list's vertical scrollbar for the window's own DPI (Per-Monitor v2), not the system DPI.
 inline int scrollbarWidth(HWND w){static const auto forDpi=reinterpret_cast<int(WINAPI*)(int,UINT)>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"GetSystemMetricsForDpi"));return forDpi?forDpi(SM_CXVSCROLL,windowDpi(w)):GetSystemMetrics(SM_CXVSCROLL);}
 // Static text drawn straight on the window canvas (no own background); `extra` adds STATIC styles such as SS_ENDELLIPSIS.

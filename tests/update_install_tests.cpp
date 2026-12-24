@@ -34,15 +34,15 @@ int wmain(int argc,wchar_t** argv){
                  {"Waymark-Portable-Plain-0.9.9.6.zip",downloads+"Waymark-Portable-Plain-0.9.9.6.zip",100},
                  {"Waymark-File-Manager-0.9.9.6.zip",downloads+"Waymark-File-Manager-0.9.9.6.zip",100}};
   for(auto mode:{Mode::Packed,Mode::Setup,Mode::Plain,Mode::Files})CHECK(update_planner_0995::plan(bridge,mode).ready());
-  Result next{State::Newer,"0.9.9.7",FIXMERE_RELEASE_URL "tag/v0.9.9.7"};
-  const auto nextDownloads=std::string(FIXMERE_RELEASE_URL "download/v0.9.9.7/");
+  Result next{State::Newer,"99.0.0.1",FIXMERE_RELEASE_URL "tag/v99.0.0.1"}; /* always later than the version under test */
+  const auto nextDownloads=std::string(FIXMERE_RELEASE_URL "download/v99.0.0.1/");
   next.assets={{"SHA256SUMS.txt",nextDownloads+"SHA256SUMS.txt",400},
                {"SHA256SUMS.txt.sig",nextDownloads+"SHA256SUMS.txt.sig",64}};
   for(auto mode:{Mode::Packed,Mode::Setup,Mode::Plain,Mode::Files}){
    const auto asset=package(mode,next.version);
    next.assets.push_back({asset,nextDownloads+asset,100});
    CHECK(plan(next,mode).ready());
-   next.assets.back().url=std::string(oldReleases)+"download/v0.9.9.7/"+asset;
+   next.assets.back().url=std::string(oldReleases)+"download/v99.0.0.1/"+asset;
    CHECK(!plan(next,mode).ready());
    next.assets.pop_back();
   }

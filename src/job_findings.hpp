@@ -26,6 +26,9 @@ constexpr DWORD recordBytes=16*1024;
 constexpr size_t summaryChars=1000,wordChars=40,relatedMax=8;
 inline constexpr const wchar_t* unassigned=L"unassigned";
 
+// Records written before 0.9.9.6 carry the tools' former names; their ids stay as they were.
+inline std::wstring currentName(std::wstring tool){
+ return tool==L"WayFix"?L"Fixmere Repair":tool==L"WayBSOD"?L"Fixmere Crash Analyzer":tool==L"WayLog"?L"Fixmere Logs":tool;}
 struct Finding {
  std::wstring job,id;                     // job: 32 hex digits or "unassigned"; id: 32 hex digits (made when empty)
  std::uint64_t timeMs=0;                  // Unix time in ms (now when 0)
@@ -122,7 +125,7 @@ inline Parsed parse(std::string_view bytes,Finding& f){
   else if(key=="job")ok=text(f.job);
   else if(key=="id")ok=text(f.id);
   else if(key=="time_ms")ok=json.unsignedInteger(f.timeMs);
-  else if(key=="tool")ok=text(f.tool);
+  else if(key=="tool"){ok=text(f.tool);f.tool=currentName(std::move(f.tool));}
   else if(key=="type")ok=text(f.type);
   else if(key=="severity")ok=text(f.severity);
   else if(key=="outcome")ok=text(f.outcome);

@@ -609,6 +609,7 @@ src/target_lock.hpp
 src/temp_cleaner.cpp
 src/temp_cleaner_core.hpp
 src/tool_route_kind.hpp
+src/ui_radio.hpp
 src/ui_tokens.hpp
 src/vss_live.hpp
 src/fixmere_crash_analyzer.cpp
@@ -711,6 +712,7 @@ tests/network_catalog_space_tests.cpp
 tests/network_filter_tests.cpp
 tests/network_import_ui_tests.cpp
 tests/offline_windows_tests.cpp
+tests/packed_component_tests.cpp
 tests/pe_builder_reconnect_tests.cpp
 tests/pe_builder_tests.cpp
 tests/pe_hub_dpi_tests.cpp
@@ -820,6 +822,7 @@ src/network_catalog_fixmere_network.hpp
 src/network_catalog_download.hpp
 tests/fixtures/network-catalog-policy.tsv
 release-notes/0.9.9.6.txt
+release-notes/0.9.9.7.txt
 src/brand_migration.hpp
 tests/brand_migration_tests.cpp
 tools/release/bridge.py

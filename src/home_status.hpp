@@ -91,7 +91,7 @@ inline Cell cell(int index){
   return {f.totalBytes?gb(f.freeBytes)+L" free":L"-",std::wstring(L"of ")+(f.totalBytes?gb(f.totalBytes):L"?")+L" on "+f.drive+L":"+health,tone,f.health>=0?std::wstring(L"on ")+f.drive+L":"+health:std::wstring()};}
  case 2:if(f.crashes>0||f.restarts>0)return {std::to_wstring(f.crashes+f.restarts),crashLabel(f.crashes,f.restarts),3}; // a crash outranks disk and driver errors
   {const std::wstring where=f.storageDisk.empty()||f.storage<=0?L"":L" on "+f.storageDisk;
-  return {f.storage<0?L"-":std::to_wstring(f.storage),(f.storage==1?L"disk or driver error this week":L"disk and driver errors this week")+where,f.storage>0?2:f.storage==0?1:-1,(f.storage==1?L"error this week":L"errors this week")+where};}
+  return {f.storage<0?L"-":std::to_wstring(f.storage),(f.storage==1?L"disk or driver error this week":L"disk and driver errors this week")+where,f.storage>0?2:f.storage==0?1:-1,(f.storage==1?L"disk/driver error":L"disk/driver errors")+where};}
  default:return f.problems==0&&f.warnings>0?Cell{std::to_wstring(f.warnings),f.warnings==1?L"item to check in Fixmere Repair":L"items to check in Fixmere Repair",2}: /* warnings are "worth a look" in Fixmere Repair, not suggested fixes */
   Cell{f.problems<0?L"-":std::to_wstring(f.problems),f.problems==1?L"problem Fixmere Repair can repair":L"problems Fixmere Repair can repair",f.problems>0?3:f.problems==0?1:-1,f.problems==1?L"fixable problem":L"fixable problems"};
  }

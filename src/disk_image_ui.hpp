@@ -1,4 +1,6 @@
 #include "native_ui.hpp"
+#include "ui_radio.hpp"
+#include "grouped_list.hpp"
 #include "hive_chooser.hpp"
 #include "fixmere_local.hpp"
 #include "drive_health_ui.hpp"
@@ -82,7 +84,7 @@ static bool statusInline=false; /* image-list pages show a one-line status in th
 static bool bannerBody=false;static int bannerH=44; /* disk pages draw the status detail inside the banner, under the headline */
 static void showBannerText(){const std::wstring body=text(statusBox);SetWindowTextW(banner,(statusInline&&!body.empty()&&body.find(L'\n')==std::wstring::npos?statusHeadline+L" - "+body:statusHeadline).c_str());InvalidateRect(banner,nullptr,FALSE);}
 static void placeBanner(){ui::place(banner,bannerX,bannerY,std::max(40,bannerW-(fixWanted?220:0)),bannerH);if(fixWanted)ui::place(fixButton,bannerX+bannerW-212,bannerY+4,212,36);}
-static void status(int level,const std::wstring&headline,const std::wstring&body=L""){statusLevel=level;statusHeadline=headline;SetWindowTextW(statusBox,body.c_str());showBannerText();
+static void status(int level,const std::wstring&headline,const std::wstring&body=L""){statusLevel=level;statusHeadline=headline;SetWindowTextW(statusBox,body.c_str());ui::named(statusBox,headline.c_str());showBannerText();
  fixRelease=!job&&(headline+body).find(live::releaseHint)!=std::wstring::npos;fixWanted=fixRelease||(!ui::elevated()&&(headline+body).find(L"as administrator")!=std::wstring::npos);
  SetWindowTextW(fixButton,fixRelease?live::releaseHint:L"Restart as administrator");ShowWindow(fixButton,fixWanted?SW_SHOWNA:SW_HIDE);if(bannerW)placeBanner();}
 // A job shows a progress view; when it ends, its result view stays until Done.
@@ -204,7 +206,7 @@ static void modeChanged(HWND w){if(displayedMode==1)savedImageDestination=text(d
  static const wchar_t*about[]={L"",L"Save a disk or SD card as a compressed Fixmere image (.wimg).",L"Check that an image is intact before you rely on it.",L"Copy one disk onto another. The destination's contents are replaced.",L"Write an image back onto a disk. The destination's contents are replaced."};
  EnableWindow(zeroBox,SendMessageW(eraseBox,BM_GETCHECK,0,0)==BST_CHECKED); // Write zeros is a sub-option of Erase disk
  SetWindowTextW(subtitle,about[mode()]);
- if(capture||physicalPath(text(sourceBox)))SetWindowTextW(sourceBox,L"");SetWindowTextW(sourceLabel,cloning?L"Source disk":capture?L"Disk to capture":L"Existing images");SetWindowTextW(GetDlgItem(w,102),L"Refresh disks");if(capture)EnableWindow(GetDlgItem(w,105),FALSE);for(int i=1;i<Operations;++i){auto b=GetDlgItem(w,120+i);if(i==operation)SetPropW(b,L"FixmerePrimary",(HANDLE)1);else RemovePropW(b,L"FixmerePrimary");InvalidateRect(b,nullptr,FALSE);}
+ if(capture||physicalPath(text(sourceBox)))SetWindowTextW(sourceBox,L"");SetWindowTextW(sourceLabel,cloning?L"Source disk":capture?L"Disk to capture":L"Existing images");ui::named(diskCombo,text(sourceLabel).c_str());SetWindowTextW(GetDlgItem(w,102),L"Refresh disks");if(capture)EnableWindow(GetDlgItem(w,105),FALSE);for(int i=1;i<Operations;++i){auto b=GetDlgItem(w,120+i);if(i==operation)SetPropW(b,L"FixmerePrimary",(HANDLE)1);else RemovePropW(b,L"FixmerePrimary");InvalidateRect(b,nullptr,FALSE);}
  SetWindowTextW(eraseBox,L"Erase disk first (remove its old partitions)");
  SetWindowTextW(zeroBox,L"Also write zeros over the whole disk (slow)");
  SetWindowTextW(destinationLabel,erasing?L"Destination disk":verify?L"Reference SHA-256 (optional)":L"Save image as");
@@ -215,7 +217,7 @@ static void modeChanged(HWND w){if(displayedMode==1)savedImageDestination=text(d
   SetPropW(GetDlgItem(w,105),L"FixmereDanger",(HANDLE)1);
  }
  EnableWindow(GetDlgItem(w,102),capture||restoring);EnableWindow(GetDlgItem(w,104),capture);EnableWindow(GetDlgItem(w,100),!capture);EnableWindow(sourceBox,!capture);EnableWindow(GetDlgItem(w,101),!verify&&!erasing);
- if(cloning)status(toneInfo,L"Choose the source and destination disks",L"The destination's partitions and data are replaced. Tick Live clone to copy a mounted or running disk; otherwise the source must be offline. A smaller destination works when every partition fits. Cancelling or a failure leaves the destination incomplete; there is no rollback.");
+ if(cloning)status(toneInfo,L"Choose the source and destination disks",L"The destination's partitions and data are replaced. Turn on Live clone to copy a mounted or running disk; otherwise the source must be offline. A smaller destination works when every partition fits. Cancelling or a failure leaves the destination incomplete; there is no rollback.");
  else if(verify)verifyStatus();
  else if(capture)status(toneInfo,L"Choose the disk or SD card to capture",L"A mounted disk has its volumes locked while it is read (close Explorer windows on it first); an in-use NTFS volume, such as the running C:, is read through a VSS snapshot.");
  namingEdit=true;if(namingMode())SetWindowTextW(destinationBox,savedImageDestination.c_str());else if(verify)SetWindowTextW(destinationBox,savedVerifyReference.c_str());namingEdit=false;displayedMode=mode();if(namingMode())applyImageNaming(w,false);
@@ -276,11 +278,14 @@ static std::vector<SaveDrive> saveDrives(){
  });
  return out;
 }
+static const physical::Disk* pick(HWND combo);
+static uint64_t captureEstimate(const physical::Disk* disk);
 static void autoDestination(HWND w){
  if(mode()!=1||manualSaveFolder)return;
  const auto drives=saveDrives();
  if(drives.empty())return;
- const auto best=drives.front().root+L"Images";
+ const auto need=captureEstimate(pick(diskCombo));const auto roomy=std::find_if(drives.begin(),drives.end(),[need](const SaveDrive& d){return d.free>=need;});
+ const auto best=(roomy==drives.end()?drives.front():*roomy).root+L"Images";
  if(_wcsicmp(namingFolder.c_str(),best.c_str())){namingFolder=best;applyImageNaming(w,true);}
 }
 static void choose(HWND w,bool save);
@@ -292,7 +297,7 @@ static void chooseSaveDrive(HWND w){const auto drives=saveDrives();HMENU m=Creat
  if(pick==1000)choose(w,true);else if(pick&&pick<=drives.size()){manualSaveFolder=true;namingFolder=drives[pick-1].root+L"Images";applyImageNaming(w,true);}}
 static void followDisk(HWND w){if(namingMode()&&text(nameBox).empty()&&!_wcsicmp(text(destinationBox).c_str(),autoNamed.c_str()))applyImageNaming(w,true);else showHardwareSelection(w);autoDestination(w);}
 static void showHardwareSelection(HWND w){
- if(mode()==4&&restoreStep==0){if(resultShown)return;resetReview(w); /* the finished job's result stays until Done; an image list refresh must not replace it */ if(text(sourceBox).empty())status(toneInfo,L"Select an image to restore",L"Pick an image in the list, choose Other image to open one, or drop a .wimg onto this window. Then select Restore.");else status(toneInfo,L"Selected "+fs::path(text(sourceBox)).filename().wstring(),L"Select Restore to choose the destination disk.");return;}
+ if(mode()==4&&restoreStep==0){if(resultShown)return;resetReview(w); /* the finished job's result stays until Done; an image list refresh must not replace it */ if(text(sourceBox).empty())status(toneInfo,L"Select an image to restore",L"Pick an image in the list, choose Open image to open one, or drop a .wimg onto this window. Then select Restore.");else status(toneInfo,L"Selected "+fs::path(text(sourceBox)).filename().wstring(),L"Select Restore to choose the destination disk.");return;}
  if(hardwareMode()&&hardwareScan){EnableWindow(GetDlgItem(w,105),FALSE);if(mode()==3)imageLayout(w);return;}showLevel(); // the estimate follows the chosen disk
  // A drive that reports it is failing: capture with Skip unreadable sectors, so one bad sector does not stop the job.
  if(mode()==1){static bool skipAuto=false;const auto i=SendMessageW(diskCombo,CB_GETCURSEL,0,0);const bool failing=i>=0&&size_t(i)<hardwareDisks.size()&&hardwareDisks[size_t(i)].health.level==2;
@@ -305,6 +310,7 @@ static void showHardwareSelection(HWND w){
  auto index=SendMessageW(diskCombo,CB_GETCURSEL,0,0);if(index<0||size_t(index)>=hardwareDisks.size()){EnableWindow(GetDlgItem(w,105),FALSE);if(mode()==1)imageLayout(w);return;}
  auto&d=hardwareDisks[size_t(index)];auto reason=sourceReason(d);bool ready=reason.empty()&&(mode()!=1||namingValid);int level=reason.empty()?toneGood:toneBad;
  std::wstring head=reason.empty()?(mode()==1?L"Ready to capture":L"Source ready"):L"Source unavailable",body=reason.empty()&&mode()==1?std::wstring():(reason.empty()?std::wstring(liveMode()?L"Its drives stay usable: a drive in use, like the running Windows, is read from a snapshot taken at Start.":L"The source is offline and is read as is."):reason)+L"\r\n"+identityLine(d); // capture: the disk row and partition bar say the rest
+ if(mode()==3&&!liveMode()&&!reason.empty()&&physical::liveSourceUnavailable(d).empty()){head=L"Turn on Live clone to use this disk";level=toneInfo;body=L"It is in use by this Windows. Live clone reads it from a snapshot.\r\n"+identityLine(d);}
  if(mode()==1)SetWindowTextW(sourceBox,ready?(L"\\\\.\\PhysicalDrive"+std::to_wstring(d.state.number)).c_str():L"");
  if(mode()==3){auto target=SendMessageW(targetCombo,CB_GETCURSEL,0,0);if(target>=0&&size_t(target)<hardwareDisks.size()){auto&t=hardwareDisks[size_t(target)];auto why=targetReason(t);
   if(index==target)why=L"Choose a different disk. The source and destination cannot be the same.";
@@ -315,6 +321,9 @@ static void showHardwareSelection(HWND w){
  if(mode()==1&&ready&&sameCaptureDisk(text(destinationBox),d.state.number)){
   head=L"Choose a folder on another disk";level=toneWarn;ready=false;
  }
+ if(mode()==1&&ready){ULARGE_INTEGER room{};const auto need=captureEstimate(&d);
+  try{const auto place=existingDestinationAncestor(fs::path(text(destinationBox)).parent_path());
+   if(need&&GetDiskFreeSpaceExW(place.c_str(),&room,nullptr,nullptr)&&room.QuadPart<need){head=L"The image may not fit";level=toneWarn;body=L"It needs about "+sizeLabel(need)+L"; "+place.root_name().wstring()+L" has "+sizeLabel(room.QuadPart)+L" free. Choose another folder"+(selectedCompression==comboIndex(wimg::High)?L".":L", or High for a smaller image.");}}catch(const std::exception&){}} /* an estimate only warns; Start checks the folder itself */
  if(mode()==1&&!namingValid){head=L"Fix the image name or pattern";level=toneBad;body=text(namingHelp)+L"\r\n\r\n"+body;}
  EnableWindow(GetDlgItem(w,105),ready);status(level,head,body);if(mode()==1||mode()==3)imageLayout(w);
 }
@@ -373,7 +382,7 @@ static std::wstring captureOutputReview(const CaptureStart& capture,ULONGLONG by
   L"\r\nOptions:   compression "+std::wstring(levelName(capture.level))+L", intelligent sector copy "+
   (capture.freeSpace?L"on (free space skipped on NTFS, FAT and exFAT)":L"off (every sector)")+
   (capture.resuming?L"\r\n"+std::wstring(retainedComment):capture.comment.empty()?L"":L", comment: "+capture.comment)+
-  (capture.freeSpace?L"\r\nFixmereDisk may skip paging and hibernation data when it can verify their disk locations. A restore with a cleared hibernation header discards the saved session and starts Windows cold.":L"")+
+  (capture.freeSpace?L"\r\nFixmere Disk may skip paging and hibernation data when it can verify their disk locations. A restore with a cleared hibernation header discards the saved session and starts Windows cold.":L"")+
   (capture.verify?L"\r\nCheck:     the finished image is decoded and compared with the SHA-256 taken while the disk was read":L"\r\nCheck:     Verify after capture is off. Run Verify image before relying on the image.");
 }
 static bool preflight(HWND w,CaptureStart* captureStart=nullptr,CaptureDiscard* discard=nullptr){
@@ -398,7 +407,7 @@ static bool preflight(HWND w,CaptureStart* captureStart=nullptr,CaptureDiscard* 
    reviewedClone=std::move(checked);
    review=L"IMAGE (read only):\r\n"+r.image+(r.imageInfo.empty()?L"":L"\r\n"+r.imageInfo)+L"\r\nSize: "+sizeLabel(r.from.state.bytes)+L" | "+physical::wide(r.from.state.layout)+L" | read with the destination's "+std::to_wstring(r.to.state.logical)+L"-byte sectors";
    if(const auto warning=physical::interruptedWriterReview(r);!warning.empty())review+=L"\r\n\r\n"+warning;
-   if(r.verifyBeforeWrite||partial||r.grow||r.rawMbr)review+=L"\r\nFixmereDisk checks the recorded image SHA-256 before writing to the disk.";
+   if(r.verifyBeforeWrite||partial||r.grow||r.rawMbr)review+=L"\r\nFixmere Disk checks the recorded image SHA-256 before writing to the disk.";
    else if(r.ranges.empty()&&r.expected.empty())review+=L"\r\nRaw image with no .sha256 file: the restore is checked by a double read and a full read-back only.";
    if(!partial&&r.from.state.bytes>r.to.state.bytes)review+=L"\r\nDestination is smaller by "+sizeLabel(r.from.state.bytes-r.to.state.bytes)+L": every partition fits, and the image's trailing unallocated space is left out.";
    if(!r.ranges.empty()){std::wstring which;for(auto&range:r.ranges)for(size_t i=0;i<r.imageParts.size();++i)if(r.imageParts[i].start==range.first)which+=(which.empty()?L"":L", ")+std::to_wstring(i+1)+L" ("+r.imageParts[i].kind+L", "+sizeLabel(r.imageParts[i].length)+L")";
@@ -613,11 +622,11 @@ static bool offerResume(HWND w,CaptureStart& capture,CaptureDiscard& discard){
  const bool empty=j.chunks.empty();
  const bool legacy=empty||j.format<2||j.source!=token||unowned||needsLive;
  c.pszMainInstruction=empty?L"Start a new capture?":needsLive?L"Start a new offline capture?":legacy?L"Discard the older interrupted capture?":L"Resume the interrupted capture?";
- const std::wstring content=(empty?L"No resumable data was saved for\n":percent+L"% of this disk was captured into\n")+image+(unowned?L"\nFixmereDisk could not verify ownership of the saved snapshots. Discard leaves them on disk.":needsLive?L"\nThis capture needs the previous live volume view. Start a new capture to read the disk offline.":empty?L"":legacy?L"\nStart a new capture to keep identifying disk details out of the image.":L"\nA resumed capture keeps the settings it started with: "+std::wstring(levelName(j.compression))+L" compression, free space "+(j.free?L"skipped.":L"included."));c.pszContent=content.c_str();
+ const std::wstring content=(empty?L"No resumable data was saved for\n":percent+L"% of this disk was captured into\n")+image+(unowned?L"\nFixmere Disk could not verify ownership of the saved snapshots. Discard leaves them on disk.":needsLive?L"\nThis capture needs the previous live volume view. Start a new capture to read the disk offline.":empty?L"":legacy?L"\nStart a new capture to keep identifying disk details out of the image.":L"\nA resumed capture keeps the settings it started with: "+std::wstring(levelName(j.compression))+L" compression, free space "+(j.free?L"skipped.":L"included."));c.pszContent=content.c_str();
  const wchar_t* resumeText=j.bootStores.empty()
-  ?L"Resume the capture\nFixmereDisk reads the saved part again and compares it with the source. If the source has changed, the capture starts over."
+  ?L"Resume the capture\nFixmere Disk reads the saved part again and compares it with the source. If the source has changed, the capture starts over."
   :L"Resume the capture\nIf the EFI partition was already copied, Fixmere Disk keeps that copy. It checks the other saved data against the source. If that data has changed, the capture starts over.";
- TASKDIALOG_BUTTON choices[]={{IDYES,resumeText},{IDNO,L"Start a new capture\nFixmereDisk discards the interrupted capture and any snapshots it can verify after you confirm Start."}};
+ TASKDIALOG_BUTTON choices[]={{IDYES,resumeText},{IDNO,L"Start a new capture\nFixmere Disk discards the interrupted capture and any snapshots it can verify after you confirm Start."}};
  c.pButtons=legacy?choices+1:choices;c.cButtons=legacy?1:2;c.nDefaultButton=IDCANCEL;c.dwCommonButtons=TDCBF_CANCEL_BUTTON;
  const int answer=ui::askConfig(c);if(answer!=IDNO&&(legacy||answer!=IDYES))return false;
  if(answer==IDYES){
@@ -648,7 +657,7 @@ if(mode()==2&&batch.empty()){auto paths=folderSelection();if(!paths.empty()){bat
 if(job)return;
  CaptureStart capture;CaptureDiscard discard;
  if(!preflight(w,&capture,&discard)){if(batchAt==0)batch.clear();return;}
- bool erasing=mode()==3||mode()==4;auto prompt=review+L"\r\n\r\nContinue with this reviewed operation?";if(erasing&&reviewedClone){auto&r=*reviewedClone;prompt=std::wstring(r.live?L"LIVE CLONE: source volumes are locked (or snapshotted with VSS if in use) at Start; later changes on the source are not copied.\r\n":L"")+(r.restore?L"IMAGE: "+r.image:L"SOURCE: Disk "+std::to_wstring(r.from.state.number)+L" | "+r.from.model+L" | serial "+r.from.serial)+L"\r\n\r\nDESTINATION: Disk "+std::to_wstring(r.to.state.number)+L" | "+r.to.model+L" | serial "+r.to.serial+L" | "+r.to.bus+L"\r\nHardware identity: "+r.to.hardwareId+L"\r\nCapacity: "+physical::capacityLabel(r.to.state.bytes)+(r.ranges.empty()?L"\r\n\r\nEXISTING DESTINATION PARTITIONS / DATA WILL BE REPLACED.\r\n":L"\r\n\r\nTHE TICKED PARTITIONS ON THIS DISK WILL BE REPLACED; the others are not written.\r\n")+(!r.ranges.empty()?L"":r.erase==2?L"ERASE DISK + WRITE ZEROS: the rest of the destination is overwritten with zeros (slow).":r.erase==1?L"ERASE DISK: the destination's old partitions are removed.":L"Space beyond the copied data is not erased.")+L"\r\nCancellation/failure leaves it incomplete. There is no rollback.\r\n\r\n"+(r.restore?(r.ranges.empty()?L"Restore the image to this destination?":L"Restore the selected partitions?"):L"Erase this specific destination and clone the reviewed source?")+((r.verifyBeforeWrite||!r.ranges.empty()||r.grow||r.rawMbr)?L"\r\n\r\nFixmereDisk will verify the image SHA-256 before writing to the destination.":L"");}
+ bool erasing=mode()==3||mode()==4;auto prompt=review+L"\r\n\r\nContinue with this reviewed operation?";if(erasing&&reviewedClone){auto&r=*reviewedClone;prompt=std::wstring(r.live?L"LIVE CLONE: source volumes are locked (or snapshotted with VSS if in use) at Start; later changes on the source are not copied.\r\n":L"")+(r.restore?L"IMAGE: "+r.image:L"SOURCE: Disk "+std::to_wstring(r.from.state.number)+L" | "+r.from.model+L" | serial "+r.from.serial)+L"\r\n\r\nDESTINATION: Disk "+std::to_wstring(r.to.state.number)+L" | "+r.to.model+L" | serial "+r.to.serial+L" | "+r.to.bus+L"\r\nHardware identity: "+r.to.hardwareId+L"\r\nCapacity: "+physical::capacityLabel(r.to.state.bytes)+(r.ranges.empty()?L"\r\n\r\nEXISTING DESTINATION PARTITIONS / DATA WILL BE REPLACED.\r\n":L"\r\n\r\nTHE TICKED PARTITIONS ON THIS DISK WILL BE REPLACED; the others are not written.\r\n")+(!r.ranges.empty()?L"":r.erase==2?L"ERASE DISK + WRITE ZEROS: the rest of the destination is overwritten with zeros (slow).":r.erase==1?L"ERASE DISK: the destination's old partitions are removed.":L"Space beyond the copied data is not erased.")+L"\r\nCancellation/failure leaves it incomplete. There is no rollback.\r\n\r\n"+(r.restore?(r.ranges.empty()?L"Restore the image to this destination?":L"Restore the selected partitions?"):L"Erase this specific destination and clone the reviewed source?")+((r.verifyBeforeWrite||!r.ranges.empty()||r.grow||r.rawMbr)?L"\r\n\r\nFixmere Disk will verify the image SHA-256 before writing to the destination.":L"");}
  if(erasing&&reviewedClone){
   if(const auto warning=physical::interruptedWriterReview(*reviewedClone);!warning.empty())prompt+=L"\r\n\r\n"+warning;
  }
@@ -778,33 +787,33 @@ static std::vector<MapRow> mapRows(){
 static MapRow jobRow;
 // Approximate image sizes use the existing Windows-file sample. Throughput depends
 // on the selected disk and the codec, so all four numbers are estimates.
+static constexpr double compressedShare[]={1.0,0.55,0.47,0.37};
 static std::wstring compressionCaption(int at,uint64_t data,ULONGLONG readRate){
  static const wchar_t*const labels[]={L"None",L"Low",L"Medium",L"High"};
  if(!data)return labels[at];
- const double share[]={1.0,0.55,0.47,0.37};
  const double codecRate[]={0,250e6,125e6,3.2e6*double(wimg::workers())};
  const double rate=readRate?double(readRate):100e6;
  const double minutes=double(data)/(at?std::min(rate,codecRate[at]):rate)/60;
  const auto time=minutes>=90?std::to_wstring(uint64_t(minutes/60+0.5))+L"h":
                             std::to_wstring(std::max(uint64_t(1),uint64_t(minutes+0.5)))+L"m";
- return std::wstring(labels[at])+L" \u00B7 "+image::sizeLabel(uint64_t(double(data)*share[at]))+L" \u00B7 "+time;
+ return std::wstring(labels[at])+L" \u00B7 "+image::sizeLabel(uint64_t(double(data)*compressedShare[at]))+L" \u00B7 "+time;
 }
+static uint64_t captureData(const physical::Disk* disk){
+ if(!disk)return 0;
+ if(!captureFreeSpace(disk,SendMessageW(intelligentBox,BM_GETCHECK,0,0)==BST_CHECKED)||disk->parts.empty())return disk->state.bytes;
+ uint64_t data=0;for(const auto& part:disk->parts)data+=part.used?part.used:part.length;
+ return data;
+}
+static uint64_t captureEstimate(const physical::Disk* disk){return uint64_t(double(captureData(disk))*compressedShare[selectedCompression]);}
 static void showLevel(){
  const auto* disk=mode()==1?pick(diskCombo):nullptr;
- uint64_t data=0;
- if(disk){
-  if(captureFreeSpace(disk,SendMessageW(intelligentBox,BM_GETCHECK,0,0)==BST_CHECKED)&&!disk->parts.empty())
-   for(const auto& part:disk->parts)data+=part.used?part.used:part.length;
-  else data=disk->state.bytes;
- }
+ const uint64_t data=captureData(disk);
  const auto rate=disk&&!disk->state.identity.empty()&&disk->state.identity==measuredSpeed.identity?measuredSpeed.bytesPerSecond:0;
  for(int i=0;i<4;++i){
-  if(i==selectedCompression)SetPropW(levelButtons[i],L"FixmereSelected",(HANDLE)1);
-  else RemovePropW(levelButtons[i],L"FixmereSelected");
   const auto caption=compressionCaption(i,data,rate);
   if(text(levelButtons[i])!=caption)SetWindowTextW(levelButtons[i],caption.c_str());
-  InvalidateRect(levelButtons[i],nullptr,FALSE);
  }
+ ui::radios(levelButtons,4,selectedCompression,L"Compression");
  const std::wstring note=(data?(rate?L"Estimates use Test speed. ":L"Estimates use a typical read speed. "):L"")+
                          std::wstring(L"High uses more CPU time to make a smaller image.");
  SetWindowTextW(levelNote,note.c_str());
@@ -818,10 +827,31 @@ static void completeJobRow(const Result& result){
 }
 static void snapshotJobRow(){auto rows=mapRows();jobRow=(mode()==3||mode()==4)&&rows[2].known?rows[2]:rows[0];}
 // Hover text for every drawn box, so narrow partitions (EFI, MSR, recovery) can still be read in full.
-struct HitBox {HWND owner;RECT r;std::wstring tip;};static std::vector<HitBox> hitBoxes;static HWND layoutTip;static int hoverBox=-1;
-static LRESULT CALLBACK layoutHover(HWND h,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){if(m==WM_MOUSEMOVE){POINT p{GET_X_LPARAM(b),GET_Y_LPARAM(b)};int found=-1;for(size_t i=0;i<hitBoxes.size();++i)if(hitBoxes[i].owner==h&&PtInRect(&hitBoxes[i].r,p))found=int(i);if(found!=hoverBox){hoverBox=found;SendMessageW(layoutTip,TTM_POP,0,0);SendMessageW(layoutTip,TTM_ACTIVATE,found>=0,0);}}
+struct HitBox {HWND owner;RECT r;std::wstring tip,row;};static std::vector<HitBox> hitBoxes;static HWND layoutTip,mapTip;static int hoverBox=-1;
+// The keyboard reads the same details: Tab reaches a map, the arrow keys go from block to block. The map's name carries them to screen readers.
+static void drawMap(DRAWITEMSTRUCT*p);
+static void hideMapTip(){TTTOOLINFOW t{};t.cbSize=sizeof(t);t.hwnd=GetParent(mapTip);t.uId=1;SendMessageW(mapTip,TTM_TRACKACTIVATE,FALSE,LPARAM(&t));}
+static void readMap(HWND h,int at){
+ {HDC dc=CreateCompatibleDC(nullptr);DRAWITEMSTRUCT p{};p.CtlType=ODT_STATIC;p.CtlID=UINT(GetDlgCtrlID(h));p.hwndItem=h;p.hDC=dc;GetClientRect(h,&p.rcItem);drawMap(&p);DeleteDC(dc);} /* the blocks as they are now, also when the map is scrolled out of view */
+ std::vector<HitBox> own;for(auto&x:hitBoxes)if(x.owner==h)own.push_back(x);
+ if(own.empty()){SetPropW(h,L"FixmereMapAt",(HANDLE)1);SetWindowTextW(h,L"No disk layout to show yet");hideMapTip();return;}
+ at=std::clamp(at,0,int(own.size())-1);SetPropW(h,L"FixmereMapAt",HANDLE(INT_PTR(at+1)));auto& box=own[size_t(at)];
+ std::wstring line=box.tip;for(size_t i=0;(i=line.find(L'\n',i))!=line.npos;i+=2)line.replace(i,1,L", ");
+ SetWindowTextW(h,(box.row+L", "+std::to_wstring(at+1)+L" of "+std::to_wstring(own.size())+L": "+line).c_str());InvalidateRect(h,nullptr,FALSE);
+ TTTOOLINFOW t{};t.cbSize=sizeof(t);t.hwnd=GetParent(mapTip);t.uId=1;t.lpszText=box.tip.data();POINT at0{box.r.left,box.r.bottom+ui::d(4)};ClientToScreen(h,&at0);
+ SendMessageW(mapTip,TTM_UPDATETIPTEXTW,0,LPARAM(&t));SendMessageW(mapTip,TTM_TRACKPOSITION,0,MAKELPARAM(at0.x,at0.y));SendMessageW(mapTip,TTM_TRACKACTIVATE,IsWindowVisible(h),LPARAM(&t));}
+static LRESULT CALLBACK layoutHover(HWND h,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
+ const int now=int(INT_PTR(GetPropW(h,L"FixmereMapAt")))-1;
+ if(m==WM_GETDLGCODE)return DefSubclassProc(h,m,a,b)|DLGC_WANTARROWS;
+ if(m==WM_SETFOCUS)readMap(h,0);
+ if(m==WM_KEYDOWN&&now>=0){const int to=a==VK_LEFT||a==VK_UP?now-1:a==VK_RIGHT||a==VK_DOWN?now+1:a==VK_HOME?0:a==VK_END?INT_MAX:-2;if(to>-2){readMap(h,to);return 0;}}
+ if(m==WM_KILLFOCUS||m==WM_NCDESTROY){RemovePropW(h,L"FixmereMapAt");hideMapTip();InvalidateRect(h,nullptr,FALSE);}
+ if(m==WM_WINDOWPOSCHANGED&&now>=0){const auto done=DefSubclassProc(h,m,a,b);readMap(h,now);return done;} /* scrolled or resized: the details follow their block */
+ if(m==WM_MOUSEMOVE){POINT p{GET_X_LPARAM(b),GET_Y_LPARAM(b)};int found=-1;for(size_t i=0;i<hitBoxes.size();++i)if(hitBoxes[i].owner==h&&PtInRect(&hitBoxes[i].r,p))found=int(i);if(found!=hoverBox){hoverBox=found;SendMessageW(layoutTip,TTM_POP,0,0);SendMessageW(layoutTip,TTM_ACTIVATE,found>=0,0);}}
  if(m==WM_MOUSELEAVE)hoverBox=-1;if(m==WM_NCDESTROY)RemoveWindowSubclass(h,layoutHover,3);return DefSubclassProc(h,m,a,b);}
-static void addLayoutTip(HWND w,HWND control){if(!layoutTip){layoutTip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_NOPREFIX|TTS_ALWAYSTIP,0,0,0,0,w,nullptr,nullptr,nullptr);SendMessageW(layoutTip,TTM_SETMAXTIPWIDTH,0,ui::d(320));}
+static void addLayoutTip(HWND w,HWND control){if(!layoutTip){layoutTip=CreateWindowExW(WS_EX_TOPMOST,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_NOPREFIX|TTS_ALWAYSTIP,0,0,0,0,w,nullptr,nullptr,nullptr);SendMessageW(layoutTip,TTM_SETMAXTIPWIDTH,0,ui::d(320));
+  mapTip=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TRANSPARENT,TOOLTIPS_CLASSW,nullptr,WS_POPUP|TTS_NOPREFIX|TTS_ALWAYSTIP,0,0,0,0,w,nullptr,nullptr,nullptr);SendMessageW(mapTip,TTM_SETMAXTIPWIDTH,0,ui::d(320));
+  TTTOOLINFOW t{};t.cbSize=sizeof(t);t.uFlags=TTF_TRACK|TTF_ABSOLUTE;t.hwnd=w;t.uId=1;wchar_t none[]=L"";t.lpszText=none;SendMessageW(mapTip,TTM_ADDTOOLW,0,LPARAM(&t));}
  TTTOOLINFOW t{};t.cbSize=sizeof(t);t.uFlags=TTF_IDISHWND|TTF_SUBCLASS;t.hwnd=w;t.uId=UINT_PTR(control);t.lpszText=LPSTR_TEXTCALLBACKW;SendMessageW(layoutTip,TTM_ADDTOOLW,0,LPARAM(&t));SetWindowSubclass(control,layoutHover,3,0);}
 // The disk drawings keep their soft tints in the normal theme and use system colours in High Contrast (ui:: has no token for these tints).
 // Small icons of the image list at the current DPI; the previous list is destroyed, so call again after a DPI change.
@@ -873,14 +903,14 @@ static void drawDisk(HWND owner,HDC dc,RECT r,const MapRow&row,bool compact,cons
     reached=replaced?ticked*progress:-1.0;start=before;}
    if(start<reached){COLORREF copied,unused;ui::tone(shown.state==1?1:shown.state==2?3:0,copied,unused);if(ui::highContrast)copied=GetSysColor(COLOR_BTNFACE);RECT done=b;InflateRect(&done,-1,-1);done.right=done.left+LONG(double(done.right-done.left)*std::min(1.0,(reached-start)/double(std::max<uint64_t>(g.length,1))));if(done.right-done.left>=ui::d(8))ui::roundRect(dc,done,ui::d(4),copied,CLR_NONE);}}
   std::wstring first,second,size;
-  if(g.part){auto&p=*g.part;first=(p.number?std::to_wstring(p.number)+L" - ":L"")+(p.label.empty()?p.kind:p.label)+(p.letter.empty()?L"":L" ("+p.letter+L")");second=std::wstring(p.active?L"Active - ":L"")+(p.fs.empty()?p.kind:(p.kind==L"Data"||p.kind==L"NTFS"||p.kind==L"FAT32"||p.kind==L"FAT"?p.fs:p.kind+L" - "+p.fs));size=p.used?image::sizeLabel(p.used)+L" of "+image::sizeLabel(p.length)+L" used":image::sizeLabel(p.length);}
+  if(g.part){auto&p=*g.part;first=(p.number?std::to_wstring(p.number)+L" ":L"")+(p.label.empty()?p.kind:p.label)+(p.letter.empty()?L"":L" ("+p.letter+L")");second=std::wstring(p.active?L"Active - ":L"")+(p.fs.empty()?p.kind:(p.kind==L"Data"||p.kind==L"NTFS"||p.kind==L"FAT32"||p.kind==L"FAT"?p.fs:p.kind+L" - "+p.fs));size=p.used?image::sizeLabel(p.used)+L" of "+image::sizeLabel(p.length)+L" used":image::sizeLabel(p.length);}
   else{first=g.kind==1||g.kind==3?L"Unallocated":g.kind==2?L"Zeros":L"Old partitions removed";size=image::sizeLabel(g.length);}
-  hitBoxes.push_back({owner,b,first+(second.empty()?L"":L"\n"+second)+L"\n"+size+(replaced?(resultShown?L"\nTicked for this restore":L"\nWill be replaced"):L"")});
+  hitBoxes.push_back({owner,b,first+(second.empty()?L"":L"\n"+second)+L"\n"+size+(replaced?(resultShown?L"\nTicked for this restore":L"\nWill be replaced"):L""),row.name==L"Now"?L"Destination now":row.name});
   RECT t=b;InflateRect(&t,-ui::d(8),0);
   const auto fits=[&](const std::wstring& s,HFONT font){SelectObject(dc,font);SIZE z{};GetTextExtentPoint32W(dc,s.c_str(),int(s.size()),&z);return z.cx<=t.right-t.left;};
   if(g.part){auto&p=*g.part;if(!fits(first,ui::strong)){const std::wstring name=(p.label.empty()?p.kind:p.label)+(p.letter.empty()?L"":L" ("+p.letter+L")"),number=p.number?std::to_wstring(p.number)+L" ":L"";
-   /* shorter forms keep the partition number as long as it fits, so a block reads "4 Recovery", never a bare "Recovery" */
-   first.clear();for(const auto& candidate:{number+name,name==p.kind?std::wstring():number+p.kind,name,p.kind})if(!candidate.empty()&&fits(candidate,ui::strong)){first=candidate;break;}}}
+   /* shorter forms keep the partition number as long as it fits, so a block reads "4 Recovery" or "4 Reco...", never a bare "Recovery" */
+   first=number+(fits(number+name,ui::strong)||!fits(number+p.kind,ui::strong)?name:p.kind);}}
   if(first.empty()||width<ui::d(44)){ // too narrow: a centred number, and its name under the bar
    const std::wstring tag=g.part&&g.part->number?std::to_wstring(g.part->number):L"";
    if(width>=ui::d(12)&&!tag.empty()){SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::ink);RECT c=b;DrawTextW(dc,tag.c_str(),-1,&c,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);}
@@ -902,22 +932,36 @@ struct DiskState {std::wstring label;int level;};
 static DiskState diskState(const physical::Disk&d,bool target,bool live){const auto why=target?targetReason(d):live?physical::liveSourceUnavailable(d):physical::sourceUnavailable(d);if(why.empty())return {target?L"Can be overwritten":L"Ready",toneGood};
  if(target&&mode()==4&&physical::imageDiskConflict(imageSourceDisks,d.state.number)==physical::ImageDiskConflict::OnDestination)return {L"Holds this image",toneBad};
  if(target&&(d.state.running||!d.osKnown))return {L"Windows disk",toneBad};if(!d.rawReadable&&d.rawReadError==ERROR_ACCESS_DENIED)return {L"Needs administrator",toneWarn};if(target&&d.state.readOnly)return {L"Read-only",toneWarn};
-if(!target&&!live&&!d.state.offline&&d.rawReadable)return {L"Tick Live clone",toneWarn};return {L"Unavailable",toneBad};}
-static void drawDiskItem(DRAWITEMSTRUCT*p){HDC dc=p->hDC;RECT r=p->rcItem;const bool field=(p->itemState&ODS_COMBOBOXEDIT)!=0,selected=(p->itemState&ODS_SELECTED)&&!field;
- HBRUSH back=CreateSolidBrush(selected?ui::tintAccent():ui::white);FillRect(dc,&r,back);DeleteObject(back);SetBkMode(dc,TRANSPARENT);auto oldFont=SelectObject(dc,ui::body);const int pad=ui::d(12);
+if(!target&&!live&&!d.state.offline&&d.rawReadable)return {L"Turn on Live clone",toneWarn};return {L"Unavailable",toneBad};}
+static void drawDiskItem(DRAWITEMSTRUCT*p){HDC dc=p->hDC;RECT r=p->rcItem;const bool field=(p->itemState&ODS_COMBOBOXEDIT)!=0,selected=(p->itemState&ODS_SELECTED)&&!field,marked=selected&&ui::highContrast; // the contrast theme's own selection colours
+ const COLORREF ink=marked?GetSysColor(COLOR_HIGHLIGHTTEXT):ui::ink,muted=marked?ink:ui::muted;
+ HBRUSH back=CreateSolidBrush(marked?GetSysColor(COLOR_HIGHLIGHT):selected?ui::tintAccent():ui::white);FillRect(dc,&r,back);DeleteObject(back);SetBkMode(dc,TRANSPARENT);auto oldFont=SelectObject(dc,ui::body);const int pad=ui::d(12);
  const physical::Disk*d=p->itemID<hardwareDisks.size()?&hardwareDisks[p->itemID]:nullptr;
- if(!d){RECT t=r;t.left+=pad;SetTextColor(dc,ui::muted);DrawTextW(dc,p->CtlID==111?L"Choose the destination disk":L"Choose a disk",-1,&t,DT_LEFT|DT_VCENTER|DT_SINGLELINE);SelectObject(dc,oldFont);return;}
+ if(!d){RECT t=r;t.left+=pad;SetTextColor(dc,muted);DrawTextW(dc,p->CtlID==111?L"Choose the destination disk":L"Choose a disk",-1,&t,DT_LEFT|DT_VCENTER|DT_SINGLELINE);SelectObject(dc,oldFont);return;}
  const auto state=diskState(*d,p->CtlID==111,liveMode());
- const int lineTop=r.top+(field?(r.bottom-r.top-ui::d(36))/2:ui::d(6));RECT icon{r.left+pad,lineTop,r.left+pad+ui::d(28),lineTop+ui::d(36)};ui::glyph(dc,icon,d->bus==L"USB"||d->bus==L"SD"||d->bus==L"MMC"?0xE88E:0xEDA2,ui::accent,20);
+ const int lineTop=r.top+(field?(r.bottom-r.top-ui::d(36))/2:ui::d(6));RECT icon{r.left+pad,lineTop,r.left+pad+ui::d(28),lineTop+ui::d(36)};ui::glyph(dc,icon,d->bus==L"USB"||d->bus==L"SD"||d->bus==L"MMC"?0xE88E:0xEDA2,marked?ink:ui::accent,20);
  RECT pill{r.right-pad,lineTop,r.right-pad,lineTop+ui::d(36)};
  pill=ui::chip(dc,RECT{r.left,lineTop,r.right-pad,lineTop+ui::d(36)},state.label,state.level);
  std::wstring title=L"Disk "+(d->state.number==MAXDWORD?L"?":std::to_wstring(d->state.number))+L"   "+d->model,detail=physical::capacityLabel(d->state.bytes)+L"  \u00B7  "+physical::wide(d->state.layout)+L"  \u00B7  "+d->bus+(d->mounts.empty()?L"":L"  \u00B7  "+d->mounts)+(d->health.text.empty()?L"":L"  \u00B7  "+d->health.text);
  RECT l1{icon.right+ui::d(10),lineTop,pill.left-ui::d(12),lineTop+ui::d(19)},l2{l1.left,l1.bottom,l1.right,l1.bottom+ui::d(17)};
- SelectObject(dc,ui::strong);SetTextColor(dc,ui::ink);DrawTextW(dc,title.c_str(),-1,&l1,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
- SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::muted);DrawTextW(dc,detail.c_str(),-1,&l2,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+ SelectObject(dc,ui::strong);SetTextColor(dc,ink);DrawTextW(dc,title.c_str(),-1,&l1,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
+ SelectObject(dc,ui::captionFont);SetTextColor(dc,muted);DrawTextW(dc,detail.c_str(),-1,&l2,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
  if(!field&&d->state.bytes){RECT bar{l1.left,r.bottom-ui::d(12),r.right-pad,r.bottom-ui::d(7)};ui::roundRect(dc,bar,ui::d(2),ui::tintFill(),CLR_NONE);const double width=double(bar.right-bar.left);
   for(auto&part:d->parts){RECT s{bar.left+LONG(width*double(part.start)/double(d->state.bytes)),bar.top,bar.left+LONG(width*double(part.start+part.length)/double(d->state.bytes))-1,bar.bottom};s.right=std::min<LONG>(std::max<LONG>(s.right,s.left+ui::d(3)),bar.right);ui::roundRect(dc,s,ui::d(2),kindColor(part.kind),CLR_NONE);}}
  SelectObject(dc,oldFont);}
+// The closed picker: the house rounded frame and chevron around the chosen disk's card.
+static LRESULT CALLBACK diskPickerProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR){
+ if(m==WM_NCDESTROY)RemoveWindowSubclass(w,diskPickerProc,id);
+ if(ui::highContrast)return DefSubclassProc(w,m,a,b);
+ if(m==WM_ERASEBKGND)return 1;
+ if(m==WM_SETFOCUS||m==WM_KILLFOCUS||m==WM_ENABLE||m==CB_SETCURSEL||m==CB_RESETCONTENT){const auto done=DefSubclassProc(w,m,a,b);InvalidateRect(w,nullptr,FALSE);return done;}
+ if(m!=WM_PAINT)return DefSubclassProc(w,m,a,b);
+ PAINTSTRUCT ps{};DRAWITEMSTRUCT item{};item.CtlType=ODT_COMBOBOX;item.CtlID=UINT(GetDlgCtrlID(w));item.itemID=UINT(SendMessageW(w,CB_GETCURSEL,0,0));item.itemState=ODS_COMBOBOXEDIT;item.hwndItem=w;item.hDC=BeginPaint(w,&ps);GetClientRect(w,&item.rcItem);
+ ui::buffered(&item,[w](DRAWITEMSTRUCT*p){RECT all=p->rcItem,box=all;HBRUSH back=CreateSolidBrush(ui::surfaceBack(w));FillRect(p->hDC,&all,back);DeleteObject(back);
+  const bool focus=GetFocus()==w;InflateRect(&box,-1,-1);ui::roundRect(p->hDC,box,ui::d(6),ui::white,focus?ui::accent:RGB(196,206,216),focus?1.6f:1.f);
+  p->rcItem={all.left+ui::d(3),all.top+ui::d(3),all.right-ui::d(30),all.bottom-ui::d(3)};drawDiskItem(p);
+  ui::glyph(p->hDC,RECT{all.right-ui::d(30),all.top,all.right-ui::d(8),all.bottom},0xE70D,ui::muted,10);p->rcItem=all;});
+ EndPaint(w,&ps);return 0;}
 // A clone or restore stopped part-way leaves the destination disk unusable, so Cancel and closing ask first.
 static bool confirmStop(HWND w){if(mode()!=3&&mode()!=4)return true;const bool restoring=mode()==4;TASKDIALOG_BUTTON buttons[]={{200,restoring?L"Stop the restore":L"Stop the clone"},{IDCANCEL,L"Keep running"}};
  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=w;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=dialogTitle;c.pszMainIcon=TD_WARNING_ICON;
@@ -951,7 +995,7 @@ static int statusTextHeight(int width){const std::wstring body=text(statusBox);i
 static LRESULT statusTint(HDC dc){static HBRUSH brush{};static COLORREF made=CLR_INVALID;COLORREF tint,strongColor;ui::tone(statusLevel,tint,strongColor);if(tint!=made){if(brush)DeleteObject(brush);brush=CreateSolidBrush(tint);made=tint;}SetBkColor(dc,tint);SetTextColor(dc,ui::highContrast?GetSysColor(COLOR_WINDOWTEXT):ui::ink);return LRESULT(brush);}
 static bool compactLayout=false;
 // 113: destination now + after; 119: the source disk or selected image.
-static void drawMap(DRAWITEMSTRUCT*p){
+static void drawMapBlocks(DRAWITEMSTRUCT*p){
  HDC dc=p->hDC;RECT all=p->rcItem;HBRUSH paper=CreateSolidBrush(ui::white);FillRect(dc,&all,paper);DeleteObject(paper);auto rows=mapRows();hitBoxes.erase(std::remove_if(hitBoxes.begin(),hitBoxes.end(),[&](const HitBox&x){return x.owner==p->hwndItem;}),hitBoxes.end());
  if(p->CtlID==119&&(job||resultShown)){drawDisk(p->hwndItem,dc,all,jobRow,compactLayout,resultShown?jobRow.detail.c_str():L"",shown.total?std::min(1.0,double(shown.done)/double(shown.total)):shown.state==1?1.0:0.0);return;}
  if(p->CtlID==119&&(mode()==1||mode()==3)){rows[0].disk.clear();rows[0].title.clear();}
@@ -964,6 +1008,8 @@ static void drawMap(DRAWITEMSTRUCT*p){
    if(to-from>ui::d(12)){HPEN pen=CreatePen(PS_SOLID,(std::max)(1,ui::d(2)),ui::accent);auto was=SelectObject(dc,pen);MoveToEx(dc,x,from,nullptr);LineTo(dc,x,to-ui::d(6));SelectObject(dc,was);DeleteObject(pen);
     const POINT head[3]={{x-ui::d(5),to-ui::d(8)},{x+ui::d(5),to-ui::d(8)},{x,to}};HBRUSH b=CreateSolidBrush(ui::accent);auto pb=SelectObject(dc,b);auto pp=SelectObject(dc,GetStockObject(NULL_PEN));Polygon(dc,head,3);SelectObject(dc,pb);SelectObject(dc,pp);DeleteObject(b);}}
   RECT d{all.left+label,all.top+i*(h+gap),all.right,all.top+i*(h+gap)+h};drawDisk(p->hwndItem,dc,d,row,compactLayout,i?(row.unmatched?L"A ticked partition does not match the destination.":L"Choose a destination disk to preview the result."):L"Choose a destination disk.");}}
+static void drawMap(DRAWITEMSTRUCT*p){drawMapBlocks(p);
+ if(int at=int(INT_PTR(GetPropW(p->hwndItem,L"FixmereMapAt")))){RECT mark=p->rcItem;for(auto&x:hitBoxes)if(x.owner==p->hwndItem&&!--at){mark=x.r;break;}InflateRect(&mark,-ui::d(2),-ui::d(2));SetTextColor(p->hDC,ui::ink);SetBkColor(p->hDC,ui::white);DrawFocusRect(p->hDC,&mark);}}
 // ---- Existing images: folder-grouped list of .wimg files (header and trailer only; nothing is decoded). ----
 struct ImageEntry {std::wstring path,folder,name;wimg::Summary info;};
 static std::vector<ImageEntry> imageEntries;
@@ -1079,9 +1125,9 @@ static void fillImagesList(bool fit=true){SendMessageW(imagesList,WM_SETREDRAW,F
   i=end;}
  if(!imageFilter.empty()&&!row)add(L"No images match \u201C"+imageFilter+L"\u201D",I_IMAGENONE,0,LPARAM(INT_MIN),{});
  if(selected>=0){ListView_SetItemState(imagesList,selected,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);ListView_EnsureVisible(imagesList,selected,FALSE);}
- SendMessageW(imagesList,WM_SETREDRAW,TRUE,0);InvalidateRect(imagesList,nullptr,TRUE);if(fit)ui::fitColumns(imagesList);if(IsWindowVisible(imagesList))imageLayout(GetParent(imagesList)); /* the list height follows its rows when the page scrolls */ // not while typing in the search box: the columns would jump
+ SendMessageW(imagesList,WM_SETREDRAW,TRUE,0);grouped::refreshEmpty(imagesList);InvalidateRect(imagesList,nullptr,TRUE);if(fit)ui::fitColumns(imagesList);if(IsWindowVisible(imagesList))imageLayout(GetParent(imagesList)); /* the list height follows its rows when the page scrolls */ // not while typing in the search box: the columns would jump
  if(!imageFilter.empty()&&!job){const auto src=text(sourceBox);for(auto&e:imageEntries)if(!_wcsicmp(e.path.c_str(),src.c_str())){if(!visible(e))SetWindowTextW(sourceBox,L"");break;}} // Restore and Verify must never act on an image the search hides; Browse and dropped files are not in the catalogue and stay
- if(imageEntries.empty()&&!job&&!resultShown){std::wstring where;for(auto&f:imageFolders())where+=L"\r\n  "+f;status(toneInfo,L"No Fixmere images found yet",L"Looked in:"+where+L"\r\n\r\nUse Add folder to list another folder, Other image to open an image file, or drop a .wimg onto this window.");}}
+ if(imageEntries.empty()&&!job&&!resultShown){std::wstring where;for(auto&f:imageFolders())where+=L"\r\n  "+f;status(toneInfo,L"No Fixmere images found yet",L"Looked in:"+where+L"\r\n\r\nUse Add folder to list another folder, Open image to open an image file, or drop a .wimg onto this window.");}}
 static bool visible(const ImageEntry&e){return catalogue::matches(e.name+L" "+std::wstring(e.info.header.comment,wcsnlen(e.info.header.comment,256))+L" "+std::wstring(e.info.header.source,wcsnlen(e.info.header.source,1024))+L" "+capturedAt(e.info.header.created),imageFilter);}
 static std::wstring imageDetails(const ImageEntry&e){
  std::wstring sha;
@@ -1095,14 +1141,15 @@ static bool copyText(HWND w,const std::wstring&t,decltype(&GlobalLock) lock=Glob
  bool copied=false;if(OpenClipboard(w)){copied=EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,data)!=nullptr;CloseClipboard();}
  if(!copied)GlobalFree(data);return copied;
 }
-static std::vector<std::wstring> folderSelection(){std::vector<std::wstring> out;auto p=imageRowParam(ListView_GetNextItem(imagesList,-1,LVNI_SELECTED));if(p==LPARAM(INT_MIN)||p>=0||size_t(-p-1)>=imageFolderRows.size())return out;for(auto&e:imageEntries)if(e.folder==imageFolderRows[size_t(-p-1)])out.push_back(e.path);return out;}
+static std::vector<std::wstring> folderSelection(){std::vector<std::wstring> out;auto p=imageRowParam(ListView_GetNextItem(imagesList,-1,LVNI_SELECTED));if(p==LPARAM(INT_MIN)||p>=0||size_t(-p-1)>=imageFolderRows.size())return out;for(auto&e:imageEntries)if(e.folder==imageFolderRows[size_t(-p-1)]&&visible(e))out.push_back(e.path);return out;}
 static void pickNewest(){const ImageEntry*best=nullptr;for(auto&e:imageEntries)if(!best||e.info.header.created>best->info.header.created)best=&e;if(best){SetWindowTextW(sourceBox,best->path.c_str());fillImagesList();}}
 static void toggleFolderRow(int row){auto p=imageRowParam(row);if(p<0&&p!=LPARAM(INT_MIN)&&size_t(-p-1)<imageFolderRows.size()){toggleFolder(imageFolderRows[size_t(-p-1)]);fillImagesList();}}
 static LRESULT imagesNotify(NMHDR*n){
+ if(LRESULT answer=0;grouped::emptyText(LPARAM(n),answer,imagesList,L"No Fixmere images found. Use Add folder or Open image."))return answer;
  if(n->code==LVN_GETINFOTIPW){auto tip=reinterpret_cast<NMLVGETINFOTIPW*>(n);const auto p=imageRowParam(tip->iItem);if(p<0&&p!=LPARAM(INT_MIN)&&size_t(-p-1)<imageFolderRows.size()&&tip->pszText&&tip->cchTextMax>0)wcsncpy_s(tip->pszText,tip->cchTextMax,imageFolderRows[size_t(-p-1)].c_str(),_TRUNCATE);return 0;}
  if(n->code==LVN_ITEMCHANGED){auto v=reinterpret_cast<NMLISTVIEW*>(n);if((v->uNewState&LVIS_SELECTED)&&!(v->uOldState&LVIS_SELECTED)&&v->lParam>=0&&size_t(v->lParam)<imageEntries.size())SetWindowTextW(sourceBox,imageEntries[size_t(v->lParam)].path.c_str());
   if((v->uNewState&LVIS_SELECTED)&&mode()==2){auto folder=folderSelection();SetWindowTextW(GetDlgItem(GetParent(imagesList),105),folder.empty()?L"Verify image":(L"Verify all "+std::to_wstring(folder.size())+L" images").c_str());EnableWindow(GetDlgItem(GetParent(imagesList),105),!folder.empty()||!text(sourceBox).empty());}return 0;}
- if(n->code==NM_CLICK||n->code==NM_DBLCLK){int row=reinterpret_cast<NMITEMACTIVATE*>(n)->iItem;if(n->code==NM_DBLCLK&&mode()==4&&imageRowParam(row)>=0){setRestoreStep(GetParent(imagesList),1);return 0;}toggleFolderRow(row);return 0;}
+ if(n->code==NM_CLICK||n->code==NM_DBLCLK){int row=reinterpret_cast<NMITEMACTIVATE*>(n)->iItem;if(n->code==NM_DBLCLK&&mode()==4&&imageRowParam(row)>=0){setRestoreStep(GetParent(imagesList),1);return 0;}if(n->code==NM_CLICK)toggleFolderRow(row);return 0;} // a double-click has already toggled the folder with its first click
  if(n->code==LVN_KEYDOWN){auto k=reinterpret_cast<NMLVKEYDOWN*>(n)->wVKey;const int row=ListView_GetNextItem(imagesList,-1,LVNI_FOCUSED);const auto p=imageRowParam(row);
   if(k==VK_RETURN||k==VK_SPACE||((k==VK_LEFT||k==VK_RIGHT)&&p<0&&p!=LPARAM(INT_MIN)&&size_t(-p-1)<imageFolderRows.size()&&collapsed(imageFolderRows[size_t(-p-1)])==(k==VK_RIGHT)))toggleFolderRow(row);return 0;}
  if(n->code==NM_CUSTOMDRAW){auto c=reinterpret_cast<NMLVCUSTOMDRAW*>(n);const LPARAM p=LPARAM(c->nmcd.lItemlParam);if(c->nmcd.dwDrawStage==CDDS_PREPAINT)return CDRF_NOTIFYITEMDRAW;
@@ -1319,7 +1366,7 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
  for(int i=0;i<4;++i)levelButtons[i]=ui::button(w,L"",171+i);
  levelNote=ui::text(w,L"",175,ui::captionFont);ui::secondary(levelNote);
  intelligentBox=CreateWindowW(L"BUTTON",L"Skip free file-system space (recommended)",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)116,nullptr,nullptr);SendMessageW(intelligentBox,WM_SETFONT,(WPARAM)ui::body,FALSE);SendMessageW(intelligentBox,BM_SETCHECK,BST_CHECKED,0);
- commentBox=edit(w,211);SendMessageW(commentBox,EM_SETCUEBANNER,TRUE,(LPARAM)L"Comment (optional)");SendMessageW(commentBox,EM_LIMITTEXT,255,0);
+ commentBox=edit(w,211);SendMessageW(commentBox,EM_SETCUEBANNER,TRUE,(LPARAM)L"Comment (optional)");ui::named(commentBox,L"Comment (optional)");SendMessageW(commentBox,EM_LIMITTEXT,255,0);
  eraseBox=CreateWindowW(L"BUTTON",L"Erase disk first (remove its old partitions)",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)117,nullptr,nullptr);SendMessageW(eraseBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
  partsBox=CreateWindowW(L"BUTTON",L"Restore only the ticked partitions, in place",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)163,nullptr,nullptr);SendMessageW(partsBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
  growBox=CreateWindowW(L"BUTTON",L"Grow the last partition to fill the disk",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)165,nullptr,nullptr);SendMessageW(growBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
@@ -1330,9 +1377,9 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
  skipBox=CreateWindowW(L"BUTTON",L"Skip unreadable sectors (zeros, listed in the report)",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)114,nullptr,nullptr);SendMessageW(skipBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
  verifyBox=CreateWindowW(L"BUTTON",L"Verify the image after capture",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)160,nullptr,nullptr);SendMessageW(verifyBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
  diskCombo=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|CBS_NOINTEGRALHEIGHT|WS_VSCROLL,0,0,1,1,w,(HMENU)104,nullptr,nullptr);SendMessageW(diskCombo,WM_SETFONT,(WPARAM)ui::body,FALSE);
- targetCombo=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|CBS_NOINTEGRALHEIGHT|WS_VSCROLL,0,0,1,1,w,(HMENU)111,nullptr,nullptr);SendMessageW(targetCombo,WM_SETFONT,(WPARAM)ui::body,FALSE);for(auto c:{diskCombo,targetCombo}){SetWindowTheme(c,L"CFD",nullptr);SendMessageW(c,CB_SETITEMHEIGHT,(WPARAM)-1,ui::d(40));SendMessageW(c,CB_SETITEMHEIGHT,0,ui::d(60));}
+ targetCombo=CreateWindowW(L"COMBOBOX",L"",WS_CHILD|WS_TABSTOP|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|CBS_NOINTEGRALHEIGHT|WS_VSCROLL,0,0,1,1,w,(HMENU)111,nullptr,nullptr);ui::named(targetCombo,L"Destination disk");SendMessageW(targetCombo,WM_SETFONT,(WPARAM)ui::body,FALSE);for(auto c:{diskCombo,targetCombo}){SetWindowTheme(c,L"CFD",nullptr);SetWindowSubclass(c,diskPickerProc,14,0);SendMessageW(c,CB_SETITEMHEIGHT,(WPARAM)-1,ui::d(40));SendMessageW(c,CB_SETITEMHEIGHT,0,ui::d(60));}
  ui::button(w,L"‹  Back",108);ui::button(w,L"Capture image",105,true);ui::button(w,L"Cancel",106);ui::button(w,L"Save report...",109);ui::button(w,L"Done",142,true);ui::button(w,L"Open folder",143);ui::button(w,L"Capture next card",147,true);ui::button(w,L"Copy SHA",148);ui::button(w,L"Eject card",149);ui::button(w,L"Check Windows",162);ui::button(w,L"Export as VHD",166);EnableWindow(GetDlgItem(w,106),FALSE);EnableWindow(GetDlgItem(w,109),FALSE);
- mapBox=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_CLIPSIBLINGS|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)113,nullptr,nullptr);layoutTop=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_CLIPSIBLINGS|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)119,nullptr,nullptr);addLayoutTip(w,mapBox);addLayoutTip(w,layoutTop);
+ mapBox=CreateWindowW(L"STATIC",L"Partition layout",WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)113,nullptr,nullptr);layoutTop=CreateWindowW(L"STATIC",L"Partition layout",WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)119,nullptr,nullptr);addLayoutTip(w,mapBox);addLayoutTip(w,layoutTop);SetWindowPos(layoutTop,diskCombo,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);SetWindowPos(mapBox,targetCombo,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); /* Tab goes from a disk to its map */
  imagesList=CreateWindowExW(0,WC_LISTVIEWW,L"Fixmere images",WS_CHILD|WS_TABSTOP|LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS,0,0,1,1,w,(HMENU)130,nullptr,nullptr);ListView_SetExtendedListViewStyle(imagesList,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP|LVS_EX_INFOTIP);SendMessageW(imagesList,WM_SETFONT,(WPARAM)ui::body,FALSE);ui::modern(imagesList);
  loadImageIcons();
  {const wchar_t*columns[]={L"Name",L"Captured",L"Disk size",L"Image size",L"Comment"};for(int c=0;c<5;++c){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH;col.pszText=const_cast<wchar_t*>(columns[c]);col.cx=120;ListView_InsertColumn(imagesList,c,&col);}}
@@ -1357,6 +1404,7 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
   if(reinterpret_cast<DRAWITEMSTRUCT*>(b)->hwndItem==actionFooter){ui::buffered(reinterpret_cast<DRAWITEMSTRUCT*>(b),[](DRAWITEMSTRUCT*d){RECT r=d->rcItem;FillRect(d->hDC,&r,ui::highContrast?GetSysColorBrush(COLOR_WINDOW):ui::canvas);RECT line{r.left,r.top,r.right,r.top+1};HBRUSH h=CreateSolidBrush(ui::hairline());FillRect(d->hDC,&line,h);DeleteObject(h);});return TRUE;}if(reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlID==113||reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlID==119){ui::buffered(reinterpret_cast<DRAWITEMSTRUCT*>(b),drawMap);return TRUE;}if(ui::drawButton(b)){auto p=reinterpret_cast<DRAWITEMSTRUCT*>(b);if(p->CtlID>=120&&p->CtlID<120+Operations){int i=int(p->CtlID)-120;if(operationIcons[i])DrawIconEx(p->hDC,p->rcItem.left+ui::d(14),p->rcItem.top+(p->rcItem.bottom-p->rcItem.top-ui::d(20))/2,operationIcons[i],ui::d(20),ui::d(20),0,nullptr,DI_NORMAL);}return TRUE;}break;case WM_CTLCOLORSTATIC:if(HWND(b)==actionFooter)return (LRESULT)ui::canvas;return ui::color((HDC)a,(HWND)b);
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))break;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE: // High Contrast on or off: new colours, and the stock drop-down in High Contrast
   SendMessageW(w,WM_DPICHANGED,MAKEWPARAM(ui::dpi,ui::dpi),0);RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);return 0;
+ case WM_MOVE:hideMapTip();break;
  case WM_DPICHANGED:ui::changeDpi(w,a,b);loadImageIcons();for(auto c:{diskCombo,targetCombo}){SendMessageW(c,CB_SETITEMHEIGHT,(WPARAM)-1,ui::d(40));SendMessageW(c,CB_SETITEMHEIGHT,0,ui::d(60));}imageLayout(w);return 0;
  case WM_GETMINMAXINFO:((MINMAXINFO*)b)->ptMinTrackSize={ui::d(900),ui::d(440)};return 0;
  case WM_COMMAND:{int id=LOWORD(a),event=HIWORD(a);if(id>120&&id<120+Operations&&event==BN_CLICKED&&!job){operation=id-120;resultShown=false;modeChanged(w);return 0;}if((id==104||id==111)&&event==CBN_SELCHANGE&&!job){if(id==104)followDisk(w);else showHardwareSelection(w);return 0;}if((id==204||id==205)&&event==EN_CHANGE&&!job&&!namingEdit&&namingMode()){applyImageNaming(w,true);return 0;}if(id==138&&event==EN_CHANGE){imageFilter=text(searchBox);fillImagesList(false);return 0;}if((id==201||id==202)&&event==EN_CHANGE&&!job){static std::wstring seenSource;if(id==201){const auto now=text(sourceBox);if(resultShown&&now==seenSource)return 0; /* an image list refresh rewrote the same path: keep the result */ seenSource=now;}if(id==201||!namingEdit)resetReview(w);if(id==201&&(mode()==2||mode()==4)){loadImageLayout(text(sourceBox));if(mode()==4&&restoreStep==0)showHardwareSelection(w);if(mode()==2)verifyStatus();InvalidateRect(mapBox,nullptr,FALSE);InvalidateRect(layoutTop,nullptr,FALSE);}if(id==202&&!namingEdit&&namingMode()){savedImageDestination=text(destinationBox);manualSaveFolder=true;try{auto path=fullPath(savedImageDestination);if(normalFilePath(path))namingFolder=fs::path(path).parent_path().wstring();}catch(const std::exception&){}showHardwareSelection(w);}return 0;}if(event!=BN_CLICKED)return 0;
@@ -1375,7 +1423,7 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
     if(folder.empty()){status(toneInfo,L"Select a folder or an image first",L"Remove takes that image or folder off this list.");break;}
     if(p>=0){const auto image=imageEntries[size_t(p)];removeImage(image.path);if(!_wcsicmp(text(sourceBox).c_str(),image.path.c_str()))SetWindowTextW(sourceBox,L"");refreshImages();status(toneInfo,L"Removed "+image.name+L" from the list",image.path+L"\r\nThe file was not deleted. Add folder on "+leafName(folder)+L" brings it back.");break;}
     removeImageFolder(folder);if(!_wcsicmp(fs::path(text(sourceBox)).parent_path().wstring().c_str(),folder.c_str()))SetWindowTextW(sourceBox,L"");refreshImages();status(toneInfo,L"Removed "+leafName(folder)+L" from the list",folder+L"\r\nNo files were deleted. Add folder brings it back.");break;} // only forgets the folder; image files are never deleted
-   case 100:choose(w,false);break;case 101:if(mode()==1)chooseSaveDrive(w);else choose(w,true);break;case 161:testSpeed(w);break;case 102:case 112:listOffline(w);break;case 117:if(SendMessageW(eraseBox,BM_GETCHECK,0,0)!=BST_CHECKED)SendMessageW(zeroBox,BM_SETCHECK,BST_UNCHECKED,0);EnableWindow(zeroBox,SendMessageW(eraseBox,BM_GETCHECK,0,0)==BST_CHECKED);resetReview(w);InvalidateRect(mapBox,nullptr,FALSE);break;case 118:resetReview(w);InvalidateRect(mapBox,nullptr,FALSE);break;case 116:showLevel();break;case 171:case 172:case 173:case 174:selectedCompression=id-171;showLevel();break;
+   case 100:choose(w,false);break;case 101:if(mode()==1)chooseSaveDrive(w);else choose(w,true);break;case 161:testSpeed(w);break;case 102:case 112:listOffline(w);break;case 117:if(SendMessageW(eraseBox,BM_GETCHECK,0,0)!=BST_CHECKED)SendMessageW(zeroBox,BM_SETCHECK,BST_UNCHECKED,0);EnableWindow(zeroBox,SendMessageW(eraseBox,BM_GETCHECK,0,0)==BST_CHECKED);resetReview(w);InvalidateRect(mapBox,nullptr,FALSE);break;case 118:resetReview(w);InvalidateRect(mapBox,nullptr,FALSE);break;case 116:showHardwareSelection(w);break;case 171:case 172:case 173:case 174:selectedCompression=id-171;showLevel(); /* at once, also while the disks are still being read */showHardwareSelection(w);break;
    case 163:{const bool only=inPlace();for(auto c:{eraseBox,zeroBox,growBox}){if(only)SendMessageW(c,BM_SETCHECK,BST_UNCHECKED,0);EnableWindow(c,!only&&(c!=zeroBox||SendMessageW(eraseBox,BM_GETCHECK,0,0)==BST_CHECKED));}SetWindowTextW(GetDlgItem(w,105),restoreAction());resetReview(w);showHardwareSelection(w);imageLayout(w);break;} // in place: nothing else on the disk is written
    case 165:showHardwareSelection(w);break;case 168:resetReview(w);break;case 105:start(w);break;case 109:saveReport(w);break;case 142:resultShown=false;imageLayout(w);listOffline(w);if(mode()==4)showHardwareSelection(w);break; /* the finished job emptied the disk lists; read them again */
    case 143:if(!lastOutput.empty())ShellExecuteW(w,nullptr,L"explorer.exe",(L"/select,\""+lastOutput+L"\"").c_str(),nullptr,SW_SHOWNORMAL);break;
@@ -1390,7 +1438,8 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
    case 149:{if(!sameDisk(jobDisk.state.number,jobDisk.state.identity)){jobHasDisk=false;imageLayout(w);status(toneWarn,L"The card is no longer connected",L"Disk "+std::to_wstring(jobDisk.state.number)+L" is now another disk, so nothing was ejected. Use Safely Remove Hardware for the card.");break;}
     auto why=ejectDisk(jobDisk.state.number);if(why.empty()){jobHasDisk=false;imageLayout(w);}status(why.empty()?toneGood:toneWarn,why.empty()?L"Card ejected":L"Windows did not eject the card",why.empty()?L"You can remove it now.":why);break;}
    case 146:if(fixRelease){if(ui::ask(w,dialogTitle,L"Release the drive?",L"Windows closes every file that programs have open on this USB or SD drive, then Fixmere locks it and starts again. A program with unsaved changes in a file on the drive loses them.\n\nNothing on the drive is changed.",L"",{IDYES,L"Release the drive and retry"},L"Cancel")==IDYES){releaseNext=true;start(w);}break;}if(ui::restartElevated())DestroyWindow(w);break;
-   case IDOK:if(mode()==4&&restoreStep==0&&GetFocus()==imagesList&&!text(sourceBox).empty())setRestoreStep(w,1);break;}return 0;}
+   case IDOK:if(GetFocus()==imagesList){const int row=ListView_GetNextItem(imagesList,-1,LVNI_FOCUSED); /* Enter never reaches the list itself: the dialog keys turn it into this command */
+     if(imageRowParam(row)<0)toggleFolderRow(row);else if(mode()==4&&restoreStep==0&&!text(sourceBox).empty())setRestoreStep(w,1);}break;}return 0;}
  case WM_TIMER:if(a==23){const int before=imageScroll;scrollImage(w,ui::glideStep(imageScroll,imageGlide));if(imageScroll==imageGlide||imageScroll==before)imageStop(w);return 0;}if(a==3){finishImageScan(w);return 0;}if(a==4){finishHardwareScan(w);return 0;}if(a==2){KillTimer(w,2);devicesChanged(w);return 0;}if(job && job->done.load()){SendMessageW(w,WM_APP+1,0,0);return 0;}if(job){shown.phase=job->progress.phase;shown.total=job->progress.total.load();shown.done=job->progress.done.load();shown.read=job->progress.read.load();shown.ms=GetTickCount64()-job->started;progress_card::taskbarProgress(w,shown.done,shown.total,TBPF_NORMAL);SetWindowTextW(progressCard,progressLine(shown.phase,shown.done,shown.total,shown.ms).c_str()); /* read by screen readers */InvalidateRect(progressCard,nullptr,FALSE);InvalidateRect(layoutTop,nullptr,FALSE);}return 0;
  case WM_APP+7:{
   std::unique_ptr<SpeedResult> result(reinterpret_cast<SpeedResult*>(b));
@@ -1406,7 +1455,7 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
   }
   return 0;}
  case WM_APP+1:if(job && job->done.load()){KillTimer(w,1);if(job->worker.joinable())job->worker.join();auto result=std::move(job->result);
-  auto completed=std::move(job);shown.ms=GetTickCount64()-completed->started;shown.state=result.success?1:2;if(result.success&&shown.total)shown.done=shown.total;
+  auto completed=std::move(job);shown.ms=GetTickCount64()-completed->started;shown.state=result.success?1:2;if(result.success){if(result.bytes)shown.total=result.bytes;shown.done=shown.total;} /* a short job can end before the timer read its counters */
   if(mode()==3||mode()==4)completeJobRow(result);
   if(result.success&&mode()==1){++captureSequence;imageRunId=image_naming::randomId();namingEdit=true;SetWindowTextW(destinationBox,L"");namingEdit=false;savedImageDestination.clear();if(!lastOutput.empty())addImageFolder(fs::path(lastOutput).parent_path().wstring());} // the next card gets a fresh file name
   static const wchar_t*passed[]={L"",L"Capture complete",L"Image is intact",L"Clone complete",L"Restore complete"},*failed[]={L"",L"Capture failed",L"Verification failed",L"Clone failed",L"Restore failed"};

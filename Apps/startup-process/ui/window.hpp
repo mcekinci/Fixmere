@@ -36,7 +36,7 @@ class Window {
  void fonts(){if(controls_[Details])SendMessageW(controls_[Details],WM_SETFONT,reinterpret_cast<WPARAM>(ui::captionFont),TRUE);}
  void arm(){if(!controller_->busy()){if(timer_)KillTimer(window_,PollTimer);timer_=false;pollFailed_=false;return;}if(timer_)return;
   timer_=(environment_.armPoll?environment_.armPoll(window_):SetTimer(window_,PollTimer,40,nullptr))!=0;pollFailed_=!timer_;}
- int mode()const{return controller_->view()==View::System?0:static_cast<int>(slot(controller_->view()));}
+ int mode()const{return controller_->view()==View::Undo?2:0;}
  void layout(){if(!window_||!controls_[Entries])return;RECT client{};GetClientRect(window_,&client);const int w=MulDiv(client.right,96,static_cast<int>(ui::dpi)),h=MulDiv(client.bottom,96,static_cast<int>(ui::dpi));
   const bool progress=controller_->busy()&&controller_->workingView()==controller_->view();const auto g=geometry(w,h,progress,mode(),controller_->view()==View::System);
   ui::clearCards(window_);if(ui::brandControl)ui::place(ui::brandControl,24,16,40,40);
@@ -50,8 +50,8 @@ class Window {
  void fill(){if(!window_)return;updating_=true;struct Guard{bool& flag;~Guard(){flag=false;}} guard{updating_};const auto list=controls_[Entries];
   for(std::size_t i=0;i<groupNames_.size();++i)collapsed_[groupNames_[i]]=grouped::collapsed(list,static_cast<int>(i));
   SendMessageW(list,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(list);ListView_RemoveAllGroups(list);rowOf_.clear();groupNames_.clear();
-  static const wchar_t* const heads[3][4]={{L"Name",L"Publisher",L"Command",L"State"},{L"Name",L"Publisher",L"Path",L"State"},{L"Change",L"When",L"",L"State"}};
-  for(int c=0;c<4;++c){LVCOLUMNW col{};col.mask=LVCF_TEXT;col.pszText=const_cast<wchar_t*>(heads[mode()][c]);ListView_SetColumn(list,c,&col);}
+  static const wchar_t* const heads[2][4]={{L"Name",L"Publisher",L"Command",L"State"},{L"Change",L"When",L"",L"State"}};
+  for(int c=0;c<4;++c){LVCOLUMNW col{};col.mask=LVCF_TEXT;col.pszText=const_cast<wchar_t*>(heads[mode()?1:0][c]);ListView_SetColumn(list,c,&col);}
   int index=0;const auto add=[&](std::size_t row,const std::wstring& name,const std::wstring& b,const std::wstring& c,const std::wstring& state,int group){LVITEMW item{};item.mask=LVIF_TEXT|LVIF_PARAM|LVIF_GROUPID;item.iItem=index;item.iGroupId=group;item.lParam=static_cast<LPARAM>(row);item.pszText=const_cast<wchar_t*>(name.c_str());
    ListView_InsertItem(list,&item);ListView_SetItemText(list,index,1,const_cast<wchar_t*>(b.c_str()));ListView_SetItemText(list,index,2,const_cast<wchar_t*>(c.c_str()));ListView_SetItemText(list,index,3,const_cast<wchar_t*>(state.c_str()));rowOf_.push_back(row);++index;};
   int id=0;for(const auto& group:controller_->groups()){const bool unread=group.unreadable>0;const auto it=collapsed_.find(group.name);
@@ -74,7 +74,6 @@ class Window {
     text+=c.showingWindowsItems()?L" Windows items on the System tab":L" Windows items hidden";
    }
    return text+trouble;}
-  if(c.view()==View::Addons){tone=bad?2:1;return (total?std::to_wstring(total)+(total==1?L" add-on or device found.":L" add-ons and devices found."):std::wstring(L"No add-ons or devices found."))+trouble;}
   tone=bad?2:0;if(!total)return L"No changes yet. Anything you change here can be undone from this page."+trouble;return std::to_wstring(total)+(total==1?L" change saved, ":L" changes saved, ")+std::to_wstring(c.availableCount())+L" can be undone."+trouble;}
  void banner(){const auto& c=*controller_;
   if(pollFailed_){bannerTone_=2;bannerText_=c.closing()?L"Waiting for the worker. Close again when it finishes; the timer is unavailable.":L"Polling timer unavailable. Refresh checks completion; Close remains available.";}
@@ -84,13 +83,14 @@ class Window {
    for(std::size_t i;(i=message.find(L"\r\n"))!=std::wstring::npos;)message.replace(i,2,!i||message[i-1]==L' '?L"":message[i-1]==L'.'?L" ":L". ");
    bannerText_=message;}
   else bannerText_=summary(bannerTone_);
+  if(text(controls_[Banner])!=bannerText_)SetWindowTextW(controls_[Banner],bannerText_.c_str()); // for screen readers: the banner is drawn
   InvalidateRect(controls_[Banner],nullptr,FALSE);}
  // Updates everything except the list rows: texts, button states, banner, layout.
  void sync(){if(!window_)return;updating_=true;struct Guard{bool& flag;~Guard(){flag=false;}} guard{updating_};const auto& c=*controller_;const auto view=c.view();const bool ready=!c.closing();
-  SetWindowTextW(controls_[Heading],view==View::Locations||view==View::System?L"Fixmere Startup":view==View::Addons?L"Add-ons and devices":L"Undo history");
-  SetWindowTextW(controls_[Subtitle],view==View::System?L"Windows services and scheduled tasks. These items are read-only.":view==View::Locations?L"Apps, folders, services and tasks that start with Windows.":view==View::Addons?L"Shell add-ons and devices found on this PC. This page only shows them.":L"Every change made here is saved, so you can put it back.");
+  SetWindowTextW(controls_[Heading],view==View::Locations||view==View::System?L"Fixmere Startup":L"Undo history");
+  SetWindowTextW(controls_[Subtitle],view==View::System?L"Windows services and scheduled tasks. These items are read-only.":view==View::Locations?L"Apps, folders, services and tasks that start with Windows.":L"Every change made here is saved, so you can put it back.");
   if(text(controls_[Filter])!=c.filterText())SetWindowTextW(controls_[Filter],c.filterText().c_str());
-  HWND tabs[]={controls_[LocationsTab],controls_[SystemTab],controls_[AddonsTab],controls_[UndoTab]};ui::choose(tabs,4,view==View::Locations?0:view==View::System?1:view==View::Addons?2:3);for(const auto t:tabs)EnableWindow(t,ready);
+  HWND tabs[]={controls_[LocationsTab],controls_[SystemTab],controls_[UndoTab]};ui::choose(tabs,3,view==View::Locations?0:view==View::System?1:2);for(const auto t:tabs)EnableWindow(t,ready);
   EnableWindow(controls_[Filter],ready);EnableWindow(controls_[Refresh],ready);
   EnableWindow(controls_[ShowWindows],ready);SendMessageW(controls_[ShowWindows],BM_SETCHECK,c.showingWindowsItems()?BST_CHECKED:BST_UNCHECKED,0);
   SetWindowTextW(controls_[Details],c.details().c_str());
@@ -100,9 +100,9 @@ class Window {
   EnableWindow(controls_[Delete],deletable);if(deletable){SetPropW(controls_[Delete],L"FixmerePrimary",reinterpret_cast<HANDLE>(1));SetPropW(controls_[Delete],L"FixmereDanger",reinterpret_cast<HANDLE>(1));}else{RemovePropW(controls_[Delete],L"FixmerePrimary");RemovePropW(controls_[Delete],L"FixmereDanger");}InvalidateRect(controls_[Delete],nullptr,FALSE);
   SetWindowTextW(controls_[Undo],c.isCopyResolution()?L"Resolve":L"Restore");EnableWindow(controls_[Undo],c.canUndo());if(c.canUndo())SetPropW(controls_[Undo],L"FixmerePrimary",reinterpret_cast<HANDLE>(1));else RemovePropW(controls_[Undo],L"FixmerePrimary");InvalidateRect(controls_[Undo],nullptr,FALSE);
   EnableWindow(controls_[More],ready);EnableWindow(controls_[Close],TRUE);
-  const auto shown=c.visibleCount(),total=c.totalCount();const wchar_t* noun=view==View::System?L" Windows items":view==View::Locations?L" startup items":view==View::Addons?L" add-ons and devices":L" changes";
+  const auto shown=c.visibleCount(),total=c.totalCount();const wchar_t* noun=view==View::System?L" Windows items":view==View::Locations?L" startup items":L" changes";
   std::wstring caption=shown==total?std::to_wstring(total):std::to_wstring(shown)+L" of "+std::to_wstring(total);caption+=noun;SetWindowTextW(controls_[Status],caption.c_str());
-  arm();banner();layout();InvalidateRect(controls_[Progress],nullptr,FALSE);
+  grouped::refreshEmpty(controls_[Entries]);arm();banner();layout();InvalidateRect(controls_[Progress],nullptr,FALSE);
  }
  void render(){fill();sync();}
  void copyVisibleSelection(HWND target){if(!clipboard_)return;DWORD start=0,end=0;SendMessageW(target,EM_GETSEL,reinterpret_cast<WPARAM>(&start),reinterpret_cast<LPARAM>(&end));const auto value=text(target);const auto a=std::min<std::size_t>(start,value.size()),b=std::min<std::size_t>(end,value.size());if(b>a)clipboard_(value.substr(a,b-a));}
@@ -114,7 +114,7 @@ class Window {
   SetPropW(window_,L"FixmereCanvas",reinterpret_cast<HANDLE>(1));ui::init(window_);contrast();ui::surface(window_);
   controls_[Heading]=ui::canvasText(window_,L"Fixmere Startup",Base+Heading,ui::title);controls_[Subtitle]=ui::canvasText(window_,L"",Base+Subtitle);ui::secondary(controls_[Subtitle]);
   make(Banner,L"STATIC",WS_VISIBLE|SS_OWNERDRAW);
-  button(LocationsTab,L"Startup items");button(SystemTab,L"System");button(AddonsTab,L"Add-ons and devices");button(UndoTab,L"Undo history");
+  button(LocationsTab,L"Startup items");button(SystemTab,L"System");button(UndoTab,L"Undo history");
   controls_[Refresh]=ui::glyphButton(window_,L"Refresh",Base+Refresh,0xE72C);
   make(Filter,L"EDIT",WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL);ui::field(controls_[Filter]);SendMessageW(controls_[Filter],WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);SendMessageW(controls_[Filter],EM_SETLIMITTEXT,256,0);ui::cue(controls_[Filter],L"Find a startup item");
   const auto showWindows=make(ShowWindows,L"BUTTON",WS_TABSTOP|BS_AUTOCHECKBOX);
@@ -165,12 +165,12 @@ class Window {
    if(ui::drawButton(b))return TRUE;break;}
   case WM_NOTIFY:{LRESULT result=0;if(ui::customDraw(b,result))return result;
    auto hdr=reinterpret_cast<NMHDR*>(b);if(hdr->hwndFrom!=controls_[Entries])break;
-   if(grouped::emptyText(b,result,controls_[Entries],controller_->view()==View::System&&!controller_->showingWindowsItems()?L"Turn on Show Windows items to see this list.":startupView(controller_->view())?(controller_->filterText().empty()?(controller_->scanned()?L"No startup items were found.":L"Reading startup items..."):L"No startup items match your search."):controller_->view()==View::Addons?L"No add-ons or devices were found.":L"No changes have been made here yet."))return result;
+   if(grouped::emptyText(b,result,controls_[Entries],controller_->view()==View::System&&!controller_->showingWindowsItems()?L"Turn on Show Windows items to see this list.":startupView(controller_->view())?(controller_->filterText().empty()?(controller_->scanned()?L"No startup items were found.":L"Reading startup items..."):L"No startup items match your search."):L"No changes have been made here yet."))return result;
    if(grouped::drawStatus(b,result,controls_[Entries],3,[this](int row){return row>=0&&static_cast<std::size_t>(row)<rowOf_.size()?(rowOf_[static_cast<std::size_t>(row)]==NoRow?-1:controller_->tone(rowOf_[static_cast<std::size_t>(row)])):-1;}))return result;
    if(hdr->code==LVN_ITEMCHANGED&&!updating_){const auto change=reinterpret_cast<NMLISTVIEW*>(b);if(change->iItem>=0&&static_cast<std::size_t>(change->iItem)<rowOf_.size()&&(change->uChanged&LVIF_STATE)&&(change->uNewState&LVIS_SELECTED)&&!(change->uOldState&LVIS_SELECTED)&&rowOf_[static_cast<std::size_t>(change->iItem)]!=NoRow){controller_->select(rowOf_[static_cast<std::size_t>(change->iItem)]);sync();}return 0;}
    break;}
   case WM_COMMAND:{if(updating_)return 0;const int id=LOWORD(a)-Base,event=HIWORD(a);if(id==Filter&&event==EN_CHANGE){controller_->setFilter(text(controls_[Filter]));render();return 0;}if(event!=BN_CLICKED)return 0;
-   if(id>=LocationsTab&&id<=UndoTab){controller_->setView(id==LocationsTab?View::Locations:id==SystemTab?View::System:id==AddonsTab?View::Addons:View::Undo);render();return 0;}
+   if(id>=LocationsTab&&id<=UndoTab){controller_->setView(id==LocationsTab?View::Locations:id==SystemTab?View::System:View::Undo);render();return 0;}
    switch(id){
    case ShowWindows:controller_->showWindowsItems(SendMessageW(controls_[ShowWindows],BM_GETCHECK,0,0)==BST_CHECKED);render();break;
    case Refresh:pulse();if(window_){controller_->refresh();render();}break;
@@ -187,7 +187,7 @@ class Window {
  }return DefWindowProcW(window_,m,a,b);}
  static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto self=reinterpret_cast<Window*>(GetWindowLongPtrW(w,GWLP_USERDATA));if(m==WM_NCCREATE){self=reinterpret_cast<Window*>(reinterpret_cast<CREATESTRUCTW*>(b)->lpCreateParams);self->window_=w;SetWindowLongPtrW(w,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(self));}if(!self)return DefWindowProcW(w,m,a,b);
   if(LRESULT painted=0;self->window_&&ui::paintSurface(w,m,painted))return painted;
-  try{return self->message(m,a,b);}catch(const std::bad_alloc&){if(self->controller_)self->controller_->recordFailure(Error::Allocation);}catch(...){if(self->controller_)self->controller_->recordFailure(Error::Worker);}if(self->controls_[Banner]){self->bannerTone_=3;self->bannerText_=L"Fixmere Startup hit a problem. The list was kept. Close it or try Refresh.";InvalidateRect(self->controls_[Banner],nullptr,FALSE);}return m==WM_CREATE?-1:m==WM_NCCREATE?FALSE:0;}
+  try{return self->message(m,a,b);}catch(const std::bad_alloc&){if(self->controller_)self->controller_->recordFailure(Error::Allocation);}catch(...){if(self->controller_)self->controller_->recordFailure(Error::Worker);}if(self->controls_[Banner]){self->bannerTone_=3;self->bannerText_=L"Fixmere Startup hit a problem. The list was kept. Close it or try Refresh.";SetWindowTextW(self->controls_[Banner],self->bannerText_.c_str());InvalidateRect(self->controls_[Banner],nullptr,FALSE);}return m==WM_CREATE?-1:m==WM_NCCREATE?FALSE:0;}
 public:
  Window()=default;Window(const Window&)=delete;Window& operator=(const Window&)=delete;
  ~Window(){if(controller_&&controller_->busy())std::terminate();if(window_)DestroyWindow(window_);}

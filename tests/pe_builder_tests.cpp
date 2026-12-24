@@ -182,6 +182,8 @@ int main(){
  // ---- Boot files on this PC ----
  const auto boot=localBoot(windowsFolder());
  check(checkBoot(boot,e),"this PC's DVD boot files are complete and point at \\sources\\boot.wim");
+ {const auto win=temp(L"windows");put(win/L"Boot"/L"EFI"/L"boot.stl","list");const auto b=localBoot(win);
+  check(bootFile(b,L"efi\\microsoft\\boot\\boot.stl")!=nullptr,"the Secure Boot revocation list goes with the boot manager");}
  {Boot broken=boot;const auto fake=temp(L"bcd")/L"BCD";put(fake,"regf no path here");for(auto& f:broken.files)if(lower(f.to)==L"boot\\bcd")f.from=fake;
   check(!checkBoot(broken,e)&&contains(e,L"boot.wim"),"a boot store that does not start boot.wim is refused");
   Boot missing=boot;missing.files.erase(std::remove_if(missing.files.begin(),missing.files.end(),[](auto& f){return lower(f.to)==L"efi\\boot\\bootx64.efi";}),missing.files.end());
@@ -197,6 +199,7 @@ int main(){
   check(dism.index(L"/Export-Image")<dism.index(L"/Mount-Image")&&dism.index(L"/Mount-Image")<dism.index(L"/Add-Driver")&&dism.index(L"/Add-Driver")<dism.index(L"/Commit"),"DISM steps run in order");
   check(contains(dism.calls[0],L"/Bootable")&&contains(dism.calls[0],L"/SourceIndex:1")&&contains(dism.calls[2],L"/Recurse")&&contains(dism.calls[0],L"/English"),"export and driver switches");
   check(dism.count(L"/Discard")==0,"nothing is discarded after a commit");
+  check(isFile(keep/L"mount"/L"Windows"/L"Fonts"/L"segoeui.ttf"),"an image without the regular Segoe UI gets this PC's copy");
   check(isFile(keep/L"mount"/L"Fixmere"/L"FixmerePE.exe")&&isFile(keep/L"media"/L"boot"/L"bcd")&&!isFile(keep/L"Winre.wim"),"payload and boot files are staged; the WinRE copy is removed");
   const auto ini=network_catalog::readBounded(keep/L"mount"/L"Windows"/L"System32"/L"winpeshl.ini",4096);
   check(ini.find("wpeinit.exe")<ini.find("Fixmere-PE-x64.exe")&&ini.find("prepare-pe.cmd")==std::string::npos,"winpeshl.ini starts wpeinit, then the Hub");

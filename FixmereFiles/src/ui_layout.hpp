@@ -46,22 +46,22 @@ inline PaneGeometry CalculatePaneGeometry(ViewRect box,int treeWidth,bool trees,
 // so a label never clips at any DPI; the caller measures with the real font. Row 1 captions sit above their buttons and row 2 captions
 // below theirs, so a caption is next to one row only.
 enum BandCommand { BandNewFolder,BandCopy,BandCut,BandPaste,BandRename,BandDelete,BandRefresh,
-    BandToolkit,BandComputer,BandSplit,BandTrees,BandTransfers,BandFavorites,BandCopyRight,BandCopyLeft,BandColumns,BandSingle,BandSupportToolkit,BandSupportFavorites,BandSupportMenu,BandCount };
+    BandToolkit,BandComputer,BandSplit,BandTrees,BandTransfers,BandFavorites,BandCopyRight,BandCopyLeft,BandColumns,BandSingle,BandSupportToolkit,BandSupportFavorites,BandSupportMenu,BandUninstaller,BandCount };
 // nullptr: icon-only button. BandToolkit and BandFavorites are the ribbon's "System" and "New tab" buttons.
 inline constexpr const wchar_t* BandLabels[BandCount]={L"New folder",L"Copy",L"Cut",L"Paste",L"Rename",L"Delete",L"Refresh",L"System",L"This PC",nullptr,L"Trees",L"Transfers",L"New tab",
-    L"Copy A to B",L"Copy B to A",nullptr,nullptr,L"Fixmere Home",L"Favorites",L"Fixmere"};
+    L"Copy A to B",L"Copy B to A",nullptr,nullptr,L"Fixmere Home",L"Favorites",L"Fixmere",L"Uninstaller"};
 // Typical 14 px label widths in DIP, used when the caller does not measure (layout tests without a font).
-inline constexpr int BandTextDefault[BandCount]={70,32,22,36,50,38,50,46,50,0,34,62,54,80,80,0,0,62,58,46};
+inline constexpr int BandTextDefault[BandCount]={70,32,22,36,50,38,50,46,50,0,34,62,54,80,80,0,0,62,58,46,66};
 struct CommandBandGeometry { ViewRect buttons[BandCount],view,separators[6],labels[8]; };
 // text: measured label widths in DIP per BandCommand (0 for icon-only), or nullptr for BandTextDefault.
-inline CommandBandGeometry CalculateCommandBand(int width,const int* text=nullptr,bool FixmereHome=true) {
+inline CommandBandGeometry CalculateCommandBand(int width,const int* text=nullptr,bool FixmereHome=true,bool uninstaller=true) {
     CommandBandGeometry g={};
     const int row1=16,row2=52,caption1=0,caption2=84,gap=4,group=8;
     if(!text)text=BandTextDefault;
     auto size=[&](int b){return BandLabels[b]?text[b]+44:32;};
     // Places buttons left to right on one row and returns the right edge.
     auto run=[&](int x,int y,std::initializer_list<int> list){bool first=true;for(int b:list){if(!first)x+=gap;first=false;g.buttons[b]={x,y,size(b),32};x+=size(b);}return x;};
-    // Workspace / Clipboard, Location / Organize, then Transfers on two rows, then Fixmere Home. Refresh is F5 (no button), as in
+    // Workspace / Clipboard, Location / Organize, then Transfers on two rows, then Fixmere Home above Uninstaller. Refresh is F5 (no button), as in
     // the other Fixmere tools; New folder sits with Rename and Delete; System and Favorites are places, so they join This PC.
     int end1=run(8,row1,{BandFavorites,BandSplit,BandColumns,BandSingle,BandTrees});
     int end2=run(8,row2,{BandCopy,BandCut,BandPaste});
@@ -78,15 +78,17 @@ inline CommandBandGeometry CalculateCommandBand(int width,const int* text=nullpt
     g.labels[6]={col3,caption1,(copies>queue?copies:queue)-col3,16};
     g.separators[0]={col2-group/2,4,1,44};g.separators[3]={col2-group/2,56,1,40};
     g.separators[1]={col3-group/2,4,1,92};
-    if(!FixmereHome)return g;
+    if(!FixmereHome&&!uninstaller)return g;
     int supportX=(copies>queue?copies:queue)+group;
-    int tool=size(BandSupportToolkit);
+    const int home=FixmereHome?size(BandSupportToolkit):0,remove=uninstaller?size(BandUninstaller):0,tool=home>remove?home:remove;
     if(supportX+tool+8<=width){
-        g.buttons[BandSupportToolkit]={supportX,row1,tool,32};
-        g.labels[7]={supportX,caption1,tool,16};g.separators[5]={supportX-group/2,4,1,44};
+        if(home)g.buttons[BandSupportToolkit]={supportX,row1,home,32};
+        if(remove)g.buttons[BandUninstaller]={supportX,home?row2:row1,remove,32};
+        g.labels[7]={supportX,caption1,tool,16};g.separators[5]={supportX-group/2,4,1,home&&remove?92:44};
     } else {
-        const int menuX=queue+group; // narrow: the Fixmere menu takes row 2 beside Transfers, where there is room
-        g.buttons[BandSupportMenu]={menuX,row2,size(BandSupportMenu),32};g.labels[7]={menuX,caption2,size(BandSupportMenu),16};g.separators[5]={menuX-group/2,56,1,40};
+        const int menuX=queue+group; // narrow: the Fixmere menu (without Home, the one button) takes row 2 beside Transfers, where there is room
+        const int only=FixmereHome?BandSupportMenu:BandUninstaller;
+        g.buttons[only]={menuX,row2,size(only),32};g.labels[7]={menuX,caption2,size(only),16};g.separators[5]={menuX-group/2,56,1,40};
     }
     return g;
 }

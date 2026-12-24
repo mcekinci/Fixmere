@@ -3,6 +3,7 @@
 // groups that show their row count (and how many need attention), and one status column drawn as a coloured pill.
 #include "native_ui.hpp"
 #include <string>
+#include <map>
 #include <initializer_list>
 #include <utility>
 
@@ -47,7 +48,21 @@ inline bool drawHeader(LPARAM lp,LRESULT& result,HWND list){
  if(c->nmcd.uItemState&CDIS_FOCUS){RECT f=r;InflateRect(&f,-ui::d(2),-ui::d(2));DrawFocusRect(dc,&f);}
  result=CDRF_SKIPDEFAULT;return true;}
 // The list's centred empty text ("Nothing scanned yet. Choose Scan."); returns false for other notifications.
-inline bool emptyText(LPARAM lp,LRESULT& result,HWND list,const wchar_t* text){auto h=reinterpret_cast<NMHDR*>(lp);if(h->hwndFrom!=list||h->code!=LVN_GETEMPTYMARKUP)return false;auto m=reinterpret_cast<NMLVEMPTYMARKUP*>(lp);m->dwFlags=EMF_CENTERED;wcsncpy_s(m->szMarkup,text,_TRUNCATE);result=TRUE;return true;}
+// The list asks once and keeps the first answer: call refreshEmpty when the text depends on something that changed.
+inline void refreshEmpty(HWND list){constexpr UINT resetEmptyText=LVM_FIRST+84;if(!ListView_GetItemCount(list))SendMessageW(list,resetEmptyText,0,0);}
+// Windows draws the empty text black whatever the theme, so in high contrast this draws it in the window text colour.
+inline std::map<HWND,std::wstring>& emptyTexts(){static std::map<HWND,std::wstring> texts;return texts;}
+inline LRESULT CALLBACK emptyProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR){
+ if(m==WM_NCDESTROY){emptyTexts().erase(w);RemoveWindowSubclass(w,emptyProc,id);}
+ const auto done=DefSubclassProc(w,m,a,b);
+ if(m==WM_THEMECHANGED||m==WM_SYSCOLORCHANGE)refreshEmpty(w);
+ if(m==WM_PAINT&&ui::highContrast&&!ListView_GetItemCount(w))if(const auto it=emptyTexts().find(w);it!=emptyTexts().end()){
+  RECT r{};GetClientRect(w,&r);RECT head{};if(HWND header=ListView_GetHeader(w);header&&IsWindowVisible(header)&&GetWindowRect(header,&head))r.top+=head.bottom-head.top;
+  InflateRect(&r,-ui::d(12),0);HDC dc=GetDC(w);const auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(w,WM_GETFONT,0,0)));SetBkMode(dc,TRANSPARENT);SetTextColor(dc,GetSysColor(COLOR_WINDOWTEXT));
+  RECT need=r;DrawTextW(dc,it->second.c_str(),-1,&need,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);r.top+=(std::max)(0L,(r.bottom-r.top-(need.bottom-need.top))/2);DrawTextW(dc,it->second.c_str(),-1,&r,DT_CENTER|DT_WORDBREAK|DT_NOPREFIX);
+  SelectObject(dc,old);ReleaseDC(w,dc);}
+ return done;}
+inline bool emptyText(LPARAM lp,LRESULT& result,HWND list,const wchar_t* text){auto h=reinterpret_cast<NMHDR*>(lp);if(h->hwndFrom!=list||h->code!=LVN_GETEMPTYMARKUP)return false;auto m=reinterpret_cast<NMLVEMPTYMARKUP*>(lp);m->dwFlags=EMF_CENTERED;emptyTexts()[list]=text;SetWindowSubclass(list,emptyProc,15,0);if(ui::highContrast){text=L" ";InvalidateRect(list,nullptr,FALSE);}wcsncpy_s(m->szMarkup,text,_TRUNCATE);result=TRUE;return true;}
 // The parent forwards WM_NOTIFY here. level(row) gives the pill tone for that row's status cell (0 information,
 // 1 good, 2 warning, 3 problem), -1 to draw the cell as plain text, or -2 for quiet muted text ("Run if needed"). Returns false for other notifications.
 // Any number of pill columns: level(row,column) as above, -1 for columns drawn normally.
@@ -56,7 +71,7 @@ template<class Level> bool drawCells(LPARAM lp,LRESULT& result,HWND list,Level l
  if(c->nmcd.dwDrawStage==CDDS_PREPAINT){result=CDRF_NOTIFYITEMDRAW;return true;}
  if(c->nmcd.dwDrawStage==CDDS_ITEMPREPAINT){result=CDRF_NOTIFYSUBITEMDRAW;return true;}
  if(c->nmcd.dwDrawStage!=(CDDS_ITEMPREPAINT|CDDS_SUBITEM)||ui::highContrast)return true;
- const int row=int(c->nmcd.dwItemSpec),column=c->iSubItem,tone=level(row,column);if(tone==-2){c->clrText=ui::tokenColor(RGB(118,132,146),COLOR_GRAYTEXT);result=CDRF_NEWFONT;return true;}if(tone<0)return true; // -2: quiet muted text, no pill
+ const int row=int(c->nmcd.dwItemSpec),column=c->iSubItem,tone=level(row,column);if(tone==-2){c->clrText=ui::muted;result=CDRF_NEWFONT;return true;}if(tone<0)return true; // -2: quiet muted text, no pill
  RECT r{};if(!ListView_GetSubItemRect(list,row,column,LVIR_BOUNDS,&r))return true;
  if(column==0){ // The first subitem's bounds include the row, so use the header for its horizontal bounds.
   const HWND header=ListView_GetHeader(list);RECT cell{};

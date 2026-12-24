@@ -144,6 +144,11 @@ inline bool safePackageName(const std::wstring& full) {
                       c == L'.' || c == L'_' || c == L'-' || c == L'~';
            });
 }
+// "Contoso.Notes_1.2.0.0_x64__8wekyb3d8bbwe" -> "Contoso.Notes_8wekyb3d8bbwe", the name Start uses.
+inline std::wstring packageFamily(const std::wstring& full) {
+    const auto first = full.find(L'_'), last = full.rfind(L'_');
+    return first == std::wstring::npos ? full : full.substr(0, first) + full.substr(last);
+}
 // "CN=Contoso Ltd, O=Contoso Ltd, C=US" -> "Contoso Ltd".
 inline std::wstring certificateName(const std::wstring& subject) {
     const auto at = lower(subject).find(L"cn=");

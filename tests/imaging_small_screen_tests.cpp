@@ -9,7 +9,13 @@ static HRESULT WINAPI fakeDialog(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*
 #define CreateFontW countedFont
 #define IMAGE_UI_START_TEST
 #define FIXMERE_READ_ONLY_UI
+#undef CoCreateInstance /* only the screen-reader names of ui_radio.hpp are real; the program itself still gets no COM */
+#include "../src/ui_radio.hpp"
+#pragma comment(lib,"oleaut32.lib")
+#define CoCreateInstance image_ui_inert::noCom
 #include "../src/disk_image_clone.cpp"
+#include <oleacc.h>
+#pragma comment(lib,"oleacc.lib")
 #include <iostream>
 static void requireUi(bool value,const char*why){if(!value)throw std::runtime_error(why);}
 static RECT rectIn(HWND w,HWND c){RECT r{};GetWindowRect(c,&r);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&r),2);return r;}
@@ -98,6 +104,20 @@ int main(){if(modeFromName(L"capture",4)!=1||modeFromName(L"Verify",1)!=2||modeF
   requireUi(askCalls==1&&!releaseNext&&askDefault==IDCANCEL&&mbCalls==0,"the release question is a house dialog that defaults to Cancel");askAnswer=IDYES;SendMessageW(host,WM_COMMAND,MAKEWPARAM(146,BN_CLICKED),0);requireUi(releaseNext,"a confirmed release is remembered for the retry");releaseNext=false;
   askAnswer=100;askCalls=0;requireUi(confirmStart(host,L"details",true)&&askCalls==2&&askDefault==IDCANCEL&&askTitle==L"Fixmere Disk"&&askInstruction==L"Last check: erase this disk?","the overwrite needs two confirmations through the house seam, both defaulting to Cancel");askCalls=0;askAnswer=100;requireUi(confirmStart(host,L"details",false)&&askCalls==1,"capture asks once");askAnswer=IDCANCEL;requireUi(!confirmStart(host,L"details",true),"Cancel declines the overwrite");
   operation=3;askAnswer=200;requireUi(confirmStop(host)&&askDefault==IDCANCEL&&askTitle==L"Fixmere Disk","stopping a clone uses the house seam and defaults to Keep running");askAnswer=IDCANCEL;requireUi(!confirmStop(host),"Keep running is the safe answer");operation=1;}
+ {// Verify and Enter act on the rows the technician sees: the search filter counts, and Enter on a folder row opens or closes it
+  SendMessageW(host,WM_COMMAND,MAKEWPARAM(122,BN_CLICKED),0);
+  const auto kept=imageEntries;const auto folder=(fixtureRoot/L"Rows").wstring();
+  const auto fill=[&]{imageEntries.clear();for(auto name:{L"alpha.wimg",L"beta.wimg",L"gamma.wimg"}){ImageEntry e{};e.folder=folder;e.name=name;e.path=folder+L"\\"+name;imageEntries.push_back(e);}fillImagesList();};
+  const auto pickRow=[&](int row){ListView_SetItemState(imagesList,-1,0,LVIS_SELECTED|LVIS_FOCUSED);ListView_SetItemState(imagesList,row,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);};
+  imageFilter.clear();fill();pickRow(0);requireUi(folderSelection().size()==3,"a folder row stands for all its images");
+  imageFilter=L"beta";fill();pickRow(0);requireUi(folderSelection().size()==1&&folderSelection()[0]==folder+L"\\beta.wimg","Verify leaves out images the search hides");
+  imageFilter.clear();SendMessageW(host,WM_COMMAND,MAKEWPARAM(124,BN_CLICKED),0);setRestoreStep(host,0);fill();
+  SetWindowTextW(sourceBox,(folder+L"\\alpha.wimg").c_str());pickRow(0);SetFocus(imagesList);requireUi(GetFocus()==imagesList,"the image list takes the focus");
+  SendMessageW(host,WM_COMMAND,IDOK,0);requireUi(restoreStep==0&&collapsed(folder),"Enter on a folder row closes the folder and stays on Image");
+  pickRow(0);SendMessageW(host,WM_COMMAND,IDOK,0);requireUi(restoreStep==0&&!collapsed(folder),"Enter opens the folder again");
+  pickRow(1);SetFocus(imagesList);SendMessageW(host,WM_COMMAND,IDOK,0);requireUi(restoreStep==1,"Enter on an image goes to Destination");
+  setRestoreStep(host,0);imageEntries=kept;SetWindowTextW(sourceBox,L"");fillImagesList();SendMessageW(host,WM_COMMAND,MAKEWPARAM(121,BN_CLICKED),0);
+ }
  {
   CaptureStart capture;capture.sourceId=L"simulated-live-disk";capture.live=true;
   capture.destination=(fixtureRoot/L"boot-checkpoint.wimg").wstring();
@@ -138,6 +158,36 @@ int main(){if(modeFromName(L"capture",4)!=1||modeFromName(L"Verify",1)!=2||modeF
   requireUi(verify.find("SHA-256: ")!=std::string::npos&&verify.find("fixture-serial")==std::string::npos,
             "automatic Verify report omits image metadata");
   operation=savedMode;jobImage=previousImage;
+ }
+ {// Compression is one choice: one tab stop, arrow keys move it, screen readers hear radio buttons. The partition map takes the keyboard and names each partition.
+  const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+  SendMessageW(host,WM_COMMAND,MAKEWPARAM(121,BN_CLICKED),0);
+  physical::Disk disk;disk.model=L"Fixture";disk.state.number=1;disk.state.bytes=64ull<<30;disk.rawReadable=true;disk.osKnown=true;
+  physical::Part efi,data;efi.start=1<<20;efi.length=100ull<<20;efi.kind=L"EFI";efi.number=1;data.start=101ull<<20;data.length=60ull<<30;data.used=20ull<<30;data.kind=L"Data";data.fs=L"NTFS";data.label=L"Windows";data.number=2;disk.parts={efi,data};
+  hardwareDisks={disk};for(auto c:{diskCombo,targetCombo}){SendMessageW(c,CB_RESETCONTENT,0,0);SendMessageW(c,CB_ADDSTRING,0,LPARAM(L"Fixture"));SendMessageW(c,CB_SETCURSEL,0,0);}
+  selectedCompression=1;showLevel();imageLayout(host);
+  const auto stops=[&]{std::string s;for(HWND c:levelButtons)s+=GetWindowLongPtrW(c,GWL_STYLE)&WS_TABSTOP?'1':'0';return s;};
+  requireUi(stops()=="0100"&&(SendMessageW(levelButtons[1],WM_GETDLGCODE,0,0)&DLGC_WANTARROWS),"compression has one tab stop and takes the arrow keys");
+  SendMessageW(levelButtons[1],WM_KEYDOWN,VK_RIGHT,0);requireUi(selectedCompression==2&&stops()=="0010","Right chooses the next level");
+  SendMessageW(levelButtons[2],WM_KEYDOWN,VK_UP,0);SendMessageW(levelButtons[1],WM_KEYDOWN,VK_LEFT,0);SendMessageW(levelButtons[0],WM_KEYDOWN,VK_LEFT,0);requireUi(selectedCompression==3&&stops()=="0001","Up and Left go back and around the end");
+  EnableWindow(levelButtons[0],FALSE);SendMessageW(levelButtons[3],WM_KEYDOWN,VK_DOWN,0);requireUi(selectedCompression==1,"a disabled choice is skipped");EnableWindow(levelButtons[0],TRUE);
+  const auto read=[](HWND c,long& role,long& state){IAccessible* a=nullptr;VARIANT self{},v{};self.vt=VT_I4;role=state=0;if(FAILED(AccessibleObjectFromWindow(c,DWORD(OBJID_CLIENT),IID_IAccessible,reinterpret_cast<void**>(&a))))return;if(SUCCEEDED(a->get_accRole(self,&v))&&v.vt==VT_I4)role=v.lVal;if(SUCCEEDED(a->get_accState(self,&v))&&v.vt==VT_I4)state=v.lVal;a->Release();};
+  long role=0,state=0;read(levelButtons[1],role,state);requireUi(role==ROLE_SYSTEM_RADIOBUTTON&&(state&STATE_SYSTEM_CHECKED),"a screen reader hears a checked radio button");
+  read(levelButtons[2],role,state);requireUi(role==ROLE_SYSTEM_RADIOBUTTON&&!(state&STATE_SYSTEM_CHECKED),"the other levels are not checked");
+  const auto name=[](HWND c){IAccessible* a=nullptr;VARIANT self{};self.vt=VT_I4;BSTR s=nullptr;std::wstring out;if(SUCCEEDED(AccessibleObjectFromWindow(c,DWORD(OBJID_CLIENT),IID_IAccessible,reinterpret_cast<void**>(&a)))){if(a->get_accName(self,&s)==S_OK&&s)out=s;SysFreeString(s);a->Release();}return out;};
+  requireUi(name(diskCombo)==L"Disk to capture"&&name(targetCombo)==L"Destination disk"&&name(commentBox)==L"Comment (optional)","lists and fields say their own names, not the partition map's");
+  status(toneWarn,L"Fixture headline",L"Fixture detail");requireUi(name(statusBox)==L"Fixture headline","the message says its headline");
+  requireUi((GetWindowLongPtrW(layoutTop,GWL_STYLE)&WS_TABSTOP)&&(SendMessageW(layoutTop,WM_GETDLGCODE,0,0)&DLGC_WANTARROWS),"the partition map takes the keyboard");
+  const auto says=[](HWND c,const wchar_t* part){return text(c).find(part)!=std::wstring::npos;};
+  SendMessageW(layoutTop,WM_SETFOCUS,0,0);requireUi(says(layoutTop,L"Source, 1 of 3")&&says(layoutTop,L"EFI")&&says(layoutTop,L"104.9 MB"),"focus reads the first partition");
+  SendMessageW(layoutTop,WM_KEYDOWN,VK_RIGHT,0);requireUi(says(layoutTop,L"2 of 3")&&says(layoutTop,L"Windows")&&says(layoutTop,L"NTFS")&&says(layoutTop,L"used"),"Right reads the next partition with its size and use");
+  SendMessageW(layoutTop,WM_KEYDOWN,VK_END,0);SendMessageW(layoutTop,WM_KEYDOWN,VK_RIGHT,0);requireUi(says(layoutTop,L"3 of 3")&&says(layoutTop,L"Unallocated"),"the last block stays selected at the end");
+  SendMessageW(layoutTop,WM_KILLFOCUS,0,0);requireUi(!GetPropW(layoutTop,L"FixmereMapAt")&&!IsWindowVisible(mapTip),"leaving the map hides its details");
+  SendMessageW(host,WM_COMMAND,MAKEWPARAM(123,BN_CLICKED),0);for(auto c:{diskCombo,targetCombo}){SendMessageW(c,CB_RESETCONTENT,0,0);SendMessageW(c,CB_ADDSTRING,0,LPARAM(L"Fixture"));SendMessageW(c,CB_SETCURSEL,0,0);}hardwareDisks={disk};imageLayout(host);
+  SendMessageW(mapBox,WM_SETFOCUS,0,0);requireUi(says(mapBox,L"Destination now, 1 of 6"),"the destination map says what is on the disk now");
+  SendMessageW(mapBox,WM_KEYDOWN,VK_END,0);requireUi(says(mapBox,L"After clone, 6 of 6"),"a planned layout is never read as the present one");SendMessageW(mapBox,WM_KILLFOCUS,0,0);
+  hardwareDisks.clear();for(auto c:{diskCombo,targetCombo})SendMessageW(c,CB_RESETCONTENT,0,0);SendMessageW(mapBox,WM_SETFOCUS,0,0);requireUi(says(mapBox,L"No disk layout"),"an empty map says so");SendMessageW(mapBox,WM_KILLFOCUS,0,0);
+  SendMessageW(host,WM_COMMAND,MAKEWPARAM(121,BN_CLICKED),0);if(SUCCEEDED(com))CoUninitialize();
  }
  // B1: painting creates no font, and High Contrast paints no fixed tint
  {HDC screen=GetDC(nullptr);HDC mem=CreateCompatibleDC(screen);HBITMAP bmp=CreateCompatibleBitmap(screen,600,200);auto oldBitmap=SelectObject(mem,bmp);MapRow row;row.known=true;row.name=L"Source";row.disk=L"Disk 0";row.title=L"Fixture disk";row.bytes=512ull<<30;row.detail=L"512 GB\nGPT  SATA";physical::Part part;part.start=1<<20;part.length=100ull<<20;part.kind=L"EFI";part.number=1;row.parts.push_back(part);RECT area{0,0,600,200};

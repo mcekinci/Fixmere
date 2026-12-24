@@ -33,7 +33,7 @@ bool FixmereHomeAvailable() {
     Release(path);
     return available;
 }
-static wchar_t* ProcessesPath() {
+static wchar_t* ToolPath(const wchar_t* group,const wchar_t* leaf) {
 #if defined(_M_ARM64) || defined(__aarch64__)
     constexpr auto arch=L"ARM64";
 #elif defined(_WIN64)
@@ -41,16 +41,29 @@ static wchar_t* ProcessesPath() {
 #else
     constexpr auto arch=L"X86";
 #endif
-    wchar_t relative[80]=L"..\\..\\Legacy\\";
-    lstrcatW(relative,arch);
-    lstrcatW(relative,L"\\Processes\\FixmereMonitor.exe");
+    wchar_t relative[80]=L"..\\..\\";
+    for (auto part:{group,L"\\",arch,L"\\",leaf}) lstrcatW(relative,part);
     auto path=Adjacent(relative);
     if (Executable(path)) return path;
     Release(path); return nullptr;
 }
+static wchar_t* ProcessesPath() { return ToolPath(L"Legacy",L"Processes\\FixmereMonitor.exe"); }
+static wchar_t* UninstallerPath() { return ToolPath(L"Support",L"FixmereUninstaller.exe"); }
+// Packed prepares its tools on demand, so there the file may still be missing.
+bool FixmereUninstallerAvailable() {
+    auto path=UninstallerPath();
+    const bool available=path!=nullptr||PackedMaintenance();
+    Release(path);
+    return available;
+}
 bool LaunchSuiteApplication(HWND owner,SuiteApp target) {
     bool filesApp=target==SuiteApp::Files;
-    auto path=target==SuiteApp::Processes ? ProcessesPath() : target==SuiteApp::Home ? HomePath() : Adjacent(L"FixmereFiles.exe");
+    const bool uninstaller=target==SuiteApp::Uninstaller;
+    if (uninstaller && PackedMaintenance() && !EnsurePackedComponent(owner,L"prepare-tools")) {
+        if (!owner || IsWindow(owner)) UiAsk(owner,L"Try again or reopen Fixmere. A full drive, or an antivirus program that blocks Fixmere's files, can cause this.",L"Fixmere Uninstaller could not be prepared",MB_OK|MB_ICONWARNING);
+        return false;
+    }
+    auto path=uninstaller ? UninstallerPath() : target==SuiteApp::Processes ? ProcessesPath() : target==SuiteApp::Home ? HomePath() : Adjacent(L"FixmereFiles.exe");
     if (filesApp && !Executable(path)) { Release(path); path=ModulePath(); }
     const auto base=checked_tools::root();
     std::vector<secure_launch::Pin> held;
@@ -78,7 +91,7 @@ bool LaunchSuiteApplication(HWND owner,SuiteApp target) {
     if (error) {
         wchar_t message[700]={};
         if (error==ERROR_INVALID_IMAGE_HASH) {
-            const auto name=filesApp?L"Fixmere Files":target==SuiteApp::Home?L"Fixmere Home":L"Fixmere Monitor";
+            const auto name=filesApp?L"Fixmere Files":target==SuiteApp::Home?L"Fixmere Home":uninstaller?L"Fixmere Uninstaller":L"Fixmere Monitor";
             CopyText(message,_countof(message),checked_tools::blocked(name).c_str());
         } else ErrorText(error,message,_countof(message));
         UiAsk(owner,message,L"The selected application could not be started.",MB_OK|MB_ICONWARNING);

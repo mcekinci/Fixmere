@@ -516,33 +516,36 @@ void saveReport(){
  const auto folder=bench_log::lastFolder();std::wstring outcome;
  if(!folder.empty()&&bench_log::plainFolder(folder)){const auto path=folder+(folder.back()==L'\\'?L"":L"\\")+L"Fixmere Crash Analyzer-report-"+stampName()+L".txt";
   if(atomic_text_save::save(path,L"\xFEFF"+text,atomic_text_save::Mode::CreateOnly)){if(!app.preview)bench_log::append(folder,{bench_log::now(),L"Fixmere Crash Analyzer",L"Report",path.substr(path.find_last_of(L"\\/")+1),L"",L"",L"saved"});outcome=L"Report saved to "+path;}}
- if(outcome.empty())outcome=copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
+ if(outcome.empty())outcome=!ui::offerCopy(app.window,L"Fixmere Crash Analyzer",folder.empty())?L"Report not saved":copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
  app.message=outcome;app.messageUntil=GetTickCount64()+8000;status();
 }
 // Small dumps and live reports up to 64 MB go to a folder beside the report; a full MEMORY.DMP stays where it is.
 void copyDumps(){
- const auto folder=bench_log::lastFolder();if(!app.scan||folder.empty()||!bench_log::plainFolder(folder))return;
- const auto target=folder+(folder.back()==L'\\'?L"":L"\\")+L"Fixmere Crash Analyzer-dumps-"+stampName();if(!CreateDirectoryW(target.c_str(),nullptr)){app.message=L"Could not create "+target;app.messageUntil=GetTickCount64()+8000;status();return;}
- std::size_t copied=0,skipped=0;
+ const auto folder=bench_log::lastFolder();if(!app.scan||folder.empty())return;
+ const auto say=[](const std::wstring& s){app.message=s;app.messageUntil=GetTickCount64()+10000;status();};
+ if(!bench_log::plainFolder(folder)){say(L"The report folder cannot be used now: "+folder+L". Reconnect it, or choose another in Preferences.");return;}
+ const auto target=folder+(folder.back()==L'\\'?L"":L"\\")+L"Fixmere Crash Analyzer-dumps-"+stampName();if(!CreateDirectoryW(target.c_str(),nullptr)){const DWORD error=GetLastError();say(L"Could not create "+target+L" (Windows error "+std::to_wstring(error)+L")");return;}
+ std::size_t copied=0,large=0,failed=0;DWORD why=0;
  for(const auto& c:app.scan->crashes){if(c.source==Source::LogOnly||c.path.empty())continue;WIN32_FILE_ATTRIBUTE_DATA a{};
-  if(!GetFileAttributesExW(c.path.c_str(),GetFileExInfoStandard,&a)||(static_cast<std::uint64_t>(a.nFileSizeHigh)<<32|a.nFileSizeLow)>(64ull<<20)){++skipped;continue;}
-  const auto name=c.path.substr(c.path.find_last_of(L'\\')+1);if(CopyFileW(c.path.c_str(),(target+L"\\"+name).c_str(),TRUE))++copied;else ++skipped;}
+  const bool found=GetFileAttributesExW(c.path.c_str(),GetFileExInfoStandard,&a)!=FALSE;
+  if(found&&(static_cast<std::uint64_t>(a.nFileSizeHigh)<<32|a.nFileSizeLow)>(64ull<<20)){++large;continue;}
+  const auto name=c.path.substr(c.path.find_last_of(L'\\')+1);if(found&&CopyFileW(c.path.c_str(),(target+L"\\"+name).c_str(),TRUE))++copied;else{const DWORD error=GetLastError();++failed;if(!why)why=error;}}
  if(!app.preview)bench_log::append(folder,{bench_log::now(),L"Fixmere Crash Analyzer",L"Copy dumps",target.substr(target.find_last_of(L"\\/")+1),L"",L"",std::to_wstring(copied)+L" copied"});
- app.message=std::to_wstring(copied)+L" dump files copied to "+target+(skipped?L" ("+std::to_wstring(skipped)+L" too large or unreadable, left in place)":L"");app.messageUntil=GetTickCount64()+10000;status();
+ say((failed?std::to_wstring(failed)+L" could not be copied (Windows error "+std::to_wstring(why)+L"). ":L"")+std::to_wstring(copied)+(copied==1?L" dump file copied to ":L" dump files copied to ")+target+(large?L". "+std::to_wstring(large)+L" over 64 MB left in place":L""));
 }
 void layout(){
  RECT c{};GetClientRect(app.window,&c);const int w=MulDiv(c.right,96,static_cast<int>(ui::dpi)),h=MulDiv(c.bottom,96,static_cast<int>(ui::dpi)),pad=16,gap=8;const bool wide=w>=980;
  const bool picker=app.places.size()>1;ShowWindow(app.windowsBox,picker?SW_SHOWNA:SW_HIDE);
- ui::place(ui::brandControl,16,11,28,28);ui::place(app.heading,52,10,104,30);ui::place(app.rescan,w-pad-120,10,120,30);if(picker)ui::place(app.windowsBox,w-pad-120-gap-200,10,200,240);
+ ui::place(ui::brandControl,16,11,28,28);const int titleWidth=ui::labelWidth(app.heading),subtitleX=52+titleWidth+14;ui::place(app.heading,52,10,titleWidth,30);ui::place(app.rescan,w-pad-120,10,120,30);if(picker)ui::place(app.windowsBox,w-pad-120-gap-200,10,200,240);
  const int subtitleRight=w-pad-120-(picker?gap+200:0)-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
- ShowWindow(app.subtitle,ui::d(subtitleRight-164)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,164,10,std::max(1,subtitleRight-164),30);
+ ShowWindow(app.subtitle,ui::d(subtitleRight-subtitleX)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,subtitleX,10,std::max(1,subtitleRight-subtitleX),30);
  ui::place(app.summary,pad,48,w-2*pad,52);ui::place(app.banner,pad,108,w-2*pad,56);
  const int bar=h-58,top=174,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.copy,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
  ui::place(app.scanDetails,pad+244,h-45,156,32);
- ui::place(app.status,pad+408,h-46,std::max(1,w-pad-100-(pad+408)),40);
+ ui::place(app.status,pad+408,h-49,std::max(1,w-pad-100-(pad+408)),40);
  const bool compact=!wide&&bottom-top<460&&(!selected()||selected()->modules.empty());
  ShowWindow(app.drivers,compact?SW_HIDE:SW_SHOWNA);ShowWindow(app.driverTitle,compact?SW_HIDE:SW_SHOWNA);
- const int rail=wide?std::min(400,w*34/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad,cardH=wide?bottom-top:compact?124:std::max(220,(bottom-top-10)*58/100);
+ const int rail=wide?std::min(400,w*34/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad,cardH=wide?bottom-top:compact?(app.scan&&app.scan->crashes.empty()?92:124):std::max(220,(bottom-top-10)*58/100);
  ui::clearCards(app.window);ui::card(app.window,pad,top,cardW,cardH);
  const int crashH=compact?cardH-40:std::max(90,(cardH-64)*45/100);
  ui::place(app.crashTitle,pad+14,top+8,cardW-28,22);ui::place(app.crashes,pad+8,top+32,cardW-16,crashH);
@@ -590,7 +593,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   app.save=ui::button(w,L"Save report",idSave);app.copy=ui::button(w,L"Copy dumps",idCopy);app.close=ui::button(w,L"Close",idClose);
   app.related=ui::button(w,L"View related events",idRelated);SetPropW(app.related,L"FixmereLink",(HANDLE)1);ShowWindow(app.related,SW_HIDE);
   app.scanDetails=ui::button(w,L"Scan details",idScanDetails);SetPropW(app.scanDetails,L"FixmereLink",(HANDLE)1);ShowWindow(app.scanDetails,SW_HIDE);
-  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);
+  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);ui::centred(app.status);
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.suggested,idSuggested},{&app.suggested2,idSuggested2}}){
    *slot=ui::button(w,L"",id);SetPropW(*slot,L"FixmereLink",(HANDLE)1);ShowWindow(*slot,SW_HIDE);
   }

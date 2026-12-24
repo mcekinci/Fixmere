@@ -2,14 +2,13 @@
 #include "controller.hpp"
 namespace startup_ui {
 inline Inventory syntheticInventory(){Inventory data;
- data.sources={{1,L"User Run32",L"user /32",State::Known,5,0},{2,L"Machine Run64",L"machine /64",State::Denied,5,5},{3,L"Empty folder",L"empty",State::Empty,1,0},{4,L"Add-ons",L"selected profile",State::Known,2,0}};
+ data.sources={{1,L"User Run32",L"user /32",State::Known,5,0},{2,L"Machine Run64",L"machine /64",State::Denied,5,5},{3,L"Empty folder",L"empty",State::Empty,1,0}};
  Entry row;row.source=1;row.snapshot={startup_core::RegistryId{u"fixture",u"Run",u"same",startup_core::Hive::User,startup_core::View::Native32},startup_core::RegistryState{true,2,{65,0,0,0,66,0}},State::Known,{}};row.safety.assessment=State::Known;row.name=L"Same name";row.command=std::wstring(4000,L'x')+L" tail";row.detail=std::wstring(L"before\0after",12);data.entries.push_back(row);row.source=2;std::get<startup_core::RegistryId>(row.snapshot.id).view=startup_core::View::Native64;row.snapshot.state=State::Denied;data.entries.push_back(row);
- data.addons.push_back({0x100000001ull,4,L"Synthetic shell extension",L"Shell",L"C:\\fixture.dll",L"Unknown",L"Full addon detail",State::Known});
  data.recovery.push_back({0x200000001ull,9,1,L"Disable same",L"REG_EXPAND_SZ bytes",L"Absent",L"Fixture time",L"Full recovery detail",RecoveryState::Available});return data;
 }
 
 // A fuller synthetic list for the preview and the grouped-list tests: startup items across five groups, Windows items and an unreadable location.
-inline Inventory previewInventory(){Inventory data=syntheticInventory();data.entries.clear();data.sources=supportedLocations().sources;data.addons.clear();
+inline Inventory previewInventory(){Inventory data=syntheticInventory();data.entries.clear();data.sources=supportedLocations().sources;
  for(auto& source:data.sources){source.state=State::Known;source.detail=L"Synthetic preview";}data.sources[7].state=State::Denied;data.sources[7].error=5; // Machine RunOnce / 64-bit
  const wchar_t* run=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
  const auto bytes=[](const std::wstring& text){startup_core::Bytes out;for(const auto c:text){out.push_back(static_cast<std::uint8_t>(c&255));out.push_back(static_cast<std::uint8_t>(c>>8));}out.push_back(0);out.push_back(0);return out;};
@@ -39,7 +38,5 @@ inline Inventory previewInventory(){Inventory data=syntheticInventory();data.ent
  task(L"Acme Update Check",L"Action type 0: C:\\Program Files\\Acme\\check.exe --daily",L"Acme Software",true);task(L"Driver Health Check",L"Action type 0: C:\\Program Files\\Contoso\\drivers.exe /scan",L"Contoso Support Ltd.",false);
  task(L"Windows Logon Check",L"Action type 0: %SystemRoot%\\System32\\fixture.exe",L"Microsoft Corporation",false);
  data.entries.back().microsoftSigned=true;
- data.addons.push_back({0x100000001ull,13,L"Preview shell extension",L"Shell extension",L"C:\\Windows\\System32\\preview.dll",L"Microsoft Corporation",L"Synthetic add-on",State::Known});
- data.addons.push_back({0x100000002ull,13,L"Preview browser extension",L"Browser extension",L"Profile 1",L"Contoso Ltd.",L"Synthetic add-on",State::Known});
  return data;}
 }

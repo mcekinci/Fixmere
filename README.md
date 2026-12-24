@@ -27,7 +27,7 @@ Get the files from the [latest release](https://github.com/mcekinci/Fixmere/rele
 | **Portable**: `Fixmere-Suite-<version>.zip` | **Recommended for a USB stick.** One `Fixmere.exe` that unpacks its tools to `%LOCALAPPDATA%\Fixmere` on the PC you are working on. |
 | **Setup**: `Fixmere-Setup-<version>.exe` | **Recommended for the technician's own computer.** Installs Fixmere like any Windows program, with Start menu shortcuts and an uninstaller. |
 | **Portable Plain**: `Fixmere-Portable-Plain-<version>.zip` | The same programs as ordinary files; unpacks nothing. Extract the entire ZIP and start `Fixmere.exe` from that folder. Choose it if your antivirus blocks the self-unpacking `Fixmere.exe`. |
-| **File Manager**: `Fixmere-File-Manager-<version>.zip` | Fixmere Files on its own. |
+| **File Manager**: `Fixmere-File-Manager-<version>.zip` | Fixmere Files on its own, with Fixmere Uninstaller. |
 
 Check each download against `SHA256SUMS.txt` in the release. The programs are not
 code-signed yet, so Windows SmartScreen may warn on first start, and some cloud

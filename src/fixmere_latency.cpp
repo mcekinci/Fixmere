@@ -404,7 +404,11 @@ void drawGraphBase(HDC dc,RECT area){
   dot(p,rank.series==graph::Wake?wakeColour(graph::value(samples[rank.second],rank.series)):styles[rank.series].colour,ui::d(4));
   addHit(p,rank);
  }
- if(samples.empty())words(dc,collecting()?L"Waiting for timing samples…":app.run.phase==RunPhase::Ready?L"Select Start to measure":L"No timing samples captured",inner,ui::captionFont,ui::muted,DT_CENTER|DT_VCENTER);
+ if(samples.empty()){const std::wstring note=collecting()?L"Waiting for timing samples…":app.run.phase==RunPhase::Ready?L"Select Start to measure":L"No timing samples captured";
+  const auto font=SelectObject(dc,ui::captionFont);SIZE size{};GetTextExtentPoint32W(dc,note.c_str(),static_cast<int>(note.size()),&size);SelectObject(dc,font);
+  const LONG x=(inner.left+inner.right)/2,y=(inner.top+inner.bottom)/2; /* a gap in the grid, so no line crosses the text */
+  fillGraphRect(dc,{x-size.cx/2-ui::d(8),y-size.cy/2-ui::d(2),x+size.cx/2+ui::d(8),y+size.cy/2+ui::d(2)},ui::tintSoft());
+  words(dc,note,inner,ui::captionFont,ui::muted,DT_CENTER|DT_VCENTER);}
 }
 void drawGraph(HDC dc,RECT area){
  const SIZE size{area.right-area.left,area.bottom-area.top};
@@ -627,18 +631,18 @@ void layout(){
  SetScrollInfo(app.window,SB_VERT,&si,TRUE);
  GetClientRect(app.window,&c);
  const int w=MulDiv(c.right,96,ui::dpi),y=-app.scroll,h=page+y;
- ui::place(ui::brandControl,16,y+11,28,28);ui::place(app.heading,52,y+10,96,30);ui::place(app.start,w-pad-120,y+10,120,30);ui::place(app.duration,w-pad-120-gap-130,y+10,130,240);
+ ui::place(ui::brandControl,16,y+11,28,28);const int titleWidth=ui::labelWidth(app.heading),subtitleX=52+titleWidth+14;ui::place(app.heading,52,y+10,titleWidth,30);ui::place(app.start,w-pad-120,y+10,120,30);ui::place(app.duration,w-pad-120-gap-130,y+10,130,240);
  // The subtitle shows only when it fits whole; a sentence cut off mid-word says less than none.
  const int subtitleRight=w-pad-120-gap-130-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
- ShowWindow(app.subtitle,ui::d(subtitleRight-156)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,156,y+10,std::max(1,subtitleRight-156),30);
+ ShowWindow(app.subtitle,ui::d(subtitleRight-subtitleX)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,subtitleX,y+10,std::max(1,subtitleRight-subtitleX),30);
  ui::place(app.summary,pad,y+48,w-2*pad,50);ui::place(app.banner,pad,y+106,w-2*pad,64);
  const int bar=h-footer,top=y+180,bottom=bar-10;
  ui::actionBar(app.window,bar);
  ui::place(app.save,pad,bar+13,112,32);ui::place(app.mark,pad+120,bar+13,158,32);ui::place(app.close,w-pad-90,bar+13,90,32);
  const bool stacked=footer>76;
  const int statusX=stacked?pad:pad+288,statusWidth=w-pad-statusX-(stacked?0:100);
- ui::place(app.status,statusX,stacked?bar+50:bar+6,statusWidth,36);
- ui::place(app.loss,statusX,stacked?bar+87:bar+45,statusWidth,22);
+ ui::place(app.status,statusX,stacked?bar+50:bar+11,statusWidth,36);
+ ui::place(app.loss,statusX,stacked?bar+87:bar+49,statusWidth,22);
  const bool hasFaultSummary=app.run.phase!=RunPhase::Ready;
  const int faultHeight=hasFaultSummary?52:0;
  const int rail=wide?std::min(360,w*30/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad;
@@ -650,7 +654,7 @@ void layout(){
  refreshGraph();
  const int chipWidth=(cardW-40)/3;
  for(int i=0;i<3;++i)ui::place(app.evidenceButtons[static_cast<std::size_t>(i)],pad+12+i*(chipWidth+8),top+14+graphH,chipWidth,23);
- const int faultTop=top+cardH-8-faultHeight,linkWidth=118;
+ const int faultTop=top+cardH-8-faultHeight,linkWidth=std::max(118,ui::fitButton(app.faultLink));
  const int listTop=graphH+(app.evidence[0]?42:14);
  ui::place(app.list,pad+8,top+listTop,cardW-16,std::max(1,cardH-listTop-12-faultHeight));
  RECT row{},client{};
@@ -692,7 +696,7 @@ void refreshFaults(){
  const auto count=app.faults.top.size();
  auto title=!app.run.traceStarted?std::wstring(L"Hard faults: trace unavailable"):
   count?std::wstring(L"Hard faults (top processes)"):std::wstring(L"Hard faults: none attributed");
- if(app.faults.unattributed)title+=L" ? "+std::to_wstring(app.faults.unattributed)+L" unattributed";
+ if(app.faults.unattributed)title+=L" \x00b7 "+std::to_wstring(app.faults.unattributed)+L" unattributed";
  setLabel(app.faultHeading,title);
  ShowWindow(app.faultProcesses,count?SW_SHOWNA:SW_HIDE);
  refreshFaultLink();
@@ -964,7 +968,7 @@ void saveReport(){
  if(!folder.empty()&&bench_log::plainFolder(folder)){std::wstring stamp=bench_log::now();for(auto& ch:stamp)if(ch==L':'||ch==L' ')ch=L'-';const auto path=folder+(folder.back()==L'\\'?L"":L"\\")+L"Fixmere Latency-report-"+stamp+L".txt";
   const bool ok=!text.empty()&&atomic_text_save::save(path,L"\xFEFF"+text,atomic_text_save::Mode::CreateOnly); // written beside, then moved into place: a failed save never leaves part of a report
   if(ok){if(!app.preview)bench_log::append(folder,{bench_log::now(),L"Fixmere Latency",L"Report",path,L"",L"",L"saved"});outcome=L"Report saved to "+path;}}
- if(outcome.empty())outcome=copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
+ if(outcome.empty())outcome=!ui::offerCopy(app.window,L"Fixmere Latency",folder.empty())?L"Report not saved":copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
  app.message=outcome;app.messageUntil=GetTickCount64()+8000;status();}
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
  switch(m){
@@ -993,7 +997,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   EnableWindow(app.faultLink,!app.preview);
   app.driveLink=ui::button(w,L"Drive Health",idDriveLink);SetPropW(app.driveLink,L"FixmereLink",(HANDLE)1);
   app.save=ui::button(w,L"Save report",idSave);app.mark=ui::button(w,L"Mark symptom",idMark);app.close=ui::button(w,L"Close",idClose);
-  for(auto [slot,id]:{std::pair<HWND*,int>{&app.status,idStatus},{&app.loss,idLoss}}){*slot=ui::text(w,L"",id,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(*slot);}
+  for(auto [slot,id]:{std::pair<HWND*,int>{&app.status,idStatus},{&app.loss,idLoss}}){*slot=ui::text(w,L"",id,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(*slot);}ui::centred(app.status);
   EnableWindow(app.save,FALSE);EnableWindow(app.mark,FALSE);
   SetTimer(w,1,250,nullptr);layout();refreshTable();status();return 0;}
  case WM_SIZE:layout();return 0;

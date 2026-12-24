@@ -267,8 +267,8 @@ inline void create(HWND w){
  buttons[0]=ui::glyphButton(w,L"Refresh",Refresh,0xE72C);
  pane=ui::button(w,L"View details",Pane);
  tabs[0]=ui::button(w,L"System events",SystemTab);tabs[1]=ui::button(w,L"App events",AppTab);
- query=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)Query,nullptr,nullptr);
- SendMessageW(query,EM_SETCUEBANNER,TRUE,LPARAM(L"Search events"));
+ query=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)Query,nullptr,nullptr);
+ ui::field(query);ui::cue(query,L"Search events");
  SendMessageW(query,EM_SETLIMITTEXT,160,0);
  list=CreateWindowExW(0,WC_LISTVIEWW,L"Windows events",WS_CHILD|WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS,0,0,1,1,w,(HMENU)(INT_PTR)List,nullptr,nullptr);
  ListView_SetExtendedListViewStyle(list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP);grouped::enable(list);groupIcons();
@@ -499,7 +499,7 @@ inline void fill(){
   insert({i,wholeRow},std::move(label),row.times);
   if(expanded[i])for(auto member:row.members)insert({i,member},win_events::title(events[member]),events[member].times);
  }
- filling=false;SendMessageW(list,WM_SETREDRAW,TRUE,0);if(!page||!browsing||!listVisible())ShowWindow(list,SW_HIDE);InvalidateRect(list,nullptr,TRUE);showSelection();
+ filling=false;SendMessageW(list,WM_SETREDRAW,TRUE,0);grouped::refreshEmpty(list);if(!page||!browsing||!listVisible())ShowWindow(list,SW_HIDE);InvalidateRect(list,nullptr,TRUE);showSelection();
 }
 inline void pickFinding(){
  const int at=ListView_GetNextItem(findingsList,-1,LVNI_SELECTED);
@@ -596,6 +596,7 @@ template<class Say> void load(Say say){if(busy)return;if(!reader){events.clear()
   std::thread([read,promise]{std::vector<win_events::Event> out;try{if(!read(out))out.assign(1,win_events::Event{-1});}catch(...){out.assign(1,win_events::Event{-1});}promise->set_value(std::move(out));}).detach();busy=true;bannerTone=0;for(HWND b:buttons)EnableWindow(b,FALSE); /* Copy and Save would act on the list being replaced */InvalidateRect(list,nullptr,TRUE);say(L"Reading the Windows event logs...");}
  catch(...){
   busy=false;loaded=true;failed=true;bannerTone=3;for(HWND b:buttons)EnableWindow(b,TRUE);
+  grouped::refreshEmpty(list);
   InvalidateRect(list,nullptr,TRUE);
   say(L"The Windows event logs could not be read. Choose Refresh to try again.");
  }}

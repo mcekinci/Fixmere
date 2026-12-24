@@ -92,6 +92,7 @@ int main(){
  assert(win_events::logPath(L"D:\\Windows",partition)==LR"(D:\Windows\System32\winevt\Logs\Microsoft-Windows-Partition%4Diagnostic.evtx)");
  assert(win_events::logPath(L"",partition)==partition);
  assert(report_privacy::maskedSerial(L"1234")==L"...");
+ assert(report_privacy::maskedSerial(L"unavailable")==L"unavailable");
  assert(report_privacy::maskKnown(L"serial secret1234",usb.serial)==L"serial ...1234");
  puts("PASS drive history, NTFS links, masked identities, ambiguity, reuse, offline paths");
 }

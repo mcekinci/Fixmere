@@ -76,7 +76,7 @@ enum {
     ID_HOME, ID_PATH0=200, ID_PATH1, ID_GO0, ID_GO1, ID_UP0, ID_UP1, ID_DRIVE0,
     ID_DRIVE1, ID_LIST0, ID_LIST1, ID_BACK0, ID_BACK1, ID_FORWARD0, ID_FORWARD1,
     ID_TABS0, ID_TABS1, ID_FILTER0, ID_FILTER1, ID_PLUS0, ID_PLUS1, ID_TREE0, ID_TREE1,
-    ID_RIBBON=300, ID_DUP_TAB, ID_OPEN_TAB, ID_CLOSE_PANE0, ID_CLOSE_PANE1, ID_PRESET, ID_CLEAR_FILTER, ID_TOPMOST, ID_EXPLORER, ID_DISKMGMT, ID_DEVICE_MANAGER, ID_COMMAND_PROMPT, ID_TRANSFER_VIEW, ID_ACCESS, ID_SUPPORT_MENU, ID_SAFE_REMOVE, ID_PASTE_INTO, ID_OPEN_WITH, ID_COMPRESS, ID_DECOMPRESS, ID_MORE_MENU, ID_RESTART_ADMIN,
+    ID_RIBBON=300, ID_DUP_TAB, ID_OPEN_TAB, ID_CLOSE_PANE0, ID_CLOSE_PANE1, ID_PRESET, ID_CLEAR_FILTER, ID_TOPMOST, ID_EXPLORER, ID_DISKMGMT, ID_DEVICE_MANAGER, ID_COMMAND_PROMPT, ID_TRANSFER_VIEW, ID_ACCESS, ID_SUPPORT_MENU, ID_SAFE_REMOVE, ID_PASTE_INTO, ID_OPEN_WITH, ID_COMPRESS, ID_DECOMPRESS, ID_MORE_MENU, ID_RESTART_ADMIN, ID_UNINSTALLER,
     ID_BOOKMARK0=500
 };
 struct FileEntry { wchar_t name[260]; DWORD attributes; ULONGLONG size; ULONGLONG capacity,used; FILETIME modified; wchar_t access[32]; FolderSizeState sizeState; };
@@ -101,8 +101,8 @@ struct App {
     HWND window, title, subtitle, badge, card, current, summary;
     JobUpdate stats; bool haveStats; int cardTone; // the last transfer figures, shown on the progress card
     wchar_t result[1400]; // the finished transfer's result line; newer status messages show under it
-    HWND ribbon, ribbonButtons[24], layoutViews[3], preset; unsigned ribbonPage; bool topmost,hasFixmereHome;
-    HWND supportMenu, tooltip, computer, hoverButton, splitView, copyFiles, cutFiles, pasteFiles, deleteFiles, toolsButton;
+    HWND ribbon, ribbonButtons[24], layoutViews[3], preset; unsigned ribbonPage; bool topmost,hasFixmereHome,hasUninstaller;
+    HWND supportMenu, tooltip, computer, hoverButton, splitView, copyFiles, cutFiles, pasteFiles, deleteFiles, toolsButton, uninstaller;
     ImportedFiles* pendingDrop;
     bool dropHint;
     wchar_t preDropStatus[1400];
@@ -1485,7 +1485,7 @@ static HMENU BuildFileMenu(const FileMenuState& s) {
     return menu;
 }
 static HMENU BuildSupportMenu() {
-    HMENU menu=CreatePopupMenu(); MenuCommand(menu,ID_OPEN_TOOLKIT,L"Fixmere Home"); MenuCommand(menu,ID_FAVORITES,L"Favorites"); return menu;
+    HMENU menu=CreatePopupMenu(); MenuCommand(menu,ID_OPEN_TOOLKIT,L"Fixmere Home"); if(app.hasUninstaller)MenuCommand(menu,ID_UNINSTALLER,L"Uninstaller"); MenuCommand(menu,ID_FAVORITES,L"Favorites"); return menu;
 }
 static HMENU BuildTabMenu(bool idle,bool closable) {
     HMENU menu=CreatePopupMenu();
@@ -1533,7 +1533,7 @@ static void DeleteSelection(bool permanent) {
     }
     std::wstring names; for (unsigned i=0;i<files.count && i<5;++i) { names+=L"\n   "; names+=Leaf(files.paths[i]); }
     if (files.count>5) names+=L"\n   and "+std::to_wstring(files.count-5)+L" more";
-    const std::wstring question=(files.count==1?std::wstring(L"Permanently delete this item?"):L"Permanently delete these "+std::to_wstring(files.count)+L" items?")+names+L"\n\nThere is no Recycle Bin here, so this cannot be undone.";
+    const std::wstring question=(files.count==1?std::wstring(L"Permanently delete this item?"):L"Permanently delete these "+std::to_wstring(files.count)+L" items?")+names+L"\n\nThis does not use the Recycle Bin and cannot be undone.";
     FreeShellPaths(files);
     if (UiAsk(app.window,question.c_str(),L"Delete permanently",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
     deleteConfirmed=true; RunTool(ToolMode::Delete); deleteConfirmed=false;
@@ -1776,24 +1776,41 @@ static bool AskName(const wchar_t* title,const wchar_t* initial,wchar_t* result)
     if (state.accepted) CopyText(result,260,state.result);
     return state.accepted;
 }
+// "4.2 MB, modified 12/22/2026 11:15 AM", so the technician can tell which file is the one to keep.
+static void FileFacts(const wchar_t* path,wchar_t* out,unsigned capacity) {
+    CopyText(out,capacity,L"Size and date could not be read");
+    WIN32_FILE_ATTRIBUTE_DATA data={}; if (!GetFileAttributesExW(path,GetFileExInfoStandard,&data)) return;
+    wchar_t size[48]={},date[80]={},time[48]={}; FILETIME local={}; SYSTEMTIME st={};
+    SizeText(size,48,(static_cast<ULONGLONG>(data.nFileSizeHigh)<<32)|data.nFileSizeLow);
+    if (!FileTimeToLocalFileTime(&data.ftLastWriteTime,&local) || !FileTimeToSystemTime(&local,&st)) { CopyText(out,capacity,size); return; }
+    GetDateFormatW(LOCALE_USER_DEFAULT,DATE_SHORTDATE,&st,nullptr,date,80); GetTimeFormatW(LOCALE_USER_DEFAULT,0,&st,nullptr,time,48);
+    _snwprintf_s(out,capacity,_TRUNCATE,L"%ls, modified %ls %ls",size,date,time);
+}
 static LRESULT CALLBACK ConflictProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     auto request=reinterpret_cast<ConflictRequest*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+    if (message==WM_CTLCOLORSTATIC) { SetBkColor(reinterpret_cast<HDC>(w),GetSysColor(COLOR_WINDOW)); SetTextColor(reinterpret_cast<HDC>(w),GetSysColor(COLOR_WINDOWTEXT)); return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW)); } // no gray strips behind the text
     if (message==WM_NCCREATE) {
         request=static_cast<ConflictRequest*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
         SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(request));
     }
     if (!request) return DefWindowProcW(h,message,w,l);
     if (message==WM_CREATE) {
-        HWND label=CreateWindowW(L"STATIC",L"A destination file already exists. Apply one answer to the rest of this job.",WS_CHILD|WS_VISIBLE|SS_NOPREFIX,Scale(18),Scale(18),Scale(600),Scale(36),h,nullptr,app.instance,nullptr); SetFont(label,app.bold);
+        RECT inside={}; GetClientRect(h,&inside); const int text=inside.right-Scale(36);
+        HWND label=CreateWindowW(L"STATIC",L"A destination file already exists. Apply one answer to the rest of this job.",WS_CHILD|WS_VISIBLE|SS_NOPREFIX,Scale(18),Scale(18),text,Scale(36),h,nullptr,app.instance,nullptr); SetFont(label,app.bold);
         wchar_t name[360]=L"File: "; lstrcpynW(name+6,Leaf(request->source),354);
-        label=CreateWindowW(L"STATIC",name,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_ENDELLIPSIS,Scale(18),Scale(59),Scale(600),Scale(25),h,nullptr,app.instance,nullptr); SetFont(label);
+        label=CreateWindowW(L"STATIC",name,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_ENDELLIPSIS,Scale(18),Scale(59),text,Scale(25),h,nullptr,app.instance,nullptr); SetFont(label);
         wchar_t source[768]=L"From: ",destination[768]=L"To: ";
-        lstrcpynW(source+6,request->source,762); lstrcpynW(destination+4,request->destination,764);
-        label=CreateWindowW(L"STATIC",source,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_PATHELLIPSIS,Scale(18),Scale(90),Scale(600),Scale(25),h,nullptr,app.instance,nullptr); SetFont(label,app.small);
-        label=CreateWindowW(L"STATIC",destination,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_PATHELLIPSIS,Scale(18),Scale(119),Scale(600),Scale(25),h,nullptr,app.instance,nullptr); SetFont(label,app.small);
+        wchar_t* from=DriveLetterPath(request->source); wchar_t* to=DriveLetterPath(request->destination);
+        lstrcpynW(source+6,from ? from : request->source,762); lstrcpynW(destination+4,to ? to : request->destination,764);
+        Release(from); Release(to);
+        wchar_t facts[2][200]={}; FileFacts(request->source,facts[0],200); FileFacts(request->destination,facts[1],200);
+        label=CreateWindowW(L"STATIC",source,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_PATHELLIPSIS,Scale(18),Scale(90),text,Scale(22),h,nullptr,app.instance,nullptr); SetFont(label,app.small);
+        label=CreateWindowW(L"STATIC",destination,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_PATHELLIPSIS,Scale(18),Scale(140),text,Scale(22),h,nullptr,app.instance,nullptr); SetFont(label,app.small);
+        for (int i=0;i<2;++i) { label=CreateWindowW(L"STATIC",facts[i],WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_ENDELLIPSIS,Scale(18),Scale(112+i*50),text,Scale(22),h,nullptr,app.instance,nullptr); SetFont(label,app.small); }
+        const int across=text>=Scale(594) ? 4 : 2; // two rows of buttons when the screen is too narrow for one
         const wchar_t* captions[]={L"Overwrite all",L"Skip all",L"Keep both",L"Cancel job"};
         for (int i=0;i<4;++i) {
-            HWND button=CreateWindowW(L"BUTTON",captions[i],WS_CHILD|WS_VISIBLE|WS_TABSTOP|(i==1 ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),Scale(18+i*151),Scale(166),Scale(141),Scale(32),h,reinterpret_cast<HMENU>(static_cast<INT_PTR>(400+i)),app.instance,nullptr);
+            HWND button=CreateWindowW(L"BUTTON",captions[i],WS_CHILD|WS_VISIBLE|WS_TABSTOP|(i==1 ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),Scale(18+i%across*151),Scale(202+i/across*40),Scale(141),Scale(32),h,reinterpret_cast<HMENU>(static_cast<INT_PTR>(400+i)),app.instance,nullptr);
             SetFont(button); if (i==1) SetFocus(button);
         }
         return 0;
@@ -1812,8 +1829,14 @@ static LRESULT CALLBACK ConflictProc(HWND h,UINT message,WPARAM w,LPARAM l) {
 }
 static void AskConflict(ConflictRequest* request) {
     RECT main; GetWindowRect(app.window,&main); EnableWindow(app.window,FALSE);
+    MONITORINFO screen={sizeof(screen)}; RECT work=main;
+    if (GetMonitorInfoW(MonitorFromWindow(app.window,MONITOR_DEFAULTTONEAREST),&screen)) work=screen.rcWork;
+    const int room=work.right-work.left,wide=room<Scale(658) ? room : Scale(658),tall=Scale(wide<Scale(658) ? 327 : 287);
+    int x=main.left+(main.right-main.left-wide)/2,y=main.top+(main.bottom-main.top-tall)/2;
+    if (x>work.right-wide) x=work.right-wide; if (x<work.left) x=work.left;
+    if (y>work.bottom-tall) y=work.bottom-tall; if (y<work.top) y=work.top;
     HWND dialog=CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereConflictDialog",L"Fixmere - File Conflict",WS_CAPTION|WS_SYSMENU|WS_POPUP|WS_VISIBLE,
-        main.left+(main.right-main.left-Scale(658))/2,main.top+(main.bottom-main.top-Scale(251))/2,Scale(658),Scale(251),app.window,nullptr,app.instance,request);
+        x,y,wide,tall,app.window,nullptr,app.instance,request);
     if (!dialog) request->choice=ConflictChoice::Cancel;
     else {
         MSG message={};
@@ -2408,9 +2431,9 @@ static void Layout() {
         labelWidth[b]=(most*96+static_cast<int>(app.dpi)-1)/static_cast<int>(app.dpi);
     }
     ReleaseDC(app.window,measure);
-    app.commandBand=CalculateCommandBand(width,labelWidth,app.hasFixmereHome);
+    app.commandBand=CalculateCommandBand(width,labelWidth,app.hasFixmereHome,app.hasUninstaller);
     HWND bandControls[]={app.folder,app.copyFiles,app.cutFiles,app.pasteFiles,app.rename,app.deleteFiles,app.refresh,
-        nullptr,app.computer,app.layoutViews[0],app.trees,app.transfers,nullptr,app.copyRight,app.copyLeft,app.layoutViews[1],app.layoutViews[2],app.toolsButton,app.favorites,app.supportMenu};
+        nullptr,app.computer,app.layoutViews[0],app.trees,app.transfers,nullptr,app.copyRight,app.copyLeft,app.layoutViews[1],app.layoutViews[2],app.toolsButton,app.favorites,app.supportMenu,app.uninstaller};
     for(unsigned i=0;i<BandCount;++i) {
         const auto& box=app.commandBand.buttons[i];Place(bandControls[i],box.x,box.y+28,box.w,box.h); ShowWindow(bandControls[i],app.ribbonPage==0 && box.w>0?SW_SHOWNA:SW_HIDE);
     }
@@ -2563,6 +2586,7 @@ static ToolbarIcon ButtonIcon(UINT id) {
     case ID_SHELL_PASTE:return ToolbarIcon::Paste;
     case ID_DELETE:return ToolbarIcon::Delete;
     case ID_SUPPORT_MENU:case ID_OPEN_TOOLKIT:return ToolbarIcon::Toolkit;
+    case ID_UNINSTALLER:return ToolbarIcon::Uninstall;
     case ID_SHELL_OPEN:return ToolbarIcon::Open; // menu-only commands
     case ID_OPEN_TAB:return ToolbarIcon::NewTab;
     case ID_DUP_TAB:return ToolbarIcon::Copy;
@@ -2587,7 +2611,7 @@ static ToolbarIcon ButtonIcon(UINT id) {
     for(const auto& action:ribbonActions) if(action.id==id)return action.icon;
     return ToolbarIcon::Count;
 }
-static const wchar_t FluentCodes[]={0xE8DE,0xE8F5,0xE8A0,0xE8F4,0xE8AC,0xE72C,0xE734,0xE8A5,0xE8FD,0xE8AB,0xE9D2,0xE7BA,0xE7F4,0xE8C8,0xE8C6,0xE77F,0xE74D,0xE90F,0xE721,0xE946,0xE81C,0xE713,0xE8A7,0xE72B,0xE72A,0xE74A,0xE8A1,0xF16B,0xE711,0xE7C4,0xEA18,0xE8E5,0xE8AD,0xE838,0xF847,0xE7B8,0xE8DA}; // indexed by ToolbarIcon
+static const wchar_t FluentCodes[]={0xE8DE,0xE8F5,0xE8A0,0xE8F4,0xE8AC,0xE72C,0xE734,0xE8A5,0xE8FD,0xE8AB,0xE9D2,0xE7BA,0xE7F4,0xE8C8,0xE8C6,0xE77F,0xE74D,0xE90F,0xE721,0xE946,0xE81C,0xE713,0xE8A7,0xE72B,0xE72A,0xE74A,0xE8A1,0xF16B,0xE711,0xE7C4,0xEA18,0xE8E5,0xE8AD,0xE838,0xF847,0xE7B8,0xE8DA,0xECC9}; // indexed by ToolbarIcon
 static_assert(sizeof(FluentCodes)/sizeof(FluentCodes[0])==static_cast<size_t>(ToolbarIcon::Count),"one Fluent codepoint per ToolbarIcon");
 static struct GlyphSlot { int px; HFONT font; } glyphSlots[4]; // icon font per pixel size at the current DPI; font stays null when no icon font is installed
 static void FreeGlyphFonts() { for(auto& s:glyphSlots){ if(s.font)DeleteObject(s.font); s={}; } }
@@ -2743,10 +2767,9 @@ static HMENU MakeMenu() {
     AppendMenuW(view,MF_STRING,ID_REFRESH,L"Refresh folders\tCtrl+R"); AppendMenuW(help,MF_STRING,ID_COMPUTER,L"Computer and storage overview"); if(!app.hasFixmereHome||updater::environment(L"FIXMERE_EDITION")==L"Files") AppendMenuW(help,MF_STRING,ID_FILE_UPDATE,L"Check for Fixmere Files updates..."); AppendMenuW(help,MF_STRING,ID_HELP,L"Help / About\tF1");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(file),L"&File"); AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(commands),L"&Commands");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(view),L"&View"); HMENU tools=CreatePopupMenu();
-    if(app.hasFixmereHome) {
-        AppendMenuW(tools,MF_STRING,ID_OPEN_TOOLKIT,L"Open Fixmere Home");
-        AppendMenuW(tools,MF_SEPARATOR,0,nullptr);
-    }
+    if(app.hasFixmereHome) AppendMenuW(tools,MF_STRING,ID_OPEN_TOOLKIT,L"Open Fixmere Home");
+    if(app.hasUninstaller) AppendMenuW(tools,MF_STRING,ID_UNINSTALLER,L"Open Fixmere Uninstaller");
+    if(app.hasFixmereHome||app.hasUninstaller) AppendMenuW(tools,MF_SEPARATOR,0,nullptr);
     AppendMenuW(tools,MF_STRING,ID_PROFILES,L"Windows / profile backup...");
     AppendMenuW(tools,MF_STRING,ID_HISTORY,L"Completed transfers...");
     AppendMenuW(tools,MF_STRING,ID_COMPARE,L"Compare folders...");
@@ -2813,12 +2836,12 @@ static void CreateControls() {
     app.folder=Button(BandLabels[BandNewFolder],ID_NEW_FOLDER); app.rename=Button(BandLabels[BandRename],ID_RENAME);
     app.copyFiles=Button(BandLabels[BandCopy],ID_SHELL_COPY); app.cutFiles=Button(BandLabels[BandCut],ID_CUT); app.pasteFiles=Button(BandLabels[BandPaste],ID_SHELL_PASTE); app.deleteFiles=Button(BandLabels[BandDelete],ID_DELETE); app.toolsButton=Button(BandLabels[BandSupportToolkit],ID_OPEN_TOOLKIT);
     app.refresh=Button(BandLabels[BandRefresh],ID_REFRESH); app.help=Button(L"View log",ID_DETAILS);
-    app.favorites=Button(BandLabels[BandSupportFavorites],ID_FAVORITES); app.supportMenu=Button(BandLabels[BandSupportMenu],ID_SUPPORT_MENU);
+    app.favorites=Button(BandLabels[BandSupportFavorites],ID_FAVORITES); app.supportMenu=Button(BandLabels[BandSupportMenu],ID_SUPPORT_MENU); app.uninstaller=Button(BandLabels[BandUninstaller],ID_UNINSTALLER);
     app.view=Control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST,ID_VIEW);
     const wchar_t* views[]={L"Stacked",L"Side by side",L"Single pane"};
     for (auto text:views) SendMessageW(app.view,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(text));
     for(unsigned v=0;v<3;++v)app.layoutViews[v]=Button(views[v],ID_VIEW_STACKED+v);
-    app.hasFixmereHome=FixmereHomeAvailable();
+    app.hasFixmereHome=FixmereHomeAvailable(); app.hasUninstaller=!InWindowsPe()&&FixmereUninstallerAvailable(); // it needs a running Windows
     MakeMenu(); moreButton=Button(L"More \u25BE",ID_MORE_MENU);
     app.splitView=Button(L"Split view",ID_SPLIT_VIEW); app.trees=Button(BandLabels[BandTrees],ID_TREES); app.transfers=Button(BandLabels[BandTransfers],ID_TRANSFER_VIEW);
     app.sizes=Button(L"Folder sizes",ID_SIZES); app.failures=Button(L"Failures (0)",ID_FAILURES);
@@ -2926,7 +2949,15 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         }
         break;
     case WM_GETMINMAXINFO: {
-        auto m=reinterpret_cast<MINMAXINFO*>(l); m->ptMinTrackSize.x=Scale(900); m->ptMinTrackSize.y=Scale(640); return 0;
+        auto m=reinterpret_cast<MINMAXINFO*>(l); m->ptMinTrackSize.x=Scale(900); m->ptMinTrackSize.y=Scale(640);
+        // At 200% on a small screen the usual minimum is taller than the screen: the work area is the limit then.
+        MONITORINFO screen={}; screen.cbSize=sizeof(screen);
+        if (GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&screen)) {
+            const LONG widest=screen.rcWork.right-screen.rcWork.left,tallest=screen.rcWork.bottom-screen.rcWork.top;
+            if (m->ptMinTrackSize.x>widest) m->ptMinTrackSize.x=widest;
+            if (m->ptMinTrackSize.y>tallest) m->ptMinTrackSize.y=tallest;
+        }
+        return 0;
     }
     case WM_DPICHANGED: {
         app.dpi=HIWORD(w); MakeFonts(); EnumChildWindows(h,UpdateFont,0); AssignSpecialFonts(); MakeFileIcons();
@@ -3053,6 +3084,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         else if (id==ID_SEARCH) RunTool(ToolMode::Search);
         else if (id==ID_STREAMS) RunTool(ToolMode::Streams);
         else if (id==ID_OPEN_TOOLKIT && app.hasFixmereHome) LaunchSuiteApplication(h,SuiteApp::Home);
+        else if (id==ID_UNINSTALLER && app.hasUninstaller) LaunchSuiteApplication(h,SuiteApp::Uninstaller);
         else if (id==ID_PROFILES) RunTool(ToolMode::Profiles);
         else if (id==ID_SHADOWS) RunTool(ToolMode::Shadows);
         else if (id==ID_HISTORY) RunTool(ToolMode::History);

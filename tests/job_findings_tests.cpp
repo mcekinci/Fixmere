@@ -55,6 +55,14 @@ int main(){
  }
  check(store.load(jobB).findings.empty(),"another job sees nothing");
 
+ // A record from before 0.9.9.6 shows the tool's present name and keeps its id.
+ {
+  const std::wstring jobC=L"00112233445566778899aabbccddeeff";
+  auto old=make(jobC);old.tool=L"WayBSOD";check(store.save(old)==Saved::Stored,"old tool name saves");
+  const auto seen=store.load(jobC);
+  check(seen.findings.size()==1&&seen.findings[0].tool==L"Fixmere Crash Analyzer"&&seen.findings[0].id==old.id,"old tool name is shown as the present one");
+ }
+
  // Bad input is refused before anything is written.
  auto bad=make(jobA);bad.severity=L"critical";check(store.save(bad)==Saved::Invalid,"unknown severity");
  bad=make(L"..\\escape");check(store.save(bad)==Saved::Invalid,"job id cannot be a path");

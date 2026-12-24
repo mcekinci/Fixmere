@@ -16,7 +16,6 @@ int main(){
  Controller c(hooks);CHECK(c.refresh());drain(c);CHECK(reads==1&&c.totalCount()==2&&c.visibleCount()==2&&c.partialCount()==1);c.select(0);const auto selected=c.selectedKey();CHECK(!selected.empty());CHECK(c.details().find(L"hidden")!=std::wstring::npos);c.reveal(true);CHECK(c.details().find(L" tail")!=std::wstring::npos&&c.details().find(L"after")!=std::wstring::npos);CHECK(c.copy()&&copies==1&&copied.find(L"after")!=std::wstring::npos&&copied.find(wchar_t(0))==std::wstring::npos);
  c.chooseSource(2);CHECK(c.visibleCount()==1);c.chooseSource(0);c.setFilter(L"not found");CHECK(c.visibleCount()==0);c.setFilter(L"");CHECK(c.selectedKey()==selected);c.showEmpty(false);CHECK(c.sources().size()==3);c.showEmpty(true);CHECK(c.sources().size()==4);
  c.select(0);CHECK(c.action(startup_core::Action::Disable));drain(c);CHECK(applies==1&&confirms==1&&c.message().find(L"verified")!=std::wstring::npos);
- c.setView(View::Addons);CHECK(c.visibleCount()==1);c.select(0);CHECK(c.details().find(L"Full addon detail")!=std::wstring::npos&&!c.canApply());
  c.setView(View::Undo);CHECK(c.visibleCount()==1);c.select(0);c.reveal(true);CHECK(c.canUndo()&&c.details().find(L"REG_EXPAND_SZ")!=std::wstring::npos);CHECK(c.undo());drain(c);CHECK(restores==1&&!c.canUndo());
  c.setView(View::Locations);CHECK(c.refresh());drain(c);CHECK(c.selectedKey()==selected);CHECK(c.requestClose()&&c.readyToDestroy());
 
@@ -49,7 +48,7 @@ int main(){
   g.setFilter(L"SPOTIFY");CHECK(g.visibleCount()==1&&g.groups().size()==1);g.setFilter(L"microsoft CORPORATION");CHECK(g.visibleCount()==2);g.setFilter(L"");CHECK(g.visibleCount()==14);
   CHECK(g.nameTaken(L"onedrive",false)&&!g.nameTaken(L"onedrive",true)&&g.nameTaken(L"securityhealth",true)&&!g.nameTaken(L"Brand new",false));
   CHECK(g.canAdd()&&g.addItem({L"Brand new",L"C:\\tool.exe",L"/quiet",false}));drain(g);CHECK(adds==1&&seen.name==L"Brand new"&&seen.arguments==L"/quiet"&&!seen.allUsers&&g.messageTone()==1&&g.message().find(L"Added")!=std::wstring::npos);
-  g.setView(View::Addons);CHECK(g.groups().size()==2&&!g.canAdd());g.setView(View::Undo);CHECK(g.groups().size()==1&&g.groups()[0].name==L"Can be undone"&&g.cell(0,3)==L"Can be undone"&&g.tone(0)==1);}
+  g.setView(View::Undo);CHECK(!g.canAdd());CHECK(g.groups().size()==1&&g.groups()[0].name==L"Can be undone"&&g.cell(0,3)==L"Can be undone"&&g.tone(0)==1);}
  {
   auto fixture=previewInventory();auto service=std::find_if(fixture.entries.begin(),fixture.entries.end(),[](const Entry& entry){return entry.name==L"Acme Update Service";});
   CHECK(service!=fixture.entries.end());

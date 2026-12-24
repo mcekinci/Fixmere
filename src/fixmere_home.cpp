@@ -315,7 +315,7 @@ std::wstring availableTitle(){return L"Fixmere "+updateText(updateResult.version
 
 void closeUpdatePanel(bool restoreFocus){
  if(!updatePanel||!IsWindowVisible(updatePanel))return;
- ShowWindow(updatePanel,SW_HIDE);
+ ShowWindow(updatePanel,SW_HIDE);SendMessageW(updateTip,TTM_ACTIVATE,TRUE,0);
  if(restoreFocus&&IsWindowVisible(updateButton))SetFocus(updateButton);
 }
 
@@ -559,6 +559,7 @@ void toggleUpdatePanel(HWND window){
  if(!checkingUpdate&&hasUpdateResult()&&updateResult.state==State::Newer){reviewUpdate(window);return;}
  if(!hasUpdateResult()&&!checkingUpdate)startUpdate(window,true);
  SetWindowPos(updatePanel,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);
+ SendMessageW(updateTip,TTM_ACTIVATE,FALSE,0); // the panel says the same and the tip would cover its title
  refreshUpdatePanel();
  SetFocus(checkingUpdate?updateButton:updateAction);
 }
@@ -581,7 +582,7 @@ bool updateInput(const MSG& msg){
 bool start(HWND window,const std::wstring& path,const wchar_t* args=nullptr,int show=SW_SHOWNORMAL,const wchar_t* display=nullptr){
  if(packedToolsPending){
   if(!PortableEdition()||!EnsurePackedComponent(window,L"prepare-tools")){
-   message(window,L"Fixmere could not prepare the selected tool. Try again or reopen Fixmere.");
+   if(!window||IsWindow(window))message(window,L"Fixmere could not prepare the selected tool. Try again or reopen Fixmere.");
    return false;
   }
   packedToolsPending=false;
@@ -989,7 +990,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
  case WM_GETMINMAXINFO:((MINMAXINFO*)b)->ptMinTrackSize=ui::minimumTrack(window,680,520);return 0;
  case WM_VSCROLL:{SCROLLINFO s{sizeof(s),SIF_ALL};GetScrollInfo(window,SB_VERT,&s);int next=scrollPosition;switch(LOWORD(a)){case SB_LINEUP:next-=28;break;case SB_LINEDOWN:next+=28;break;case SB_PAGEUP:next-=int(s.nPage);break;case SB_PAGEDOWN:next+=int(s.nPage);break;case SB_THUMBTRACK:next=s.nTrackPos;break;}KillTimer(window,19);homeGliding=false;homeScrollTo(window,next);return 0;}
  case WM_MOUSEWHEEL:if(catalogOpen)ui::forwardWheel(catalog::list,WM_MOUSEWHEEL,a,b);else{UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);RECT client{};GetClientRect(window,&client);const int shift=wheel.distance(GET_WHEEL_DELTA_WPARAM(a),lines,MulDiv(client.bottom,96,int(ui::dpi)));if(shift){homeGlide=std::clamp((homeGliding?homeGlide:scrollPosition)-shift,0,std::max(0,homeContent-homeView));if(GET_WHEEL_DELTA_WPARAM(a)%WHEEL_DELTA==0&&ui::glideOn()){homeGliding=true;SetTimer(window,19,15,nullptr);}else homeScrollTo(window,homeGlide);}}return 0;
- case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);if(header->hwndFrom==catalog::list){if(LRESULT drawn=0;grouped::drawStatus(b,drawn,catalog::list,1,[](int row){wchar_t t[24]{};ListView_GetItemText(catalog::list,row,1,t,24);return !*t?-1:!wcscmp(t,L"Asks first")?2:0;}))return drawn;if(header->code==LVN_ITEMCHANGED)catalog::selection();if(header->code==NM_DBLCLK||(header->code==LVN_KEYDOWN&&reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey==VK_RETURN))if(auto feature=catalog::selected())dispatchFeature(window,*feature);return 0;}break;}
+ case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);if(header->hwndFrom==catalog::list){if(header->code==LVN_ITEMCHANGED)catalog::selection();if(header->code==NM_DBLCLK||(header->code==LVN_KEYDOWN&&reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey==VK_RETURN))if(auto feature=catalog::selected())dispatchFeature(window,*feature);return 0;}break;}
  case WM_COMMAND:{if(homeClosing&&LOWORD(a)!=32)return 0;if(catalog::list&&((LOWORD(a)==600&&HIWORD(a)==EN_CHANGE)||(LOWORD(a)==601&&HIWORD(a)==CBN_SELCHANGE))){catalog::fill();return 0;}
   if(LOWORD(a)==604&&HIWORD(a)==BN_CLICKED){if(auto feature=catalog::selected())dispatchFeature(window,*feature);return 0;}
   if(LOWORD(a)==605&&HIWORD(a)==BN_CLICKED){showCatalog(window,false);return 0;}

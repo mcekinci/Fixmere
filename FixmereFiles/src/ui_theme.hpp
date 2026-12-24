@@ -6,7 +6,7 @@ struct UiColors {
     unsigned ink=0x182d3f,accent=0x145387,canvas=0xf2f6f9,muted=0x475969;
     unsigned surface=0xffffff,line=0xd0d4d9,tint=0xf0f3f7,hover=0xf2f6f9;
     unsigned hairline=0xdde2e8,danger=fixmere_colors::danger,dangerHot=fixmere_colors::dangerHot,dangerDown=fixmere_colors::dangerDown,dangerOff=fixmere_colors::dangerOff,accentHot=fixmere_colors::accentHot,accentDown=fixmere_colors::accentDown,accentOff=fixmere_colors::accentOff;
-    unsigned fieldEdge=0xb9c1ca,fieldOff=0xe2e6ea,buttonDown=fixmere_colors::buttonDown,buttonEdgeHot=fixmere_colors::buttonEdgeHot,buttonEdge=fixmere_colors::buttonEdge,textOff=fixmere_colors::textOff;
+    unsigned fieldEdge=0x748699,fieldOff=0xe2e6ea,buttonDown=fixmere_colors::buttonDown,buttonEdgeHot=fixmere_colors::buttonEdgeHot,buttonEdge=fixmere_colors::buttonEdge,textOff=fixmere_colors::textOff;
     unsigned buttonHot=fixmere_colors::buttonHot,buttonOff=fixmere_colors::buttonOff;
     unsigned selection=0xdbe7f3;
     unsigned folder=0xe7b94e;
@@ -100,6 +100,9 @@ inline LRESULT CALLBACK HoverButtonProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR
     if (m==WM_MOUSEMOVE && !GetPropW(h,L"FixmereHot")) { SetPropW(h,L"FixmereHot",reinterpret_cast<HANDLE>(1)); TRACKMOUSEEVENT t={sizeof(t),TME_LEAVE,h,0}; TrackMouseEvent(&t); InvalidateRect(h,nullptr,FALSE); }
     if (m==WM_MOUSELEAVE) { RemovePropW(h,L"FixmereHot"); InvalidateRect(h,nullptr,FALSE); }
     if (m==WM_NCDESTROY) { RemovePropW(h,L"FixmereHot"); RemoveWindowSubclass(h,HoverButtonProc,1); }
+    // Enter presses the focused button. An owner-drawn button cannot be a dialog's default button, so Windows does not do it.
+    if (m==WM_GETDLGCODE && l && w==VK_RETURN) return DefSubclassProc(h,m,w,l)|DLGC_WANTMESSAGE;
+    if (m==WM_KEYDOWN && w==VK_RETURN) { if (!(l&(1<<30))) PostMessageW(h,BM_CLICK,0,0); return 0; }
     return DefSubclassProc(h,m,w,l);
 }
 inline void TrackHover(HWND button) { SetWindowSubclass(button,HoverButtonProc,1,0); }

@@ -72,6 +72,7 @@ required_fixtures = (
     'inspection_filter-test.exe',
     'job_findings-tests.exe',
     'name_patterns-test.exe',
+    'packed_component-tests.exe',
     'native_diagnostics-tests.exe',
     'native_layout-tests.exe',
     'navigation_model-test.exe',

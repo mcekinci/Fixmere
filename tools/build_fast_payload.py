@@ -59,15 +59,15 @@ def main():
  records=[{'path':p.relative_to(RUNTIME).as_posix(),'sha256':sha(p),'bytes':p.stat().st_size,'group':group(p.relative_to(RUNTIME).as_posix(),public_notices=public),'arch':arch(p.relative_to(RUNTIME).as_posix())} for p in files]
  names=['files','core','network','home']
  sets=[[p for p,r in zip(files,records) if r['group']==i] for i in range(len(names))]
- # Only the full suite contains the adjacent Fixmere Home launcher.
- files_only=[p for p in sets[0] if p.name.lower()!='fixmere.exe']
+ # Only the full suite contains the adjacent Fixmere Home launcher. Fixmere Files also opens Fixmere Uninstaller, so its own package carries it.
+ files_rows=[{**r,'group':0} for r in records if (r['group']==0 and Path(r['path']).name.lower()!='fixmere.exe') or Path(r['path']).name=='FixmereUninstaller.exe']
+ files_only=[RUNTIME/r['path'] for r in files_rows]
  with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
   jobs=[pool.submit(cabinet,f'group-{i}',part) for i,part in enumerate(sets)]
   files_job=pool.submit(cabinet,'files',files_only)
   cabs=[job.result() for job in jobs]
   files_cab=files_job.result()
  identity=header(OUT/'fast_payload.hpp',records,cabs,['File Manager','core tools','network drivers','Fixmere Home'])
- files_rows=[r for r in records if r['group']==0 and Path(r['path']).name.lower()!='fixmere.exe']
  header(OUT/'files_payload.hpp',files_rows,[files_cab],['File Manager'])
  (OUT/'files-manifest.json').write_text(json.dumps(files_rows,indent=2))
  (OUT/'payload-manifest.json').write_text(json.dumps(records,indent=2))

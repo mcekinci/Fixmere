@@ -1070,8 +1070,10 @@ inline size_t affectedCount(const Step&s){return affected(s).size();}
 // What a person sees before agreeing: the Windows account, then one block per fix with every step (a FileAttributes step also
 // lists the files it would change, at most 200 names in the whole review), then whether Undo all can reverse it.
 inline bool runs(const Step&s,unsigned options){return s.option==0||(options&(1u<<(s.option-1)))!=0;}
+// True when every step changes a setting of the whole PC, so no account is involved.
+inline bool wholePc(const std::vector<const Fix*>&chosen){for(auto f:chosen){if(f->steps.empty())return false;for(auto&s:f->steps)if((s.kind!=StepKind::RegistrySet&&s.kind!=StepKind::RegistryDelete)||s.target.compare(0,5,L"HKLM\\")!=0)return false;}return !chosen.empty();}
 inline std::wstring review(const std::vector<const Fix*>&chosen,unsigned options=0){std::wstring out;size_t listed=0;constexpr size_t cap=200;
- if(!chosen.empty()&&(chosen.size()!=1||chosen.front()->id!=kCrashDumpFix))out=L"Applies to Windows account: "+accountName()+L"\r\n\r\n";
+ if(!chosen.empty()&&(chosen.size()!=1||chosen.front()->id!=kCrashDumpFix))out=(wholePc(chosen)?std::wstring(L"Applies to this PC, for every account"):L"Applies to Windows account: "+accountName())+L"\r\n\r\n";
  for(auto f:chosen){out+=std::wstring(f->name)+L"\r\n";const Step*stuck=nullptr;
   if(f->id==kCrashDumpFix&&f->steps.empty()){out+=L"  "+f->scanNotice+L"\r\n  No changes.\r\n\r\n";continue;}
   if(!f->scanNotice.empty())out+=L"  "+f->scanNotice+L"\r\n";

@@ -30,7 +30,7 @@ int main(){
  b.update({});assert(presetSeries(b,Preset::Storage,L"Drive 1").empty());
  int sampleIndex=8;
  for(UINT dpi:{96,120,144,168,192}){
-  SendMessageW(w,WM_DPICHANGED,MAKELONG(dpi,dpi),0);
+  RECT spot{};GetWindowRect(w,&spot);SendMessageW(w,WM_DPICHANGED,MAKELONG(dpi,dpi),(LPARAM)&spot);
   for(int width:{1100,720}){
    SetWindowPos(w,nullptr,0,0,ui::d(width),ui::d(600),SWP_NOMOVE|SWP_NOZORDER);
    app.folded.insert(app.board.groups()[0]);rebuildView();assert(app.view.size()==1);

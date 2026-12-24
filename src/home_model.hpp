@@ -89,8 +89,11 @@ inline Layout geometry(int width,bool notice=false,int recentRows=0,int viewHeig
  // Link buttons flow left to right under the card's hairline and wrap inside it; side-by-side cards share the tallest card's height.
  // Glyphs show only when every card's links fit one line with them, so all cards look alike.
  bool& glyphs=result.linkGlyphs;glyphs=true;for(size_t card=0;card<3;++card){int x=-8;for(const auto& l:links)if(l.tool==cardOrder[card])x+=linkWidth(l.label,true)+8;if(x>cardWidth-32)glyphs=false;}
- std::array<int,3> lines{};
- for(size_t card=0;card<3;++card){int x=0,n=0;for(const auto& l:links)if(l.tool==cardOrder[card]){const int w=linkWidth(l.label,glyphs);if(!n)n=1;else if(x+w>cardWidth-32){++n;x=0;}x+=w+8;}lines[card]=n;}
+ // Links that need a second line split evenly, so none stands alone (Capture, Restore / Verify, Clone).
+ std::array<int,3> lines{},split{};
+ for(size_t card=0;card<3;++card){int all=-8,count=0;for(const auto& l:links)if(l.tool==cardOrder[card]){all+=linkWidth(l.label,glyphs)+8;++count;}split[card]=all>cardWidth-32?(count+1)/2:count;}
+ const auto breaks=[&](size_t card,int at,int x,int w){return x&&(at==split[card]||x+w>cardWidth-32);};
+ for(size_t card=0;card<3;++card){int x=0,n=0,at=0;for(const auto& l:links)if(l.tool==cardOrder[card]){const int w=linkWidth(l.label,glyphs);if(!n)n=1;else if(breaks(card,at,x,w)){++n;x=0;}x+=w+8;++at;}lines[card]=n;}
  const auto area=[&](size_t card){const int n=stacked?lines[card]:std::max({lines[0],lines[1],lines[2]});return n?12+n*(LinkHeight+4):0;};
  int top=y+32;
  for(size_t card=0;card<3;++card){
@@ -98,7 +101,7 @@ inline Layout geometry(int width,bool notice=false,int recentRows=0,int viewHeig
   result.cards[card]={x,top,cardWidth,h};
   const bool hasLinks=lines[card]>0;
   result.body.tiles[size_t(index)]={x+3,top+3,cardWidth-6,(hasLinks?TileHeight:h)-6};
-  int lx=0,line=0;for(size_t i=0;i<links.size();++i)if(links[i].tool==index){const int w=linkWidth(links[i].label,glyphs);if(lx&&lx+w>cardWidth-32){++line;lx=0;}
+  int lx=0,line=0,at=0;for(size_t i=0;i<links.size();++i)if(links[i].tool==index){const int w=linkWidth(links[i].label,glyphs);if(breaks(card,at++,lx,w)){++line;lx=0;}
    result.links[i]={x+16+lx,top+TileHeight+8+line*(LinkHeight+4),w,LinkHeight};lx+=w+8;}
   if(stacked)top+=h+gap;
  }

@@ -184,6 +184,8 @@ inline Boot localBoot(const fs::path& windows){
  add(L"bootmgr",b/L"PCAT"/L"bootmgr");add(L"bootmgr.efi",b/L"EFI"/L"bootmgr.efi");
  add(L"boot\\bcd",b/L"DVD"/L"PCAT"/L"BCD");add(L"boot\\boot.sdi",b/L"DVD"/L"PCAT"/L"boot.sdi");
  add(L"efi\\boot\\bootx64.efi",b/L"EFI"/L"bootmgfw.efi");add(L"efi\\microsoft\\boot\\bcd",b/L"DVD"/L"EFI"/L"BCD");
+ // Newer boot managers stop with 0xc000000f under Secure Boot when their revocation list is missing.
+ add(L"efi\\microsoft\\boot\\boot.stl",b/L"EFI"/L"boot.stl");
  add(L"boot\\en-us\\bootmgr.exe.mui",b/L"PCAT"/L"en-US"/L"bootmgr.exe.mui");
  add(L"efi\\boot\\en-us\\bootx64.efi.mui",b/L"EFI"/L"en-US"/L"bootmgfw.efi.mui");
  add(L"efi\\microsoft\\boot\\en-us\\bootmgfw.efi.mui",b/L"EFI"/L"en-US"/L"bootmgfw.efi.mui");

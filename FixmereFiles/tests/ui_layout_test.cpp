@@ -2,6 +2,7 @@
 #include "../src/ui_theme.hpp"
 #include <cassert>
 #include <initializer_list>
+#include <iterator>
 #include <cmath>
 #include <cstdio>
 #pragma comment(lib,"gdi32.lib")
@@ -24,7 +25,7 @@ int main() {
             if(!strip)assert(!g.tabs.w && !g.close.w && g.label.w==20 && g.back.x==box.x+32 && g.plus.y==g.path.y);
             assert(footer==(g.summary.w>0 && g.space.w>0 && g.spaceBar.w>0));
             assert(g.plus.w==28 && g.plus.h==25 && g.plus.x+g.plus.w==box.x+box.w-8);
-            for (unsigned a=0;a<14;++a) for (unsigned b=a+1;b<14;++b) assert(!Overlap(controls[a],controls[b]));
+            for (size_t a=0;a<std::size(controls);++a) for (size_t b=a+1;b<std::size(controls);++b) assert(!Overlap(controls[a],controls[b]));
             assert(g.path.w>=140 && g.list.w>=200);
             if(footer){assert(g.spaceBar.w>=48 && g.spaceBar.w<=160);
             assert(g.spaceBar.x+g.spaceBar.w+8==g.space.x);
@@ -59,11 +60,16 @@ int main() {
             for(int i=0;i<8;++i)assert(i==0||i==3 ? band.labels[i].w==0 : band.labels[i].w>0 && Inside(bounds,band.labels[i])); // Create and System are folded into Organize and Location
             assert((band.buttons[BandSupportToolkit].w>0)!=(band.buttons[BandSupportMenu].w>0));
             assert(width>=1240 ? band.buttons[BandSupportToolkit].w>0 : true);
+            assert((band.buttons[BandUninstaller].w>0)==(band.buttons[BandSupportToolkit].w>0)); // narrow: it is in the Fixmere menu
+            const auto alone=CalculateCommandBand(width,text,false); // the standalone File Manager always shows the button itself
+            assert(alone.buttons[BandUninstaller].w-44>=text[BandUninstaller] && Inside(bounds,alone.buttons[BandUninstaller]) && Inside(bounds,alone.labels[7]));
+            for(int a=0;a<BandUninstaller;++a)assert(!Overlap(alone.buttons[a],alone.buttons[BandUninstaller]));
         }
         DeleteObject(body);DeleteObject(strong);DeleteDC(dc);
     }
     for(int width:{884,900,1000,1240,1536,1920}) {
-        const auto standalone=CalculateCommandBand(width,nullptr,false);
+        const auto standalone=CalculateCommandBand(width,nullptr,false,false);
+        assert(!standalone.buttons[BandUninstaller].w && !CalculateCommandBand(width,nullptr,true,false).buttons[BandUninstaller].w);
         assert(!standalone.buttons[BandSupportToolkit].w && !standalone.buttons[BandSupportMenu].w);
         assert(!standalone.labels[7].w && !standalone.separators[5].h && standalone.buttons[BandTransfers].w);
         auto band=CalculateCommandBand(width);ViewRect bounds{0,0,width,104};

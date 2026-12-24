@@ -14,16 +14,15 @@
 #include <memory>
 namespace startup_ui {
 using startup_core::State;
-enum class View { Locations, Addons, Undo, System }; // System shows the same entries as Locations, split by systemItem()
+enum class View { Locations, Undo=2, System }; // System shows the same entries as Locations, split by systemItem(). The value is the bit in Source::views.
 constexpr std::size_t slot(View v){return static_cast<std::size_t>(v);}
 constexpr bool startupView(View v){return v==View::Locations||v==View::System;}
 struct Source {std::uint64_t id=0;std::wstring name,detail;State state=State::Pending;unsigned views=1;std::uint32_t error=0;std::uint8_t group=0xff;};
 struct Entry {std::uint64_t source=0;startup_core::Snapshot snapshot;startup_core::Safety safety;std::wstring name,command,image,company,architecture,signer,issuer,hash,sizeDates,detail;std::optional<startup_core::RawState> restore;std::uint64_t review=0;std::wstring inspection,inspectionValues;std::vector<std::wstring> publisherImages;bool microsoftSigned=false;};
-struct Addon {std::uint64_t id=0,source=0;std::wstring name,kind,path,publisher,detail;State state=State::Pending;};
 enum class RecoveryState { Available, Applied, Incomplete, Conflicting, NotApplied, Restored };
 struct Recovery {std::uint64_t id=0,revision=0,source=0;std::wstring name,before,after,when,detail;RecoveryState state=RecoveryState::Incomplete;std::array<std::uint8_t,16> token{};std::uint64_t review=0;bool restoreReady=true;std::wstring inspection,inspectionValues;std::size_t targetKind=0;bool resolveCopy=false;};
 using Selection=std::variant<Entry,Recovery>;
-struct Inventory {std::vector<Source> sources;std::vector<Entry> entries;std::vector<Addon> addons;std::vector<Recovery> recovery;};
+struct Inventory {std::vector<Source> sources;std::vector<Entry> entries;std::vector<Recovery> recovery;};
 enum class Outcome { NoChange, CancelledBeforeWrite, AppliedVerified, Partial, ChangedUnverified, Conflict, Denied, Failed };
 inline const wchar_t* outcomeText(Outcome value){switch(value){case Outcome::NoChange:return L"Nothing changed.";case Outcome::CancelledBeforeWrite:return L"Cancelled. Nothing changed.";case Outcome::AppliedVerified:return L"Done. The change was applied and verified.";case Outcome::Partial:return L"Only part of the change was made. Refresh to see what changed.";case Outcome::ChangedUnverified:return L"The item may have changed, but this could not be verified. Refresh and check Undo history.";case Outcome::Conflict:return L"This item changed since it was read. Refresh and try again.";case Outcome::Denied:return L"Access denied.";default:return L"The change failed. Refresh to see the current state.";}}
 enum class Phase { Running, CancelRequested, Committing };
@@ -95,21 +94,20 @@ inline std::wstring rawText(const startup_core::RawState& raw,std::size_t limit=
 struct InvalidInventory {};
 struct Prepared {Inventory data;std::array<std::vector<std::string>,4> keys;std::array<std::vector<std::wstring>,4> search;std::array<std::map<std::string,std::size_t>,4> index;std::map<std::uint64_t,std::size_t> sourceIndex;std::array<std::size_t,4> total{};}; // Both startup tabs index every entry so selection keys remain stable.
 inline std::shared_ptr<const Prepared> prepare(Inventory data){
- if(data.sources.size()>512||data.entries.size()>100000||data.addons.size()>100000||data.recovery.size()>100000)throw InvalidInventory{};
+ if(data.sources.size()>512||data.entries.size()>100000||data.recovery.size()>100000)throw InvalidInventory{};
  auto out=std::make_shared<Prepared>();out->data=std::move(data);
  for(std::size_t i=0;i<out->data.sources.size();++i){const auto& s=out->data.sources[i];if(!s.id||s.views>7||!out->sourceIndex.emplace(s.id,i).second)throw InvalidInventory{};}
  const auto add=[&](View view,std::uint64_t source,std::string key,std::wstring search){const auto v=slot(view);const auto found=out->sourceIndex.find(source);if(found==out->sourceIndex.end()||!(out->data.sources[found->second].views&(1u<<(view==View::System?0:v)))||!out->index[v].emplace(key,out->keys[v].size()).second)throw InvalidInventory{};out->keys[v].push_back(std::move(key));out->search[v].push_back(fold(std::move(search)));};
  for(const auto& row:out->data.entries){if(row.snapshot.id.index()!=row.snapshot.raw.index())throw InvalidInventory{};const auto key=identityKey(row.snapshot.id);const auto search=row.name+L"\n"+row.command+L"\n"+row.image+L"\n"+row.company+L"\n"+row.signer;add(View::Locations,row.source,key,search);add(View::System,row.source,key,search);if(systemItem(row))++out->total[slot(View::System)];else if(startupItem(row))++out->total[slot(View::Locations)];}
- for(const auto& row:out->data.addons){if(!row.id)throw InvalidInventory{};std::string key;keyNumber(key,row.id);add(View::Addons,row.source,std::move(key),row.name+L"\n"+row.kind+L"\n"+row.path+L"\n"+row.publisher);}
  for(const auto& row:out->data.recovery){if(!row.id)throw InvalidInventory{};std::string key;if(row.token==std::array<std::uint8_t,16>{}){key+='i';keyNumber(key,row.id);}else{key+='t';for(auto byte:row.token)key.push_back(static_cast<char>(byte));}keyNumber(key,row.source);add(View::Undo,row.source,std::move(key),row.name+L"\n"+row.when+L"\n"+recoveryText(row.state));}
- out->total[1]=out->keys[1].size();out->total[2]=out->keys[2].size();
+ out->total[slot(View::Undo)]=out->keys[slot(View::Undo)].size();
  return out;
 }
 inline Inventory supportedLocations(){Inventory data;std::uint64_t id=1;
  for(const auto hive:{L"Current user",L"Machine"})for(const auto run:{L"Run",L"RunOnce"})for(const auto view:{L"32-bit",L"64-bit"}){data.sources.push_back({id++,std::wstring(hive)+L" "+run+L" / "+view,L"Not scanned",State::Pending,5,0});data.sources.back().group=hive[0]==L'C'?0:1;}
  const std::uint8_t folderGroups[]={2,2,4,3}; // user folder, common folder, scheduled tasks, services
  for(const auto name:{L"Current-user Startup folder",L"Common Startup folder",L"Logon scheduled tasks",L"Ordinary services"}){data.sources.push_back({id++,name,L"Not scanned",State::Pending,5,0});data.sources.back().group=folderGroups[data.sources.size()-9];}
- for(const auto name:{L"Selected browser profile",L"Approved shell extensions",L"Devices and drivers (read only)"})data.sources.push_back({id++,name,L"Not scanned",State::Pending,2,0});return data;
+ return data;
 }
 class Controller {
  enum class Kind { Read, Apply, Undo, Reconcile };
@@ -121,8 +119,8 @@ class Controller {
  std::uint64_t generation_=0,activeGeneration_=0;std::future<Completion> work_;std::shared_ptr<Operation> operation_;
  void fail(View v,Error e)noexcept{errors_[slot(v)]=e;notes_[slot(v)].clear();tones_[slot(v)]=e==Error::NotConnected?2:3;}
  void note(View v,const std::wstring& s){notes_[slot(v)]=s;errors_[slot(v)]=Error::None;tones_[slot(v)]=0;}
- std::uint64_t rowSource(View v,std::size_t n,const Prepared& p)const{return startupView(v)?p.data.entries[n].source:v==View::Addons?p.data.addons[n].source:p.data.recovery[n].source;}
- const std::wstring& name(View v,std::size_t n,const Prepared& p)const{return startupView(v)?p.data.entries[n].name:v==View::Addons?p.data.addons[n].name:p.data.recovery[n].name;}
+ std::uint64_t rowSource(View v,std::size_t n,const Prepared& p)const{return startupView(v)?p.data.entries[n].source:p.data.recovery[n].source;}
+ const std::wstring& name(View v,std::size_t n,const Prepared& p)const{return startupView(v)?p.data.entries[n].name:p.data.recovery[n].name;}
  void rebuild(std::shared_ptr<const Prepared> next){
   std::vector<std::size_t> rows;std::vector<SourceChoice> sources{{0,L"All supported sources",State::Known,0}};const auto v=slot(view_);std::map<std::uint64_t,std::size_t> counts;const auto needle=fold(filters_[v]);
   for(std::size_t i=0;i<next->keys[v].size();++i){if(startupView(view_)){
@@ -158,7 +156,7 @@ public:
  View workingView()const{return jobView_;}bool reading()const{return kind_==Kind::Read;}bool inspecting()const{return inspection_;}void recordFailure(Error e)noexcept{fail(view_,e);}
  bool refresh()noexcept{if(closing_)return false;if(busy()){queued_=true;queuedView_=view_;if(kind_==Kind::Read){++generation_;operation_->cancel();}return true;}return startRead(view_);}
  bool canInspect()const{
-  if(busy()||closing_||requiresRefresh_||view_==View::Addons||!selectedVisible_||!selectedPosition()||!hooks_.inspect)return false;
+  if(busy()||closing_||requiresRefresh_||!selectedVisible_||!selectedPosition()||!hooks_.inspect)return false;
   const auto position=*selectedPosition();
   if(startup()){
    const auto& entry=data_->data.entries[position];
@@ -169,7 +167,7 @@ public:
  }
  bool isServiceSelection()const{
   const auto position=selectedPosition();
-  if(!selectedVisible_||!position||view_==View::Addons)return false;
+  if(!selectedVisible_||!position)return false;
   return view_==View::Undo?data_->data.recovery[*position].targetKind==3:data_->data.entries[*position].snapshot.id.index()==3;
  }
  bool canEnable()const{
@@ -210,7 +208,6 @@ public:
  static bool disabledRaw(const Entry& e){if(e.snapshot.state!=State::Known)return false;if(const auto r=std::get_if<startup_core::RegistryState>(&e.snapshot.raw))return !r->present;if(const auto f=std::get_if<startup_core::FolderState>(&e.snapshot.raw))return !f->active;if(const auto t=std::get_if<startup_core::TaskState>(&e.snapshot.raw))return t->present&&!t->enabled;if(const auto v=std::get_if<startup_core::ServiceState>(&e.snapshot.raw))return v->start==startup_core::Start::Disabled;return false;}
  // A negative tone draws plain text instead of a state chip.
  std::pair<std::wstring,int> status(std::size_t row)const{if(row>=rows_.size())return {};const auto n=rows_[row];
-  if(view_==View::Addons){const auto s=data_->data.addons[n].state;return {stateText(s),s==State::Known?1:2};}
   if(view_==View::Undo){const auto s=data_->data.recovery[n].state;return {recoveryText(s),s==RecoveryState::Available||s==RecoveryState::Restored?1:s==RecoveryState::Incomplete||s==RecoveryState::Conflicting?2:0};}
   const auto& e=data_->data.entries[n];const bool actionable=hooks_.apply&&actionEligible(e);
   if(const auto service=std::get_if<startup_core::ServiceState>(&e.snapshot.raw)){
@@ -232,19 +229,17 @@ public:
   return {off?L"Disabled":L"Enabled",actionable?(off?0:1):-1};
  }
  int tone(std::size_t row)const{return status(row).second;}
- // Columns: 0 name, 1 publisher (Undo: when), 2 command (Add-ons: path), 3 state.
+ // Columns: 0 name, 1 publisher (Undo: when), 2 command, 3 state.
  std::wstring cell(std::size_t row,unsigned column)const{if(row>=rows_.size())return {};const auto n=rows_[row];if(!column)return safeText(name(view_,n,*data_));if(column==3)return status(row).first;
   if(startup()){const auto& e=data_->data.entries[n];return safeText(column==1?e.company:oneLine(e.command));}
-  if(view_==View::Addons){const auto& a=data_->data.addons[n];return safeText(column==1?a.publisher:oneLine(a.path));}
   return column==1?safeText(data_->data.recovery[n].when):std::wstring{};}
- // The list headings: Locations by kind, Add-ons by kind, Undo history by state. Locations that could not be read keep their heading.
+ // The list headings: Locations by kind, Undo history by state. Locations that could not be read keep their heading.
  struct RowGroup {std::wstring name,unreadableState;std::vector<std::size_t> rows;std::size_t flagged=0,unreadable=0;};
  std::vector<RowGroup> groups()const{static const wchar_t* const names[]={L"Apps for this user",L"Apps for all users",L"Startup folders",L"Services",L"Scheduled tasks",L"Other"};
   std::map<std::pair<int,std::wstring>,RowGroup> found;const auto v=slot(view_);
   const auto at=[&](int order,const std::wstring& label)->RowGroup&{auto& g=found[{order,label}];g.name=label;return g;};
   for(std::size_t r=0;r<rows_.size();++r){const auto n=rows_[r];RowGroup* g=nullptr;
    if(startup()){const auto& id=data_->data.entries[n].snapshot.id;const int order=id.index()==0?(std::get<0>(id).hive==startup_core::Hive::User?0:1):id.index()==1?2:id.index()==3?3:4;g=&at(order,names[order]);}
-   else if(view_==View::Addons){const auto& kind=data_->data.addons[n].kind;g=&at(0,kind.empty()?L"Add-ons":kind);}
    else{const auto s=data_->data.recovery[n].state;const bool open=s==RecoveryState::Available;const bool check=s==RecoveryState::Incomplete||s==RecoveryState::Conflicting;g=&at(open?0:check?1:2,open?L"Can be undone":check?L"Needs a check":L"Already done");}
    g->rows.push_back(r);if(startup()?unreadable(data_->data.entries[n].snapshot.state):status(r).second>=2)++g->flagged;}
   if(filters_[v].empty())for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state)){RowGroup* g=nullptr;
@@ -255,7 +250,7 @@ public:
  bool relevant(const Source& s)const{return view_==View::System?false:view_==View::Undo?s.views==4:(s.views&(1u<<slot(view_)))!=0;}
  static bool unreadable(State s){return s==State::Denied||s==State::Partial||s==State::Failed||s==State::Stale||s==State::Unsupported;}
  std::size_t unreadableCount()const{std::size_t count=0;for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state))++count;return count;}
- std::wstring unreadableLocations()const{std::wstring names;for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state)){if(!names.empty())names+=L", ";names+=s.name;}return safeText(names);}
+ std::wstring unreadableLocations()const{std::wstring names;for(const auto& s:data_->data.sources)if(relevant(s)&&unreadable(s.state)){if(!names.empty())names+=L", ";if(s.state==State::Partial)names+=L"part of ";names+=s.name;}return safeText(names);}
  std::size_t disabledCount()const{std::size_t count=0;for(const auto& entry:data_->data.entries)
   if((view_==View::System?showWindows_&&systemItem(entry):startupItem(entry))&&disabledRaw(entry))++count;
   return count;}
@@ -271,11 +266,10 @@ public:
  void reveal(bool value){reveal_[slot(view_)]=value;}
  std::wstring details(bool forceFull=false)const{const auto position=selectedPosition();if(!position||!selectedVisible_){const auto source=data_->sourceIndex.find(source_[slot(view_)]);if(source!=data_->sourceIndex.end()){const auto& s=data_->data.sources[source->second];return safeText(s.name+L"\r\n"+stateText(s.state)+L"\r\nError: "+std::to_wstring(s.error)+L"\r\n"+s.detail+L"\r\nSelect an item to see its details.");}return L"Select a startup item to see its details.";}const auto n=*position;const bool full=forceFull||reveal_[slot(view_)];std::wstring out;
   if(startup()){const auto& e=data_->data.entries[n];out=e.name+L"\r\n"+identityText(e.snapshot.id)+L"\r\nState: "+stateText(e.snapshot.state)+L"\r\nImage: "+e.image+L"\r\nCompany: "+e.company+L"\r\nArchitecture: "+e.architecture+L"\r\nSigner: "+e.signer+L"\r\nIssuer: "+e.issuer+L"\r\nSHA-256: "+e.hash+L"\r\nSize/dates: "+e.sizeDates+L"\r\n"+e.inspection;if(full)out+=L"\r\nCommand: "+e.command+L"\r\n"+e.detail+L"\r\n"+e.inspectionValues+L"\r\n"+rawText(e.snapshot.raw);else out+=L"\r\nThe command and stored values are hidden. Choose More, then Show values.";}
-  else if(view_==View::Addons){const auto& a=data_->data.addons[n];out=a.name+L"\r\n"+a.kind+L"\r\n"+stateText(a.state)+L"\r\nPath: "+a.path+L"\r\nPublisher: "+a.publisher+L"\r\n"+a.detail;}
   else{const auto& r=data_->data.recovery[n];out=r.name+L"\r\n"+recoveryText(r.state)+L"\r\n"+r.when+L"\r\n"+r.inspection;if(full)out+=L"\r\nBefore: "+r.before+L"\r\nAfter: "+r.after+L"\r\n"+r.detail+L"\r\n"+r.inspectionValues;else out+=L"\r\nThe before and after values are hidden. Choose More, then Show values.";}return safeText(out);
  }
  bool copy()noexcept{try{if(!selectedVisible_||!selectedPosition()||!hooks_.clipboard)return false;return hooks_.clipboard(details(true)+L"\r\n\r\nView status: "+message());}catch(...){fail(view_,Error::Worker);return false;}}
- bool openLocation()noexcept{try{const auto n=selectedPosition();if(!n||!hooks_.openLocation||view_==View::Undo)return false;const auto path=startup()?data_->data.entries[*n].image:data_->data.addons[*n].path;return !path.empty()&&hooks_.openLocation(path);}catch(...){fail(view_,Error::Worker);return false;}}
+ bool openLocation()noexcept{try{const auto n=selectedPosition();if(!n||!hooks_.openLocation||view_==View::Undo)return false;const auto path=data_->data.entries[*n].image;return !path.empty()&&hooks_.openLocation(path);}catch(...){fail(view_,Error::Worker);return false;}}
  bool action(startup_core::Action action,startup_core::Start start=startup_core::Start::Manual,bool delayed=false)noexcept{const auto target=view_;try{
   const auto n=selectedPosition();if(busy()||closing_||requiresRefresh_||!startup()||!selectedVisible_||!n||!hooks_.apply){fail(target,Error::NotConnected);return false;}const auto& e=data_->data.entries[*n];if(!actionEligible(e)){fail(target,Error::Refused);return false;}auto intended=e.snapshot.raw;
   if(auto value=std::get_if<startup_core::RegistryState>(&intended))value->present=action==startup_core::Action::Enable;

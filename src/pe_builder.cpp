@@ -13,6 +13,7 @@
 #include <optional>
 #include <thread>
 #include "native_ui.hpp"
+#include "ui_radio.hpp"
 #include "hive_chooser.hpp"
 #include "pe_builder_usb.hpp"
 #pragma comment(lib,"user32.lib")
@@ -97,7 +98,7 @@ std::wstring summaryText(){
 void refresh(){
  ui::choose(choices,3,choice);for(int i=0;i<3;++i)EnableWindow(choices[i],reasons[i].empty());
  SetWindowTextW(sourceText,sourceStatus.c_str());SetWindowTextW(folderText,output.wstring().c_str());
- ui::choose(targets,2,toUsb?1:0);SetWindowTextW(change,toUsb?L"Refresh":L"Change...");
+ ui::radios(targets,2,toUsb?1:0,L"Make");SetWindowTextW(change,toUsb?L"Refresh":L"Change...");
  SetWindowTextW(nameText,!manifestOk?manifestError.c_str():!toUsb?(L"File name: "+peb::isoName(manifest.version)).c_str():
   sticks.empty()&&disksUnknown?L"Fixmere could not tell which disk holds Windows, the PE Builder, the Windows media or the work folder, so no stick is offered. Reconnect that drive, or copy the files to this PC.":
   sticks.empty()?L"No eligible USB stick. Use one with a unique serial number that doesn't hold Windows or Fixmere.":L"Everything on the stick is erased. Up to 32 GB of it is used (FAT32).");
@@ -115,6 +116,8 @@ std::wstring bannerDetail(){
  return result.error;}
 constexpr UINT detailFormat=DT_LEFT|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX;
 int bannerHeight(int width){HDC dc=GetDC(window);auto old=SelectObject(dc,ui::body);RECT t{0,0,ui::d(width-64),0};DrawTextW(dc,bannerDetail().c_str(),-1,&t,DT_CALCRECT|detailFormat);SelectObject(dc,old);ReleaseDC(window,dc);return 50+MulDiv(t.bottom,96,int(ui::dpi));}
+// The build warning can take three lines on a narrow window: the first card grows with it.
+int sourceHeight(int width){HDC dc=GetDC(window);auto old=SelectObject(dc,ui::body);RECT t{0,0,ui::d(width),0};DrawTextW(dc,sourceStatus.c_str(),-1,&t,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);ReleaseDC(window,dc);return std::max(34,MulDiv(t.bottom,96,int(ui::dpi))+2);}
 void layout(){
  if(!bodyWindow)return;
  RECT r{};GetClientRect(window,&r);
@@ -125,8 +128,7 @@ void layout(){
  const bool setup=state==Setup;
  if(bodyState!=state){bodyState=state;bodyScroll=0;}
  const auto extent=[&](int wide){
-  constexpr int setupHeight=524;
-  if(setup)return setupHeight;
+  if(setup)return 490+sourceHeight(wide-80);
   const int banner=state==Finished?bannerHeight(wide-48)+16:0;
   return banner+progress_card::height(card,wide-80)+40;
  };
@@ -145,8 +147,8 @@ void layout(){
  int y=-bodyScroll;
  if(setup){
   // 1 Start from: three tiles and what was found.
-  ui::card(bodyWindow,24,y,bodyWidth-48,144);ui::place(steps[0],40,y+12,inner,28);
-  const int w3=(inner-16)/3;for(int i=0;i<3;++i)ui::place(choices[i],40+i*(w3+8),y+44,w3,56);ui::place(sourceText,40,y+106,inner,34);y+=154;
+  const int sourceTall=sourceHeight(inner);ui::card(bodyWindow,24,y,bodyWidth-48,110+sourceTall);ui::place(steps[0],40,y+12,inner,28);
+  const int w3=(inner-16)/3;for(int i=0;i<3;++i)ui::place(choices[i],40+i*(w3+8),y+44,w3,56);ui::place(sourceText,40,y+106,inner,sourceTall);y+=120+sourceTall;
   // 2 Make: an ISO file or a USB stick, then where it goes.
   ui::card(bodyWindow,24,y,bodyWidth-48,168);ui::place(steps[1],40,y+12,inner,28);
   const int w2=(inner-8)/2;for(int i=0;i<2;++i)ui::place(targets[i],40+i*(w2+8),y+44,w2,56);
@@ -305,8 +307,8 @@ void drawStep(DRAWITEMSTRUCT* q,int number){fill(q);RECT r=q->rcItem;const int s
  wchar_t name[64]{};GetWindowTextW(q->hwndItem,name,64);RECT t{c.right+ui::d(10),r.top,r.right,r.bottom};SelectObject(q->hDC,ui::section);SetTextColor(q->hDC,ui::ink);DrawTextW(q->hDC,name,-1,&t,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(q->hDC,old);}
 // A choice tile: the chosen one gets the accent outline, a tinted fill and a check mark; an unavailable one says why.
 void drawChoice(DRAWITEMSTRUCT* q,wchar_t g,const std::wstring& about){
- const bool disabled=(q->itemState&ODS_DISABLED)!=0,chosen=GetPropW(q->hwndItem,L"FixmereSelected")!=nullptr,hot=!disabled&&GetPropW(q->hwndItem,L"FixmereHover")!=nullptr,focus=(q->itemState&ODS_FOCUS)&&!(q->itemState&ODS_NOFOCUSRECT);
- fill(q);RECT r=q->rcItem;ui::roundRect(q->hDC,r,ui::d(8),chosen?ui::tintAccent():ui::white,chosen?ui::accent:hot?ui::ruleStrong():ui::hairline(),chosen?1.6f:1.f);
+ const bool disabled=(q->itemState&ODS_DISABLED)!=0,chosen=GetPropW(q->hwndItem,L"FixmereSelected")!=nullptr,focus=(q->itemState&ODS_FOCUS)&&!(q->itemState&ODS_NOFOCUSRECT);
+ fill(q);RECT r=q->rcItem;ui::roundRect(q->hDC,r,ui::d(8),ui::choiceFill(chosen,q),chosen?ui::accent:ui::hairline(),chosen?1.6f:1.f);
  ui::glyph(q->hDC,RECT{r.left+ui::d(12),r.top,r.left+ui::d(40),r.bottom},g,disabled?ui::ruleStrong():ui::accent,18);
  wchar_t name[64]{};GetWindowTextW(q->hwndItem,name,64);const int mid=(r.top+r.bottom)/2;RECT n{r.left+ui::d(50),mid-ui::d(21),r.right-ui::d(30),mid};
  auto old=SelectObject(q->hDC,ui::strong);SetTextColor(q->hDC,disabled?ui::muted:ui::ink);DrawTextW(q->hDC,name,-1,&n,DT_LEFT|DT_BOTTOM|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);

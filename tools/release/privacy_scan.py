@@ -2,6 +2,7 @@
 import hashlib
 import re
 import runpy
+import struct
 from pathlib import Path
 
 # Pinned stock installer contains a public signer address and coincidental binary text.
@@ -23,8 +24,20 @@ IMPORT_BYTES = {
 }
 
 
+def without_addresses(data, image):
+    """Blank the linker's own 32-bit addresses: read as text, their bytes can look like an e-mail address."""
+    top = image.sections[-1].rva + image.sections[-1].length
+    data = bytearray(data)
+    for rva in image.relocations():
+        pos = image.map(rva, 4)[0]
+        if 0 <= int.from_bytes(data[pos:pos+4], 'little') - image.base < top:
+            data[pos:pos+4] = bytes(4)
+    return bytes(data)
+
+
 def scan(label, members, setup_member):
     privacy_hits = runpy.run_path(str(Path(__file__).with_name('make-public-tree.py')))['privacy_hits']
+    Image = runpy.run_path(str(Path(__file__).with_name('legacy-scan.py')))['Image']
     hits = 0
     for name, path in members.items():
         if name.casefold().endswith('.private') or path.suffix.lower() == '.private':
@@ -36,6 +49,13 @@ def scan(label, members, setup_member):
         import_bytes = IMPORT_BYTES.get(name)
         if import_bytes is not None:
             data = re.sub(b'(?s)..' + re.escape(import_bytes[2:]), bytes(len(import_bytes)), data)
+        if data[:2] == b'MZ':
+            try:
+                image = Image(data)
+                if not image.wide and image.dirs[5][1]:
+                    data = without_addresses(data, image)
+            except (ValueError, IndexError, struct.error):
+                pass  # not a conventional program: scan every byte
         hits += privacy_hits(name, data)
     print(f'{label} privacy scan: {len(members)} files, {hits} hits.', flush=True)
     if hits:

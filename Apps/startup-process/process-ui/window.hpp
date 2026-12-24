@@ -4,6 +4,7 @@
 #define _UNICODE
 #endif
 #include "native_ui.hpp"
+#include "grouped_list.hpp"
 #include <cmath>
 #include "controller.hpp"
 #include "layout.hpp"
@@ -19,7 +20,7 @@
 #include <thread>
 namespace processes_ui {
 // Optional readers: GPU and network per process, and the trust of a program file. They run on a worker thread.
-struct Environment {std::function<bool()> highContrast;std::function<UINT_PTR(HWND)> armTimer;std::function<extras::Reading()> extras;std::function<verdicts::Trust(const std::wstring&)> trust;bool preview=false;};
+struct Environment {std::function<bool()> highContrast;std::function<UINT_PTR(HWND)> armTimer;std::function<extras::Reading()> extras;std::function<verdicts::Trust(const std::wstring&)> trust;bool preview=false;std::function<bool(bool)> copyInstead={};}; // copyInstead: tests answer the "copy the report instead?" question
 inline int memoryBarTone(double share){return share>=0.25?3:share>=0.10?2:0;}
 enum RowStatus : unsigned {StatusSuspended=1,StatusUnsigned=2,StatusAttention=4,StatusStale=8,StatusExited=16};
 inline std::wstring statusLetters(unsigned flags){
@@ -47,7 +48,7 @@ inline std::wstring crashHistoryText(const std::map<std::wstring,extras::Crashes
 inline bool statusLegend(HDC dc,RECT area,bool focus){
  HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&area,back);DeleteObject(back);
  struct Item{const wchar_t* letter;const wchar_t* meaning;int level;};
- constexpr Item items[]={{L"U",L"Unsigned",2},{L"S",L"Suspended",1},{L"O",L"Out of date",2},{L"A",L"Needs attention",3},{L"E",L"Exited",0}};
+ constexpr Item items[]={{L"U",L"Unsigned",0},{L"S",L"Suspended",2},{L"O",L"Out of date",2},{L"A",L"Needs attention",3},{L"E",L"Exited",0}};
  const auto old=SelectObject(dc,ui::captionFont);
  const auto measure=[&](const wchar_t* s){SIZE z{};GetTextExtentPoint32W(dc,s,int(wcslen(s)),&z);return int(z.cx);};
  const int gap=ui::d(5),space=ui::d(14);int full=0;
@@ -99,6 +100,7 @@ class Window {
  bool crashesRead_=false,extrasArrived_=false;std::map<std::wstring,extras::Crashes> crashes_;
  // What the sections of All processes are built from: processes with a visible window, and the services each process hosts.
  std::set<DWORD> windowed_;std::map<DWORD,std::wstring> services_;
+ bool searchLayout_=false; // the layout in use was made for search results
  static constexpr int Base=200;static constexpr UINT Timer=1;
  // List columns as shown, and the controller column each one reads (-1: drawn here from the traces or the status).
  static constexpr int source[ColumnCount]={0,1,2,3,-1,-1,-1,4,6};
@@ -330,24 +332,35 @@ class Window {
   ListView_SetBkColor(controls_[Entries],ui::white);ListView_SetTextBkColor(controls_[Entries],ui::white);ListView_SetTextColor(controls_[Entries],ui::ink);
   auto rows=ImageList_Create(1,ui::d(24),ILC_COLOR32,1,0);ListView_SetImageList(controls_[Entries],rows,LVSIL_SMALL);if(rows_)ImageList_Destroy(rows_);rows_=rows;
  }
+ // A small window has no detail view, so there the search results stand where the list was, and Find now becomes Back.
+ bool resultsInList()const{return searchLayout_&&!(GetWindowLongPtrW(controls_[Entries],GWL_STYLE)&WS_VISIBLE);}
+ // The arrow in the header of the column the list is sorted by; the ranked views have their own order and carry none.
+ void sortMark(){const HWND header=ListView_GetHeader(controls_[Entries]);for(int c=0;c<ColumnCount;++c){
+  const int mark=tab_==0&&source[c]==static_cast<int>(controller_->sorted())?controller_->ascending()?HDF_SORTUP:HDF_SORTDOWN:0;
+  HDITEMW item{};item.mask=HDI_FORMAT;if(!Header_GetItem(header,c,&item)||(item.fmt&(HDF_SORTUP|HDF_SORTDOWN))==mark)continue;
+  item.fmt=(item.fmt&~(HDF_SORTUP|HDF_SORTDOWN))|mark;Header_SetItem(header,c,&item);}}
+ void findButton(){const bool back=resultsInList();const wchar_t* find=back?L"Back":L"Find now";if(text(controls_[FindRun])!=find){SetWindowTextW(controls_[FindRun],find);InvalidateRect(controls_[FindRun],nullptr,FALSE);}
+  EnableWindow(controls_[FindRun],back||(controller_->canSearch()&&!text(controls_[Filter]).empty()));}
  void layout(){
   RECT r{};GetClientRect(window_,&r);const int dpi=static_cast<int>(ui::dpi);
   const auto width=[&](const wchar_t* caption){return MulDiv(ui::textPx(window_,ui::body,caption),96,dpi)+24;};
   const auto s=surface(MulDiv(r.right,96,dpi),MulDiv(r.bottom,96,dpi),
-   width(FixmereLatency_.empty()&&!environment_.preview?L"Fixmere Latency unavailable":L"Measure latency"),width(L"Crash history"));
+   width(FixmereLatency_.empty()&&!environment_.preview?L"Fixmere Latency unavailable":L"Measure latency"),width(L"Crash history"),ui::labelWidth(controls_[Heading]),searchLayout_);
   for(int i=0;i<ControlCount;++i){const auto& b=s.boxes[static_cast<std::size_t>(i)];ShowWindow(controls_[i],b.shown?SW_SHOWNA:SW_HIDE);
    if(b.shown||i==Details)ui::place(controls_[i],b.x,b.y,b.w,i==RateCombo||i==PaneCombo||i==FindScope?240:b.h);}
   const auto& identity=s.boxes[Selected];
   if(identity.shown)ui::place(controls_[Selected],identity.x,identity.y,identity.w,identity.h+4);
   const auto& pane=s.boxes[PaneCombo];
   const auto& detail=s.boxes[Details];
+  if(pane.shown){
   const int button=ui::d(34),gap=ui::d(6),left=ui::d(pane.x),right=ui::d(detail.x)+ui::d(detail.w);
   const int buttonStart=right-2*button-gap,top=ui::d(pane.y),height=ui::d(pane.h);
   ui::placePx(controls_[PaneCombo],left,top,std::min(ui::d(150),buttonStart-left-gap),ui::d(240));
   ui::placePx(controls_[Reveal],buttonStart,top,button,height);
   ui::placePx(controls_[Copy],right-button,top,button,height);
+  }
   if(IsWindow(ui::brandControl)){ShowWindow(ui::brandControl,SW_SHOWNA);ui::place(ui::brandControl,16,11,28,28);}
-  ui::clearCards(window_);ui::card(window_,s.listCard.x,s.listCard.y,s.listCard.w,s.listCard.h);ui::card(window_,s.railCard.x,s.railCard.y,s.railCard.w,s.railCard.h);ui::actionBar(window_,s.bar);
+  ui::clearCards(window_);ui::card(window_,s.listCard.x,s.listCard.y,s.listCard.w,s.listCard.h);if(s.railCard.shown)ui::card(window_,s.railCard.x,s.railCard.y,s.railCard.w,s.railCard.h);ui::actionBar(window_,s.bar);
   const auto list=controls_[Entries];
   RECT bounds{};GetWindowRect(list,&bounds);
   const int room=bounds.right-bounds.left-ui::scrollbarWidth(list)-2;
@@ -372,6 +385,7 @@ class Window {
   const int before=ListView_GetNextItem(list,-1,LVNI_SELECTED);
   const int first=ListView_GetTopIndex(list),page=ListView_GetCountPerPage(list);
   if(ListView_GetItemCount(list)!=count)ListView_SetItemCountEx(list,count,LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
+  grouped::refreshEmpty(list);
   const auto selection=controller_->selectedRow();const auto selected=selection?static_cast<int>(*selection):-1;
   if(ListView_GetNextItem(list,-1,LVNI_SELECTED)!=selected||ListView_GetNextItem(list,-1,LVNI_FOCUSED)!=selected){
    ListView_SetItemState(list,-1,0,LVIS_SELECTED|LVIS_FOCUSED);
@@ -401,7 +415,8 @@ class Window {
   if(auto note=controller_->takeActionNote();!note.empty()){message_=std::move(note);messageUntil_=GetTickCount64()+8000;}
   const auto line=GetTickCount64()<messageUntil_?message_:status;if(text(controls_[Status])!=line)SetWindowTextW(controls_[Status],line.c_str());
   const bool exists=fileExists();EnableWindow(controls_[OpenFolder],exists);EnableWindow(controls_[Properties],exists);EnableWindow(controls_[SaveReport],!controller_->closing());
-  EnableWindow(controls_[End],controller_->canEnd());EnableWindow(controls_[EndTree],controller_->canEndTree());EnableWindow(controls_[FindRun],controller_->canSearch()&&!text(controls_[Filter]).empty());EnableWindow(controls_[Cancel],controller_->canCancel()&&!controller_->closing());for(auto c:{Filter,RateCombo,Refresh,ShowExited,Reset,ClearHistory,PaneCombo,Reveal})EnableWindow(controls_[c],!controller_->closing());EnableWindow(controls_[Copy],controller_->hasClipboard()&&(controller_->selected().has_value()||controller_->showingSearch())&&!controller_->closing());
+  EnableWindow(controls_[End],controller_->canEnd());EnableWindow(controls_[EndTree],controller_->canEndTree());if(searchLayout_!=controller_->showingSearch()){searchLayout_=!searchLayout_;layout();}sortMark();
+  findButton();EnableWindow(controls_[Cancel],controller_->canCancel()&&!controller_->closing());for(auto c:{Filter,RateCombo,Refresh,ShowExited,Reset,ClearHistory,PaneCombo,Reveal})EnableWindow(controls_[c],!controller_->closing());EnableWindow(controls_[Copy],controller_->hasClipboard()&&(controller_->selected().has_value()||controller_->showingSearch())&&!controller_->closing());
   const wchar_t* reveal=controller_->revealed()?L"Hide values":L"Reveal";if(text(controls_[Reveal])!=reveal){SetWindowTextW(controls_[Reveal],reveal);SetPropW(controls_[Reveal],L"FixmereGlyph",reinterpret_cast<HANDLE>(INT_PTR(controller_->revealed()?0xED1A:0xE890)));InvalidateRect(controls_[Reveal],nullptr,FALSE);}
   const auto attention=attentionCount();const auto notice=verdicts::attentionLabel(attention);
   EnableWindow(controls_[ShowAttention],attention!=0&&tab_!=6&&!controller_->closing());
@@ -489,7 +504,7 @@ class Window {
   const int x=narrow?left:left+visualSide+ui::d(7),right=r.right-ui::d(8);
   const bool compactRate=compactRateCard(id,narrow);
   words(dc,value,RECT{x,r.top+ui::d(2),compactRate?right:right-ui::d(12),mid+ui::d(1)},compactRate?ui::captionFont:ui::strong,ink,DT_LEFT|DT_BOTTOM);
-  auto caption=RECT{x,mid+ui::d(1),right,r.bottom-ui::d(3)};
+  const bool lowCard=r.bottom-r.top<ui::d(40);auto caption=RECT{x,mid+(lowCard?0:ui::d(1)),right,r.bottom-ui::d(lowCard?1:3)}; /* the lowest card needs its whole height for the caption */
   if(line&&!shortCard){
    const int lineWidth=std::min(ui::d(52),static_cast<int>(caption.right-caption.left)-ui::d(60));
    if(lineWidth>=ui::d(18)){caption.right-=lineWidth+ui::d(6);
@@ -570,7 +585,7 @@ class Window {
   }
  }
  void setTab(int view){
-  tab_=std::clamp(view,0,6);
+  tab_=std::clamp(view,0,6);if(resultsInList())controller_->clearSearch();
   if(tab_==6)controller_->view(nullptr,[this](const Display& d){return needsAttention(d);});
   else if(tab_==0)controller_->view(nullptr);
   else controller_->view([this](const Display& d){return rankOf(d,tab_);});
@@ -635,7 +650,7 @@ class Window {
   if(!folder.empty()&&bench_log::plainFolder(folder)){std::wstring stamp=bench_log::now();for(auto& c:stamp)if(c==L':'||c==L' ')c=L'-';const auto path=folder+(folder.back()==L'\\'?L"":L"\\")+L"Fixmere Monitor-report-"+stamp+L".txt";
    const bool ok=atomic_text_save::save(path,L"\xFEFF"+report_privacy::forDestination(path,text),atomic_text_save::Mode::CreateOnly);
    if(ok){bench_log::append(folder,{bench_log::now(),L"Fixmere Monitor",L"Report",report_privacy::forDestination(path,path),L"",L"",L"saved"});outcome=L"Report saved to "+path;}else outcome=L"The report could not be saved in the report folder";}
-  if(outcome.empty()||outcome.compare(0,6,L"Report")!=0){const bool copied=clipboard_&&clipboard_(report_privacy::redact(text));outcome=(outcome.empty()?L"No report folder is set":outcome)+(copied?L"; the report was copied to the clipboard":L"");}
+  if(outcome.empty()||outcome.compare(0,6,L"Report")!=0){const bool copied=clipboard_&&(environment_.copyInstead?environment_.copyInstead(folder.empty()):ui::offerCopy(window_,L"Fixmere Monitor",folder.empty()))&&clipboard_(report_privacy::redact(text));outcome=(outcome.empty()?L"No report folder is set":outcome)+(copied?L"; the report was copied to the clipboard":L"");}
   message_=outcome;messageUntil_=GetTickCount64()+8000;render();}
  void act(const wchar_t* what){const auto* d=controller_->current();if(!d)return;const auto target=d->entry.snapshotName+L" (PID "+std::to_wstring(d->entry.pid)+L")";actions_.push_back(bench_log::now()+L" · "+what+L" requested: "+target);bench_log::appendToLast({bench_log::now(),L"Fixmere Monitor",what,target,L"",L"",L"requested"});}
  // Rows drawn whole at 24 px: icon and name, PID, CPU trace with value, memory and I/O bars, status chip, path and user.
@@ -734,14 +749,14 @@ class Window {
   words(dc,groupSummary(l),t,ui::strong,ui::ink,DT_LEFT|DT_VCENTER);
  }
  // The theme draws column dividers below the last row; the empty part of the list stays plain white.
- void blank(HDC dc){HWND list=controls_[Entries];RECT client{};GetClientRect(list,&client);RECT header{};GetWindowRect(ListView_GetHeader(list),&header);int top=header.bottom-header.top;const int count=ListView_GetItemCount(list);RECT last{};if(count>0&&ListView_GetItemRect(list,count-1,&last,LVIR_BOUNDS))top=std::max(top,static_cast<int>(last.bottom));if(top>=client.bottom||ui::highContrast)return;RECT r{client.left,top,client.right,client.bottom};HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&r,back);DeleteObject(back);}
+ void blank(HDC dc){HWND list=controls_[Entries];RECT client{};GetClientRect(list,&client);RECT header{};GetWindowRect(ListView_GetHeader(list),&header);int top=header.bottom-header.top;const int count=ListView_GetItemCount(list);if(!count)return; /* the list paints its own empty text */RECT last{};if(ListView_GetItemRect(list,count-1,&last,LVIR_BOUNDS))top=std::max(top,static_cast<int>(last.bottom));if(top>=client.bottom||ui::highContrast)return;RECT r{client.left,top,client.right,client.bottom};HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&r,back);DeleteObject(back);}
  std::wstring cellText(std::size_t row,int column,bool compactStatus=false)const{const auto* d=controller_->row(row);
   if(!d){const auto* l=controller_->line(row);return l&&column==NameColumn?std::wstring(l->open?L"▾ ":L"▸ ")+groupSummary(*l):std::wstring();}
   if(column<0||column>=ColumnCount)return {};if(column==PathColumn)return verdicts::pathLabel(controller_->cell(row,4));
   if(column==PublisherColumn){const auto* t=trace(*d);return t&&t->trusted?verdicts::publisherLabel(t->trust):L"—";}if(source[column]>=0)return controller_->cell(row,static_cast<unsigned>(source[column]));if(column==StatusColumn){const auto state=rowLook(*d,controller_->line(row));return compactStatus?statusLetters(state.flags):state.flags?statusKey(state.flags):state.label;}const Trace* t=trace(*d);if(tab_==4)return t&&t->connections>=0?std::to_wstring(t->connections)+L" connections"+(t->listening?L" · "+std::to_wstring(t->listening)+L" listening":L""):L"—";if(tab_==5){const auto g=t?latest(t->gpu):std::optional<float>{};return g?percent(*g):L"—";}return t&&t->rate>=0.f?rate(t->rate):L"—";}
  LRESULT message(UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(window_,m,painted))return painted;switch(m){
   case WM_CREATE:SetPropW(window_,L"FixmereCanvas",(HANDLE)1);ui::init(window_);ui::surface(window_);controls();if(!SetWindowSubclass(controls_[Details],editGuard,31,reinterpret_cast<DWORD_PTR>(this)))throw std::bad_alloc{};contrast();layout();lastTick_=GetTickCount64();if(!(environment_.armTimer?environment_.armTimer(window_):SetTimer(window_,Timer,50,nullptr))){error_=ERROR_NOT_ENOUGH_MEMORY;return -1;}render();return 0;
-  case WM_SIZE:layout();return 0;
+  case WM_SIZE:layout();if(controller_)findButton();return 0;
   case WM_DPICHANGED:ui::changeDpi(window_,a,b);contrast();layout();return 0;
   case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(window_,MAKELONG(ui::dpi,ui::dpi),0);contrast();layout();return 0;
   case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(b);info->ptMinTrackSize={ui::d(640),ui::d(400)};RECT work{};if(ui::workArea(window_,work)){info->ptMinTrackSize.x=std::min(info->ptMinTrackSize.x,work.right-work.left);info->ptMinTrackSize.y=std::min(info->ptMinTrackSize.y,work.bottom-work.top);}return 0;}
@@ -754,13 +769,13 @@ class Window {
    if(owner==StatusLegend){ui::buffered(item,[](DRAWITEMSTRUCT* q){statusLegend(q->hDC,q->rcItem,(q->itemState&ODS_FOCUS)!=0);});return TRUE;}
    if(ui::drawButton(b))return TRUE;break;}
   case WM_NOTIFY:{if(LRESULT drawn=0;ui::customDraw(b,drawn))return drawn;auto header=reinterpret_cast<NMHDR*>(b);
-   if(header->hwndFrom!=controls_[Entries])break;if(header->code==NM_CUSTOMDRAW)return listDraw(reinterpret_cast<NMLVCUSTOMDRAW*>(b));if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);if(info->item.iItem>=0&&(info->item.mask&LVIF_TEXT)){const auto value=cellText(static_cast<std::size_t>(info->item.iItem),info->item.iSubItem,ui::highContrast);if(info->item.pszText&&info->item.cchTextMax>0)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),value.c_str(),_TRUNCATE);}return 0;}if(!updating_&&header->code==LVN_ITEMCHANGED){const int row=ListView_GetNextItem(controls_[Entries],-1,LVNI_SELECTED);if(row>=0){controller_->select(static_cast<std::size_t>(row));render();}return 0;}if(header->code==NM_CLICK||header->code==NM_DBLCLK){const auto item=reinterpret_cast<NMITEMACTIVATE*>(b);if(item->iItem>=0)if(const auto* l=controller_->line(static_cast<std::size_t>(item->iItem))){bool hit=!l->d||(folded(l)&&header->code==NM_DBLCLK);
+   if(header->hwndFrom!=controls_[Entries])break;if(LRESULT shown=0;grouped::emptyText(b,shown,controls_[Entries],!text(controls_[Filter]).empty()||controller_->showingSearch()?L"No matching processes.":tab_==6?L"No process needs attention.":L"Reading processes…"))return shown;if(header->code==NM_CUSTOMDRAW)return listDraw(reinterpret_cast<NMLVCUSTOMDRAW*>(b));if(header->code==LVN_GETDISPINFOW){auto info=reinterpret_cast<NMLVDISPINFOW*>(b);if(info->item.iItem>=0&&(info->item.mask&LVIF_TEXT)){const auto value=cellText(static_cast<std::size_t>(info->item.iItem),info->item.iSubItem,ui::highContrast);if(info->item.pszText&&info->item.cchTextMax>0)wcsncpy_s(info->item.pszText,static_cast<std::size_t>(info->item.cchTextMax),value.c_str(),_TRUNCATE);}return 0;}if(!updating_&&header->code==LVN_ITEMCHANGED){const int row=ListView_GetNextItem(controls_[Entries],-1,LVNI_SELECTED);if(row>=0){controller_->select(static_cast<std::size_t>(row));render();}return 0;}if(header->code==NM_CLICK||header->code==NM_DBLCLK){const auto item=reinterpret_cast<NMITEMACTIVATE*>(b);if(item->iItem>=0)if(const auto* l=controller_->line(static_cast<std::size_t>(item->iItem))){bool hit=!l->d||(folded(l)&&header->code==NM_DBLCLK);
    if(!hit&&folded(l)){RECT name{};ListView_GetSubItemRect(controls_[Entries],item->iItem,NameColumn,LVIR_BOUNDS,&name);hit=item->ptAction.x<name.left+ui::d(8+16);}
    if(hit&&controller_->toggle(static_cast<std::size_t>(item->iItem)))render();}return 0;}
   if(header->code==LVN_KEYDOWN){const auto key=reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey;const int row=ListView_GetNextItem(controls_[Entries],-1,LVNI_FOCUSED);
    if(row>=0&&(key==VK_LEFT||key==VK_RIGHT||key==VK_SPACE))if(const auto* l=controller_->line(static_cast<std::size_t>(row));l&&(!l->d||folded(l))&&(key==VK_SPACE||(key==VK_RIGHT)!=l->open)&&controller_->toggle(static_cast<std::size_t>(row)))render();return 0;}
   if(header->code==LVN_COLUMNCLICK){const auto info=reinterpret_cast<NMLISTVIEW*>(b);if(info->iSubItem>=0&&info->iSubItem<ColumnCount&&source[info->iSubItem]>=0&&source[info->iSubItem]<4){if(tab_)setTab(0);controller_->sort(static_cast<Sort>(source[info->iSubItem]));render();}return 0;}break;}
-  case WM_COMMAND:{if(updating_)return 0;const int id=LOWORD(a)-Base,event=HIWORD(a);if((id==Filter&&event==EN_CHANGE)||(id==FindScope&&event==CBN_SELCHANGE)){queryChanged();render();return 0;}if(id==RateCombo&&event==CBN_SELCHANGE){const Rate rates[]={Rate::Fast,Rate::Normal,Rate::Slow,Rate::Paused};const auto index=SendMessageW(controls_[RateCombo],CB_GETCURSEL,0,0);if(index>=0&&index<4)controller_->rate(rates[index]);render();return 0;}if(id==PaneCombo&&event==CBN_SELCHANGE){const auto index=SendMessageW(controls_[PaneCombo],CB_GETCURSEL,0,0);if(index>=0&&index<8)controller_->requestPane(static_cast<Pane>(index));render();return 0;}if(event!=BN_CLICKED)return 0;switch(id){case StatusLegend:ui::notify(window_,L"Fixmere Monitor",L"Process status key",L"U   Unsigned\nS   Suspended\nO   Out of date\nA   Needs attention\nE   Exited",TD_INFORMATION_ICON);return 0;case CrashHistory:showCrashHistory();return 0;case MeasureLatency:if(!environment_.preview&&!home::openConnectedTool(window_,home::availableConnectedTool(home::FixmereMonitorTool,home::FixmereLatencyTool)))ui::notify(window_,L"Fixmere Monitor",L"Fixmere Latency could not open",L"Check that Fixmere Latency is available in this Fixmere installation.",TD_ERROR_ICON);return 0;case ShowPath:layout();break;case ShowAttention:setTab(6);return 0;case Refresh:controller_->refresh();break;case FindRun:controller_->find(findScope(),text(controls_[Filter]));break;case ShowExited:controller_->showExited(SendMessageW(controls_[ShowExited],BM_GETCHECK,0,0)==BST_CHECKED);break;case Reset:controller_->resetCounters();pcNetAt_.clear();pcNet_.clear();for(auto& pair:traces_)pair.second.ioAt=0;break;case ClearHistory:controller_->clearHistory();break;case Reveal:controller_->reveal(!controller_->revealed());break;case Copy:controller_->copy();break;case End:if(controller_->end())act(L"End process");break;case EndTree:if(controller_->endTree())act(L"End tree");break;case OpenFolder:openFolder();break;case Properties:properties();break;case SaveReport:saveReport();break;case AttentionCard:case TabAll:case TabCpu:case TabMemory:case TabDisk:case TabNetwork:case TabGpu:{const int view=cardView(static_cast<Control>(id));setTab(view==tab_?0:view);return 0;}case Cancel:controller_->cancel();break;case Close:SendMessageW(window_,WM_CLOSE,0,0);return 0;}render();return 0;}
+  case WM_COMMAND:{if(updating_)return 0;const int id=LOWORD(a)-Base,event=HIWORD(a);if((id==Filter&&event==EN_CHANGE)||(id==FindScope&&event==CBN_SELCHANGE)){queryChanged();render();return 0;}if(id==RateCombo&&event==CBN_SELCHANGE){const Rate rates[]={Rate::Fast,Rate::Normal,Rate::Slow,Rate::Paused};const auto index=SendMessageW(controls_[RateCombo],CB_GETCURSEL,0,0);if(index>=0&&index<4)controller_->rate(rates[index]);render();return 0;}if(id==PaneCombo&&event==CBN_SELCHANGE){const auto index=SendMessageW(controls_[PaneCombo],CB_GETCURSEL,0,0);if(index>=0&&index<8)controller_->requestPane(static_cast<Pane>(index));render();return 0;}if(event!=BN_CLICKED)return 0;switch(id){case StatusLegend:ui::notify(window_,L"Fixmere Monitor",L"Process status key",L"U   Unsigned\nS   Suspended\nO   Out of date\nA   Needs attention\nE   Exited",TD_INFORMATION_ICON);return 0;case CrashHistory:showCrashHistory();return 0;case MeasureLatency:if(!environment_.preview&&!home::openConnectedTool(window_,home::availableConnectedTool(home::FixmereMonitorTool,home::FixmereLatencyTool)))ui::notify(window_,L"Fixmere Monitor",L"Fixmere Latency could not open",L"Check that Fixmere Latency is available in this Fixmere installation.",TD_ERROR_ICON);return 0;case ShowPath:layout();break;case ShowAttention:setTab(6);return 0;case Refresh:controller_->refresh();break;case FindRun:if(resultsInList())controller_->clearSearch();else controller_->find(findScope(),text(controls_[Filter]));break;case ShowExited:controller_->showExited(SendMessageW(controls_[ShowExited],BM_GETCHECK,0,0)==BST_CHECKED);break;case Reset:controller_->resetCounters();pcNetAt_.clear();pcNet_.clear();for(auto& pair:traces_)pair.second.ioAt=0;break;case ClearHistory:controller_->clearHistory();break;case Reveal:controller_->reveal(!controller_->revealed());break;case Copy:controller_->copy();break;case End:if(controller_->end())act(L"End process");break;case EndTree:if(controller_->endTree())act(L"End tree");break;case OpenFolder:openFolder();break;case Properties:properties();break;case SaveReport:saveReport();break;case AttentionCard:case TabAll:case TabCpu:case TabMemory:case TabDisk:case TabNetwork:case TabGpu:{const int view=cardView(static_cast<Control>(id));setTab(view==tab_?0:view);return 0;}case Cancel:controller_->cancel();break;case Close:SendMessageW(window_,WM_CLOSE,0,0);return 0;}render();return 0;}
   case WM_TIMER:if(a==Timer){const auto now=GetTickCount64();const auto elapsed=now-lastTick_;lastTick_=now;pulse();if(window_&&!controller_->closing())controller_->tick(elapsed);return 0;}break;
   case WM_CLOSE:pulse();if(window_){if(controller_->requestClose()){signalStop();DestroyWindow(window_);}else render();}return 0;
   case WM_NCDESTROY:{auto w=window_;KillTimer(w,Timer);ui::clearCards(w);ui::actionBar(w,-1);window_=nullptr;return DefWindowProcW(w,m,a,b);}
@@ -834,6 +849,6 @@ public:
  void inspectProcess(Identity identity){inspect_=identity;}
  void show(){if(window_)ShowWindow(window_,SW_SHOW);}void refresh(){controller_->refresh();render();}
  void pulse(){if(!window_)return;const bool changed=controller_->poll();if(controller_->closing()&&controller_->readyToDestroy()){DestroyWindow(window_);return;}if(changed)render();}
- bool translate(MSG* msg){if(!window_)return false;if(msg->message==WM_KEYDOWN&&(msg->hwnd==window_||IsChild(window_,msg->hwnd))){if(msg->wParam==VK_F5){SendMessageW(window_,WM_COMMAND,MAKEWPARAM(Base+Refresh,BN_CLICKED),0);return true;}if(msg->wParam==VK_ESCAPE){for(auto id:{RateCombo,FindScope,PaneCombo})if(SendMessageW(controls_[id],CB_GETDROPPEDSTATE,0,0))return false;if(controller_->busy()){controller_->cancel();render();}else SendMessageW(window_,WM_CLOSE,0,0);return true;}}return IsDialogMessageW(window_,msg)!=FALSE;}
+ bool translate(MSG* msg){if(!window_)return false;if(msg->message==WM_KEYDOWN&&(msg->hwnd==window_||IsChild(window_,msg->hwnd))){if(msg->wParam==VK_F5){SendMessageW(window_,WM_COMMAND,MAKEWPARAM(Base+Refresh,BN_CLICKED),0);return true;}if(msg->wParam==VK_ESCAPE){for(auto id:{RateCombo,FindScope,PaneCombo})if(SendMessageW(controls_[id],CB_GETDROPPEDSTATE,0,0))return false;if(!tipText_.empty()){showCellTip(controls_[Entries],{},false);return true;}if(controller_->busy()){controller_->cancel();render();}else SendMessageW(window_,WM_CLOSE,0,0);return true;}}return IsDialogMessageW(window_,msg)!=FALSE;}
 };
 }

@@ -217,8 +217,8 @@ inline LRESULT CALLBACK proc(HWND window,UINT message,WPARAM value,LPARAM data){
   state->credentials=control(WC_BUTTONW,L"Use different credentials",BS_AUTOCHECKBOX);ui::toggle(state->remember);ui::toggle(state->credentials);
   state->map=ui::button(window,L"Connect",Map,true);
   state->browse=ui::button(window,L"Choose a share...",Browse);
+  state->empty=ui::text(window,L"No network drives are mapped in this Windows session yet.",0);ui::secondary(state->empty); // created before the list, so it paints above it; the heading comes last, because a screen reader names the list after the text before it
   state->listLabel=ui::text(window,L"Mapped drives",0,ui::section);
-  state->empty=ui::text(window,L"No network drives are mapped in this Windows session yet.",0);ui::secondary(state->empty); // created before the list, so it paints above it
   state->list=control(WC_LISTBOXW,L"",WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,Mappings);ui::modern(state->list);
   state->refresh=ui::button(window,L"Refresh mappings",Refresh);
   state->disconnect=ui::button(window,L"Disconnect",Disconnect);

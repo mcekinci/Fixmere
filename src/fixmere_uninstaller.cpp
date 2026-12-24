@@ -507,7 +507,7 @@ LRESULT drawRow(NMLVCUSTOMDRAW& draw) {
     const int top = (rect.top + rect.bottom - ui::d(14)) / 2;
     const RECT box{rect.left + ui::d(4), top, rect.left + ui::d(18), top + ui::d(14)};
     const bool checked = ticked(*row);
-    const COLORREF edge = canTick() ? ui::rule() : ui::hairline();
+    const COLORREF edge = canTick() ? ui::controlEdge() : ui::hairline();
     const COLORREF fill = checked ? (ui::highContrast ? GetSysColor(COLOR_HIGHLIGHT) : ui::accent) : ui::white;
     ui::roundRect(dc, box, ui::d(3), fill, checked ? fill : edge);
     if (checked) ui::glyph(dc, box, 0xE73E, ui::highContrast ? GetSysColor(COLOR_HIGHLIGHTTEXT) : ui::white, 10);
@@ -592,6 +592,9 @@ void drawBanner(HDC dc, RECT area) {
         level = strong ? 2 : 1;
         headline = std::to_wstring(strong) + L" often unwanted, " + std::to_wstring(look) + L" worth a look";
         detail = L"Tick suggested ticks the often-unwanted ones for Batch remove, except security software; ask the owner before removing.";
+    } else if (app.storeView && !app.storeLoaded) {
+        headline = L"Listing Store apps…";
+        detail = L"Windows can take up to a minute to answer.";
     } else {
         level = 1;
         headline = L"Select a program, then choose Remove";
@@ -608,23 +611,27 @@ void layout() {
     GetClientRect(app.window, &area);
     const int w = MulDiv(area.right, 96, static_cast<int>(ui::dpi));
     const int h = MulDiv(area.bottom, 96, static_cast<int>(ui::dpi));
-    constexpr int pad = 16, top = 174;
+    constexpr int pad = 16;
     const bool programs = app.page == Page::Programs;
     const bool review = app.page == Page::Review;
     const bool compact = w < 640;
+    const bool tight = w < 900 && h < 560; // 200% on a small screen: the figures give their rows to the list
+    const int top = tight ? 114 : 174;
     const bool rail = programs && w >= 1030;
     const bool hasDetail = (GetWindowLongW(app.details, GWL_STYLE) & WS_VISIBLE) != 0;
     const bool wrapFooter = (compact && review) || (programs && w < 900); // the Programs actions need two rows below 900
     const int footer = h - (wrapFooter ? 91 : 57), bottom = footer - 10;
     ui::place(ui::brandControl, 16, 11, 28, 28);
-    ui::place(app.heading, 52, 10, 124, 30);
-    ShowWindow(app.subtitle, compact ? SW_HIDE : SW_SHOWNA);
-    ui::place(app.subtitle, 185, 10, w - 517, 30);
+    const int titleWidth = ui::labelWidth(app.heading), subtitleX = 52 + titleWidth + 14, subtitleRoom = w - 332 - subtitleX;
+    ui::place(app.heading, 52, 10, titleWidth, 30);
+    ShowWindow(app.subtitle, compact || subtitleRoom < 120 ? SW_HIDE : SW_SHOWNA);
+    ui::place(app.subtitle, subtitleX, 10, std::max(1, subtitleRoom), 30);
     ui::place(app.programsTab, w - pad - 298, 10, 96, 30);
     ui::place(app.storeTab, w - pad - 194, 10, 104, 30);
     ui::place(app.historyTab, w - pad - 82, 10, 82, 30);
+    ShowWindow(app.summary, tight ? SW_HIDE : SW_SHOWNA);
     ui::place(app.summary, pad, 48, w - 2 * pad, 52);
-    ui::place(app.banner, pad, 108, w - 2 * pad, 56);
+    ui::place(app.banner, pad, top - 66, w - 2 * pad, 56);
 
     ui::clearCards(app.window);
     const int contentWidth = w - 2 * pad;
@@ -663,6 +670,8 @@ void layout() {
 
     const int scrollbar = MulDiv(ui::scrollbarWidth(app.list), 96, static_cast<int>(ui::dpi));
     const int room = listCardWidth - 16 - scrollbar - 2;
+    // Every new column width would repaint the whole list at once (six times, about 110 ms); it repaints once below.
+    SendMessageW(app.list, WM_SETREDRAW, FALSE, 0);
     if (programs) {
         const bool showLocation = room >= 865;
         const int version = 69, size = 86, installed = 86;
@@ -679,6 +688,8 @@ void layout() {
     } else {
         ListView_SetColumnWidth(app.list, 0, ui::d(room));
     }
+    SendMessageW(app.list, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(app.list, nullptr, nullptr, RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
     ui::wholeRows(app.list, 0);
 
     ui::actionBar(app.window, footer);
@@ -789,6 +800,38 @@ BOOL CALLBACK findIconGroup(HMODULE module, LPCWSTR type, LPWSTR name, LONG_PTR 
     return FALSE;
 }
 
+// A Store app's own tile icon, from the entry the Start menu shows ("shell:AppsFolder\<app id>").
+HICON storeIcon(const std::wstring& path) {
+    IShellItemImageFactory* factory = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&factory)))) return nullptr;
+    const int pixels = ui::d(20);
+    HBITMAP colour = nullptr;
+    const HRESULT got = factory->GetImage(SIZE{pixels, pixels}, SIIGBF_ICONONLY, &colour);
+    factory->Release();
+    if (FAILED(got) || !colour) return nullptr;
+    // Some apps ship a white icon meant for a coloured tile; it would be invisible here, so the generic icon is better.
+    std::vector<DWORD> bits(static_cast<std::size_t>(pixels) * pixels);
+    BITMAPINFO shape{};
+    shape.bmiHeader = {sizeof(BITMAPINFOHEADER), pixels, -pixels, 1, 32, BI_RGB};
+    HDC screen = GetDC(nullptr);
+    const int read = GetDIBits(screen, colour, 0, static_cast<UINT>(pixels), bits.data(), &shape, DIB_RGB_COLORS);
+    ReleaseDC(nullptr, screen);
+    if (read && std::none_of(bits.begin(), bits.end(), [](DWORD c) {
+            // premultiplied: a white pixel has each colour equal to its alpha
+            const int a = static_cast<int>(c >> 24);
+            return a > 40 && (a - GetRValue(c) > 24 || a - GetGValue(c) > 24 || a - GetBValue(c) > 24);
+        })) {
+        DeleteObject(colour);
+        return nullptr;
+    }
+    HBITMAP mask = CreateBitmap(pixels, pixels, 1, 1, nullptr);
+    ICONINFO info{TRUE, 0, 0, mask, colour};
+    HICON icon = mask ? CreateIconIndirect(&info) : nullptr;
+    if (mask) DeleteObject(mask);
+    DeleteObject(colour);
+    return icon;
+}
+
 HICON programIcon(const std::wstring& spec) {
     auto path = fixmere_uninstaller::trim(spec);
     long position = 0;
@@ -860,7 +903,7 @@ int imageIndex(const Program& program) {
     const auto found = app.iconIndices.find(program.icon);
     if (found != app.iconIndices.end()) return found->second;
     int index = 0;
-    if (HICON icon = programIcon(program.icon)) {
+    if (HICON icon = program.store ? storeIcon(program.icon) : programIcon(program.icon)) {
         index = std::max(0, ImageList_AddIcon(app.icons, icon));
         DestroyIcon(icon);
     }
@@ -1453,7 +1496,7 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
     case WM_CREATE: createWindow(window); return 0;
     case WM_SIZE: layout(); return 0;
     case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = ui::minimumTrack(window, 464, 650);
+        reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = ui::minimumTrack(window, 640, 650);
         return 0;
     case WM_DPICHANGED:
         ui::changeDpi(window, wparam, lparam);

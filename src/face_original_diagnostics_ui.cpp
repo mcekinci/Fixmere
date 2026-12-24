@@ -22,6 +22,7 @@ static BOOL fixtureShellExecute(SHELLEXECUTEINFOW*){++restartRequests;return FAL
 #define ShellExecuteExW fixtureShellExecute
 #endif
 #include "native_ui.hpp"
+#include "ui_radio.hpp"
 #include "grouped_list.hpp"
 #include "wdiag_estimate.hpp"
 #include "wdiag_live_view.hpp"
@@ -71,7 +72,7 @@ struct App {
  std::vector<Profile> choices,plan;std::vector<Batch> results;std::wstring report,blocked,jobId;int preset=0;
  int scroll=0,content=800,view=0;home::Wheel wheel;
  pawnio::Gate pawnGate; // The window thread holds it from the temperature question until the worker is done.
- HANDLE thread=nullptr,cancel=nullptr;bool running=false,finished=false,closeAfterRun=false,ran=false,stopped=false,cleaning=false,closing=false;ULONGLONG started=0,ended=0;
+ HANDLE thread=nullptr,cancel=nullptr;bool running=false,finished=false,closeAfterRun=false,ran=false,stopped=false,cleaning=false,closing=false,asking=false;ULONGLONG started=0,ended=0;
  wdiag::Facts facts=wdiag::readFacts();
  std::future<std::vector<wdiag::DiskFacts>> inventory;
  bool haveDiskFacts=false;
@@ -157,13 +158,14 @@ progress_card::Card faceCard(){using namespace progress_card;Card c;const size_t
  if(!app.running&&!count.stopped)count.incomplete+=int(total-done);
  const size_t current=app.running&&app.testCount?size_t(std::max(0,app.testIndex-1)):0;
  if(app.running){const int share=testShare();c.itemPermille=(std::max)(share,0);c.permille=total?int((done*1000+(app.testCount?(current*1000+size_t((std::max)(share,0)))/size_t(app.testCount):size_t((std::max)(share,0))))/total):0;const auto split=app.now.find(L": ");
-  c.title=app.now.empty()?L"Starting batch "+std::to_wstring(std::min(done+1,total)):app.now.substr(0,split);
+  c.title=done>=total?L"Finishing":app.now.empty()?L"Starting batch "+std::to_wstring(std::min(done+1,total)):app.now.substr(0,split);
   c.detail=(split==std::wstring::npos?L"":app.now.substr(split+2)+L" \u00b7 ")+L"batch "+std::to_wstring(std::min(done+1,total))+L" of "+std::to_wstring(total);}
- else{c.permille=total?int(done*1000/total):0;c.title=app.outcome;c.detail=L"Review each result in the list below.";c.tone=app.outcomeTone;}
+ else{const size_t queued=queuedTests(); /* a stopped run shows the share of tests that reported */
+  c.permille=count.stopped?(queued?int((std::min)(size_t(1000),count.tests*1000/queued)):0):total?int(done*1000/total):0;c.title=app.outcome;c.detail=L"Review each result in the list below.";c.tone=app.outcomeTone;}
  std::vector<std::wstring> problems;
  const auto addProblem=[&](int n,const wchar_t* label){if(n)problems.push_back(std::to_wstring(n)+L" "+label);};
  addProblem(count.failed,L"failed");addProblem(count.warned,count.warned==1?L"warning":L"warnings");
- addProblem(count.timedOut,L"timed out");addProblem(count.incomplete,L"incomplete");addProblem(count.stopped,L"stopped");
+ addProblem(count.timedOut,L"timed out");addProblem(count.incomplete,L"incomplete");
  if(problems.size()>1){
   std::wstring summary=problems.front();
   for(size_t i=1;i<problems.size();++i)summary+=L", "+problems[i];
@@ -172,7 +174,7 @@ progress_card::Card faceCard(){using namespace progress_card;Card c;const size_t
  if(!app.running&&!app.verdict.empty())c.detail=app.verdict;
  c.figures={{L"Elapsed",clockText((app.running?GetTickCount64():app.ended)-app.started)},{L"Tests done",std::to_wstring(count.tests+current)+L" of "+std::to_wstring(queuedTests())},
   {app.running?L"Problems so far":L"Problems",problems.empty()?L"None":problems.front(),count.failed?Bad:problems.empty()?Good:Warn}};
- if(app.running&&app.expected>0){const double left=app.expected-double(GetTickCount64()-app.started)/1000;c.figures.push_back({L"Time left",left>=60?L"About "+std::to_wstring(int(left/60+.5))+L" min":left>=1?L"Under a minute":L"Finishing"});}
+ if(app.running&&app.expected>0&&done<total){const double left=app.expected-double(GetTickCount64()-app.started)/1000;c.figures.push_back({L"Time left",left>=60?L"About "+std::to_wstring(int(left/60+.5))+L" min":left>=1?L"Under a minute":L"Finishing"});}
  for(size_t b=0;b<total;++b){Step step{app.plan[b].expectedComponent,L"queued",Queued};
   if(b<done){const auto& r=app.results[b];int f=0,w=0;for(auto& t:r.findings.tests){f+=t.state==TestState::Failed;w+=t.state==TestState::Warning;}
    if(r.run.state==RunState::Canceled){step.state=Warned;step.note=L"stopped";}
@@ -238,7 +240,7 @@ void layout(){RECT rect{};GetClientRect(app.window,&rect);const int w=MulDiv(rec
  for(HWND c:{app.beforeLabel,app.beforeRun,app.afterLabel,app.afterRun,app.comparison})ShowWindow(c,thermal&&!app.running?SW_SHOWNA:SW_HIDE);
  if(HWND temperatures=GetDlgItem(app.window,temperaturesId)){
   ShowWindow(temperatures,configuring?SW_SHOWNA:SW_HIDE);
-  if(configuring)place(temperatures,w-24-220,12,220,34);
+  if(configuring){const int fit=std::max(220,ui::fitButton(temperatures));place(temperatures,w-24-fit,12,fit,34);}
  }
  const bool warn=configuring&&(GetWindowLongPtrW(app.restart,GWL_STYLE)&WS_VISIBLE)!=0; /* the administrator warning is the banner under the header, with its restart button */
  if(!configuring)ShowWindow(app.restart,SW_HIDE);
@@ -298,7 +300,7 @@ void layout(){RECT rect{};GetClientRect(app.window,&rect);const int w=MulDiv(rec
  place(app.step2,x,y,in,24);if(pickAll||pickLength)y+=30;
  const int column=(in-(componentCount-1)*12)/componentCount;for(int i=0;i<componentCount;++i){place(app.labels[i],x+i*(column+12),y,column,20);place(app.combos[i],x+i*(column+12),y+22,column,220);}if(pickLength){place(app.combos[4],x,y,(std::max)(column,220),220);y+=44;}else if(pickAll)y+=60;
  if(thermal){
-  place(app.roomLabel,x,y+5,236,23);place(app.roomEdit,x+240,y,90,28);y+=38;
+  place(app.roomLabel,x,y+5,236,23);place(app.roomEdit,x+240,y,90,32);y+=42;
   placeComparison();
  }
  note=measure(app.planNote,in);place(app.planNote,x,y,in,note);y+=note+14;card(app.window,24,top,inner,y-top);y+=14;
@@ -449,16 +451,17 @@ std::wstring cardTime(int index){
  if(index==stabilityTask)return L"1, 4 or 8 h";if(index==custom)return L"You choose";
  double total=0;size_t tests=0;for(int c=0;c<componentCount;++c)if(presets[index].use[c])for(auto& p:app.choices)if(p.id==presets[index].ids[c]&&p.available){const double seconds=estimateSeconds(p.id);total=seconds<0||total<0?-1:total+seconds;tests+=p.expectedNativeNames.size();}
  return estimateText(total)+(tests&&index!=thermalTask?L"  \u00b7  "+std::to_wstring(tests)+L" tests":std::wstring());}
-void drawCard(DRAWITEMSTRUCT* d,int index){HDC dc=d->hDC;RECT r=d->rcItem;const bool chosen=GetPropW(d->hwndItem,L"FixmereSelected")!=nullptr,focus=(d->itemState&ODS_FOCUS)!=0,off=(d->itemState&ODS_DISABLED)!=0;
+void drawCard(DRAWITEMSTRUCT* d,int index){HDC dc=d->hDC;RECT r=d->rcItem;const bool chosen=GetPropW(d->hwndItem,L"FixmereSelected")!=nullptr,focus=(d->itemState&ODS_FOCUS)&&!(d->itemState&ODS_NOFOCUSRECT),off=(d->itemState&ODS_DISABLED)!=0;
  HBRUSH ground=CreateSolidBrush(ui::tokenColor(ui::white,COLOR_WINDOW));FillRect(dc,&r,ground);DeleteObject(ground);
- RECT box=r;InflateRect(&box,-1,-1);ui::roundRect(dc,box,ui::d(8),chosen?ui::tintAccent():ui::tokenColor(ui::white,COLOR_WINDOW),chosen||focus?ui::accent:ui::hairline(),chosen?2.f:1.f);
+ RECT box=r;InflateRect(&box,-1,-1);ui::roundRect(dc,box,ui::d(8),ui::choiceFill(chosen,d),chosen?ui::accent:ui::hairline(),chosen?2.f:1.f);
  const COLORREF ink=off?ui::muted:ui::ink;SetBkMode(dc,TRANSPARENT);
  RECT icon{r.left+ui::d(12),r.top+ui::d(10),r.left+ui::d(40),r.top+ui::d(38)};ui::glyph(dc,icon,cardFaces[index].glyph,off?ui::muted:ui::accent,20);
  auto write=[&](const std::wstring& s,RECT at,HFONT f,COLORREF c){auto old=SelectObject(dc,f);SetTextColor(dc,c);DrawTextW(dc,s.c_str(),-1,&at,DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(dc,old);};
  write(index<custom?presets[index].name:L"Custom",RECT{r.left+ui::d(12),r.top+ui::d(44),r.right-ui::d(8),r.top+ui::d(66)},ui::strong,ink);
  write(cardFaces[index].purpose,RECT{r.left+ui::d(12),r.top+ui::d(66),r.right-ui::d(8),r.top+ui::d(86)},ui::captionFont,ui::muted);
- write(cardTime(index),RECT{r.left+ui::d(12),r.top+ui::d(86),r.right-ui::d(8),r.top+ui::d(106)},ui::captionFont,chosen?ui::accent:ink);}
-void choosePreset(int index){app.preset=index;for(int i=0;i<presetCount;++i){if(i==index)SetPropW(app.presetButtons[i],L"FixmereSelected",(HANDLE)1);else RemovePropW(app.presetButtons[i],L"FixmereSelected");InvalidateRect(app.presetButtons[i],nullptr,FALSE);}
+ write(cardTime(index),RECT{r.left+ui::d(12),r.top+ui::d(86),r.right-ui::d(8),r.top+ui::d(106)},ui::captionFont,chosen?ui::accent:ink);
+ if(focus){RECT inner=box;InflateRect(&inner,-ui::d(3),-ui::d(3));SetTextColor(dc,ui::ink);DrawFocusRect(dc,&inner);}}
+void choosePreset(int index){app.preset=index;ui::radios(app.presetButtons,presetCount,index,L"What do you want to check?");
  if(index<custom){SetWindowTextW(app.presetNote,presets[index].note);
   for(int c=0;c<componentCount;++c){int select=0;if(presets[index].use[c])for(size_t o=0;o<app.options[c].size();++o){auto& p=app.choices[size_t(app.options[c][o])];if(p.id==presets[index].ids[c]&&p.available)select=int(o)+1;}SendMessageW(app.combos[c],CB_SETCURSEL,select,0);}}
  else SetWindowTextW(app.presetNote,L"Pick each test yourself. Skip leaves it out.");
@@ -468,11 +471,11 @@ void loadProfiles(){app.choices=GetProfiles();
   for(size_t i=0;i<app.choices.size();++i)if(app.choices[i].expectedComponent==components[c]){app.options[c].push_back(int(i));auto title=app.choices[i].title+(app.choices[i].available?L"":L" (unavailable)");SendMessageW(app.combos[c],CB_ADDSTRING,0,reinterpret_cast<LPARAM>(title.c_str()));}
   EnableWindow(app.combos[c],!app.options[c].empty());}
  choosePreset(app.preset);}
-void setRunning(bool on){app.running=on;EnableWindow(app.restart,!on&&!app.cleaning);EnableWindow(app.start,!on&&!app.cleaning&&!app.plan.empty()&&app.blocked.empty());EnableWindow(app.stop,on);for(auto b:app.presetButtons)EnableWindow(b,!on);for(auto c:app.combos)EnableWindow(c,!on&&SendMessageW(c,CB_GETCOUNT,0,0)>1);EnableWindow(app.copy,!on&&!app.results.empty());EnableWindow(app.save,!on&&!app.results.empty());
+void setRunning(bool on){const bool stopHadFocus=GetFocus()==app.stop;app.running=on;EnableWindow(app.restart,!on&&!app.cleaning);EnableWindow(app.start,!on&&!app.cleaning&&!app.plan.empty()&&app.blocked.empty());EnableWindow(app.stop,on);for(auto b:app.presetButtons)EnableWindow(b,!on);for(auto c:app.combos)EnableWindow(c,!on&&SendMessageW(c,CB_GETCOUNT,0,0)>1);EnableWindow(app.copy,!on&&!app.results.empty());EnableWindow(app.save,!on&&!app.results.empty());
  if(on){for(auto& p:app.plan)if(p.expectedComponent==L"Burn-in")app.lastBurn.clear();app.monitor.reset();app.ran=true;app.scroll=0;ShowWindow(app.card,SW_SHOWNA);app.expected=planEstimate();}
  SetWindowTextW(app.step1,on?((app.preset<custom?std::wstring(presets[app.preset].name):std::wstring(L"Custom"))+L"  \u00b7  "+std::to_wstring(queuedTests())+L" tests").c_str():L"What do you want to check?");
  if(on)SetFocus(app.stop); // Start is hidden while running
- layout();}
+ layout();if(!on&&stopHadFocus)SetFocus(app.list);} // a disabled button would keep the keyboard
 // General live temperature reader. Pause it before Burn-in, which publishes its own samples.
 struct Heat {
  std::thread thread;
@@ -662,9 +665,9 @@ void finish(bool stopped){app.pawnGate.release();app.stopped=stopped;if(app.thre
 }
 void copy(){if(app.report.empty())return;auto& text=app.report;bool ok=false;SIZE_T bytes=(text.size()+1)*sizeof(wchar_t);HGLOBAL memory=GlobalAlloc(GMEM_MOVEABLE,bytes);if(memory){void* buffer=GlobalLock(memory);if(buffer){CopyMemory(buffer,text.c_str(),bytes);GlobalUnlock(memory);if(OpenClipboard(app.window)){if(EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,memory)){memory=nullptr;ok=true;}CloseClipboard();}}if(memory)GlobalFree(memory);}SetWindowTextW(app.stage,ok?L"Report copied.":L"The report could not be copied. Retry, or save it to a file.");}
 // A Thorough run can take hours and closing ends it with its findings, so a stray close asks first.
-bool confirmClose(){return ui::ask(app.window,L"WDIAG",L"Stop diagnostics and close?",L"The running test stops and this window closes, so the findings of finished batches are not kept. To keep them, choose Keep running and save the report when the run ends.",L"",{200,L"Stop and close"},L"Keep running")==200;}
-void save(){if(app.report.empty())return;wchar_t path[32768]=L"WDIAG findings.txt";OPENFILENAMEW dialog{sizeof(dialog)};dialog.hwndOwner=app.window;dialog.lpstrFilter=L"Text report (*.txt)\0*.txt\0\0";dialog.lpstrFile=path;dialog.nMaxFile=32768;dialog.lpstrDefExt=L"txt";dialog.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;if(!GetSaveFileNameW(&dialog))return;
- if(!atomic_text_save::save(path,app.report)){TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=L"WDIAG";c.pszMainIcon=TD_ERROR_ICON;c.dwCommonButtons=TDCBF_OK_BUTTON;c.pszMainInstruction=L"The report could not be saved";c.pszContent=L"The previous file and the findings in this window are unchanged. Try another folder, or copy the report instead.";ui::askConfig(c);}
+bool confirmClose(){struct Asking{Asking(){app.asking=true;}~Asking(){app.asking=false;}} asking;return ui::ask(app.window,L"WDIAG",L"Stop diagnostics and close?",L"The running test stops and this window closes, so the findings of finished batches are not kept. To keep them, choose Keep running and save the report when the run ends.",L"",{200,L"Stop and close"},L"Keep running")==200;}
+void save(){if(app.report.empty())return;wchar_t path[32768]=L"WDIAG findings.txt";OPENFILENAMEW dialog{sizeof(dialog)};dialog.hwndOwner=app.window;dialog.lpstrFilter=L"Text report (*.txt)\0*.txt\0\0";dialog.lpstrFile=path;dialog.nMaxFile=32768;dialog.lpstrDefExt=L"txt";dialog.Flags=OFN_OVERWRITEPROMPT|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR;const bool picked=GetSaveFileNameW(&dialog)!=FALSE;if(!picked&&!CommDlgExtendedError())return;
+ if(!picked||!atomic_text_save::save(path,app.report)){TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=L"WDIAG";c.pszMainIcon=TD_ERROR_ICON;c.dwCommonButtons=TDCBF_OK_BUTTON;c.pszMainInstruction=L"The report could not be saved";c.pszContent=!picked?L"The Save window could not open. The findings in this window are unchanged. Try again, or copy the report instead.":L"The previous file and the findings in this window are unchanged. Try another folder, or copy the report instead.";ui::askConfig(c);}
 }
 LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam){if(LRESULT painted=0;ui::paintSurface(window,message,painted))return painted;
  switch(message){
@@ -674,9 +677,9 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
   app.step2=ui::canvasText(window,L"Choose the tests",5,ui::section);for(int c=0;c<componentCount;++c){app.labels[c]=ui::canvasText(window,components[c],20+c);ui::secondary(app.labels[c]);
    app.combos[c]=CreateWindowExW(0,WC_COMBOBOXW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,0,0,1,1,window,reinterpret_cast<HMENU>(INT_PTR(componentId+c)),GetModuleHandleW(nullptr),nullptr);SendMessageW(app.combos[c],WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);ui::dropdown(app.combos[c]);}
   app.roomLabel=ui::canvasText(window,L"Room temperature (optional, \u00b0C)",330);
-  app.roomEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,window,reinterpret_cast<HMENU>(INT_PTR(roomId)),nullptr,nullptr);
+  app.roomEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,window,reinterpret_cast<HMENU>(INT_PTR(roomId)),nullptr,nullptr);
   SendMessageW(app.roomEdit,WM_SETFONT,reinterpret_cast<WPARAM>(ui::body),TRUE);
-  SendMessageW(app.roomEdit,EM_SETLIMITTEXT,16,0);ui::modern(app.roomEdit);
+  SendMessageW(app.roomEdit,EM_SETLIMITTEXT,16,0);ui::field(app.roomEdit);
   app.beforeLabel=ui::canvasText(window,L"Before",334);
   app.afterLabel=ui::canvasText(window,L"After",335);
   const auto runCombo=[&](int id){
@@ -716,7 +719,7 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
    }
   }
   if(LRESULT drawn=0;grouped::drawStatus(lParam,drawn,app.list,1,[](int row){wchar_t t[32]{};ListView_GetItemText(app.list,row,1,t,32);const std::wstring s=t;return s==L"Passed"||s==L"Done"?1:s==L"Failed"||s==L"Timed out"||s==L"Unavailable"?3:s==L"Warning"||s==L"Canceled"?2:s==L"Running"||s==L"In progress"?0:s.empty()?-1:-2;}))return drawn;break;case WM_SIZE:if(app.list)layout();return 0;
- case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(lParam);MONITORINFO monitor{sizeof(monitor)};RECT work{};if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor))work=monitor.rcWork;else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);info->ptMinTrackSize={std::min<LONG>(ui::d(680),work.right-work.left),std::min<LONG>(ui::d(320),work.bottom-work.top)};return 0;}
+ case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(lParam);MONITORINFO monitor{sizeof(monitor)};RECT work{};if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor))work=monitor.rcWork;else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);info->ptMinTrackSize={std::min<LONG>(ui::d(760),work.right-work.left),std::min<LONG>(ui::d(320),work.bottom-work.top)};return 0;}
  case WM_VSCROLL:{SCROLLINFO si{sizeof(si),SIF_ALL};GetScrollInfo(window,SB_VERT,&si);int next=app.scroll;switch(LOWORD(wParam)){case SB_LINEUP:next-=28;break;case SB_LINEDOWN:next+=28;break;case SB_PAGEUP:next-=int(si.nPage);break;case SB_PAGEDOWN:next+=int(si.nPage);break;case SB_THUMBTRACK:next=si.nTrackPos;break;case SB_TOP:next=0;break;case SB_BOTTOM:next=app.content;break;}scrollTo(next);return 0;}
  case WM_MOUSEWHEEL:{UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);scrollTo(app.scroll-app.wheel.distance(GET_WHEEL_DELTA_WPARAM(wParam),lines,app.view));return 0;}
  case WM_DPICHANGED:ui::changeDpi(window,wParam,lParam);layout();return 0;
@@ -757,7 +760,7 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
   if(id==findingDetailsId&&app.finished&&selectedFinding()){app.findingOpen=!app.findingOpen;showFindingDetails();layout();return 0;}
   if(id==newCheckId&&app.finished){rebuildPlan();SetFocus(app.presetButtons[app.preset]);return 0;}
   if(id>=presetId&&id<presetId+presetCount)choosePreset(id-presetId);
-  else if(id==startId)start();else if(id==stopId&&app.running){SetEvent(app.cancel);EnableWindow(app.stop,FALSE);SetWindowTextW(app.stage,L"Stopping diagnostics...");}
+  else if(id==startId)start();else if(id==stopId&&app.running){SetEvent(app.cancel);if(GetFocus()==app.stop)SetFocus(app.list);EnableWindow(app.stop,FALSE);SetWindowTextW(app.stage,L"Stopping diagnostics...");}
   else if(id==temperaturesId){
 #ifndef FACE_DIAGNOSTICS_UI_TEST
    if(!app.running)tool_links::open(window,tool_links::path(L"Support",L"FixmereSensors.exe"),
@@ -787,13 +790,14 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
    const auto colon=text->find(L": ");app.now=colon==std::wstring::npos?*text:text->substr(colon+2); // drop the "Batch b of B: " prefix
    int i=0,n=0;const int before=app.testIndex;if(progress_card::findCount(app.now,0,i,n)){app.testIndex=i;app.testCount=n;}if(app.testIndex!=before)fillList();showCard();return 0;}
  case batchMessage:{std::unique_ptr<Batch> batch(reinterpret_cast<Batch*>(lParam));app.report+=FormatReport(batch->profile,batch->run,batch->findings)+L"\r\n";if(batch->run.timeline.size()>1)app.timeline=batch->run.timeline;app.results.push_back(std::move(*batch));app.testIndex=app.testCount=0;app.now.clear();fillList();showCard();return 0;}
- case doneMessage:finish(wParam!=0);if(app.closeAfterRun)closeWindow();return 0;
+ case doneMessage:finish(wParam!=0);if(app.asking)if(HWND question=GetLastActivePopup(window);question&&question!=window)SendMessageW(question,TDM_CLICK_BUTTON,IDCANCEL,0); /* the run ended while the question was open: keep the results */
+  if(app.closeAfterRun)closeWindow();return 0;
  case cleanupMessage:
   app.cleaning=false;
   if(app.closing){DestroyWindow(window);return 0;}
   EnableWindow(app.start,!app.plan.empty()&&app.blocked.empty());EnableWindow(app.restart,TRUE);
   SetWindowTextW(app.stage,L"Ready.");return 0;
- case WM_CLOSE:if(app.closing||(!app.running&&app.pawnGate.held()))return 0;if(app.running){if(app.closeAfterRun||!confirmClose())return 0; /* already stopping, or Keep running */if(!app.running){closeWindow();return 0;} /* it finished while asking */app.closeAfterRun=true;SetEvent(app.cancel);EnableWindow(app.stop,FALSE);SetWindowTextW(app.stage,L"Stopping diagnostics before closing...");}else closeWindow();return 0;
+ case WM_CLOSE:if(app.closing||(!app.running&&app.pawnGate.held()))return 0;if(app.running){if(app.closeAfterRun||!confirmClose())return 0; /* already stopping, or Keep running */if(!app.running){closeWindow();return 0;} /* it finished while asking */app.closeAfterRun=true;SetEvent(app.cancel);if(GetFocus()==app.stop)SetFocus(app.list);EnableWindow(app.stop,FALSE);SetWindowTextW(app.stage,L"Stopping diagnostics before closing...");}else closeWindow();return 0;
  case WM_DESTROY:
 #ifndef FACE_DIAGNOSTICS_UI_TEST
   PostQuitMessage(0);
@@ -1023,6 +1027,7 @@ int main(){
  check(app.finished&&app.results.size()==1&&app.results[0].findings.complete&&app.outcome.find(L"Stopped")==0&&!app.report.empty(),"Stop between batches retains completed findings and reports Stopped");
  SendMessageW(window,WM_COMMAND,newCheckId,0);
  SendMessageW(app.combos[1],CB_SETCURSEL,1,0);SendMessageW(window,WM_COMMAND,MAKEWPARAM(componentId+1,CBN_SELCHANGE),reinterpret_cast<LPARAM>(app.combos[1]));check(app.report.empty()&&!IsWindowEnabled(app.copy)&&!IsWindowEnabled(app.save),"changing the plan clears stale report exports");check(!app.ran&&!(GetWindowLongPtrW(app.card,GWL_STYLE)&WS_VISIBLE),"changing the plan hides the finished run card");check(app.preset==custom&&!IsWindowEnabled(app.start),"choosing an unavailable batch switches to Custom and disables Start");
+ choosePreset(1);SendMessageW(app.presetButtons[1],WM_KEYDOWN,VK_RIGHT,0);check(app.preset==2&&(GetWindowLongPtrW(app.presetButtons[2],GWL_STYLE)&WS_TABSTOP)&&!(GetWindowLongPtrW(app.presetButtons[1],GWL_STYLE)&WS_TABSTOP),"arrow keys move the chosen check, which is the only tab stop");
  choosePreset(0);check(IsWindowEnabled(app.start),"Quick check skips the unavailable batch again");{bool only=GetPropW(app.start,L"FixmerePrimary")!=nullptr,selected=GetPropW(app.presetButtons[0],L"FixmereSelected")!=nullptr;for(int i=0;i<presetCount;++i){only=only&&!GetPropW(app.presetButtons[i],L"FixmerePrimary");selected=selected&&(i==0||!GetPropW(app.presetButtons[i],L"FixmereSelected"));}check(only&&selected,"the chosen preset uses the selected style and only Start is primary");}
  start();check(!IsWindowEnabled(app.restart),"restart is disabled while running");SendMessageW(window,WM_COMMAND,restartId,0);check(IsWindow(window)&&app.running&&restartRequests==0,"injected restart command is ignored while running");closeAnswer=IDCANCEL;SendMessageW(window,WM_CLOSE,0,0);check(closeQuestions==1&&IsWindow(window)&&app.running&&!app.closeAfterRun,"closing during a run asks first; Keep running keeps the run and the window");
  closeAnswer=200;SendMessageW(window,WM_CLOSE,0,0);SendMessageW(window,WM_CLOSE,0,0);check(closeQuestions==2&&IsWindow(window),"closing again while the run stops neither asks again nor closes under the worker");ResetEvent(fixtureCleanupGate);fixtureCleanup=[](){WaitForSingleObject(fixtureCleanupGate,4000);};

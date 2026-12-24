@@ -21,7 +21,7 @@ namespace job {
 enum Page {InvalidPage=-1,LogPage=0,SettingsPage=1,AboutPage=2};
 enum : int {StatusId=3,NavFirst=120,FolderEdit=401,FolderBrowse=402,PrefsSave=403,Notices=404,AboutText=405,CopyDetails=407,ProjectPage=408,ReportProblem=409};
 constexpr const wchar_t* projectUrl=L"https://github.com/mcekinci/Fixmere";
-HWND window,title,subtitle,status,nav[3],folderEdit,prefButtons[4],aboutText,folderLabel,aboutLabel,aboutLinks[2];
+HWND window,title,subtitle,status,nav[3],folderEdit,prefButtons[4],aboutText,folderLabel,folderNote,aboutLabel,aboutLinks[2];
 Page page=LogPage;int scroll=0,content=0,viewH=0,glideTarget=0;bool gliding=false;home::Wheel wheel; // glideTarget: where the wheel glide is heading (DIP)
 struct IO {
  bool real=false;
@@ -245,7 +245,7 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
   for(auto c:{pcRepair,pcRemove})show(c,prefsPage&&PackedMaintenance());
   if(PlainEdition())SetWindowTextW(pcHelp,L"Re-extract the complete package to replace its files. To remove the portable tools, delete the folder you extracted.");}
  for(auto c:generalLabels)show(c,prefsPage);show(generalLabels[1],false);show(generalLabels[2],false);for(int i:{0,1})show(generalHelp[i],false);show(generalHelp[2],false);show(prefsPrompt,false);for(auto c:cleanerFields)show(c,false);for(auto c:{generalSave,prefsPriority,prefsFooter})show(c,false);show(generalReload,prefsPage&&!preferencesReady);/* the way out after a failed read */for(auto c:{generalStatus,prefsIcons,prefsUpdates})show(c,prefsPage);
- for(auto c:{folderEdit,folderLabel})show(c,prefsPage);for(auto c:{aboutText,aboutLabel,prefButtons[2],prefButtons[3],aboutLinks[0],aboutLinks[1]})show(c,aboutPage);show(prefButtons[0],prefsPage);show(prefButtons[1],prefsPage);
+ for(auto c:{folderEdit,folderLabel,folderNote})show(c,prefsPage);for(auto c:{aboutText,aboutLabel,prefButtons[2],prefButtons[3],aboutLinks[0],aboutLinks[1]})show(c,aboutPage);show(prefButtons[0],prefsPage);show(prefButtons[1],prefsPage);
  if(eventsPage){
   using namespace job_events;
   at(buttons[0],w-158,22,134,34);
@@ -314,9 +314,9 @@ void layout(){RECT r{};GetClientRect(window,&r);const int w=MulDiv(r.right,96,in
    const int width=std::max(120,ui::fitButton(button));at(button,x,y,width,34);x+=width+8;
   }
   at(closeLog,w-124,y,100,34);y+=50;
-  RECT inside{};GetClientRect(job_events::list,&inside);const int cw=inside.right-ui::scrollbarWidth(job_events::list),lv=ui::fitColumn(job_events::list,L"Level",{L"Warning",L"Information"}),tm=ui::fitColumn(job_events::list,L"Count",{L"999"}),ls=ui::fitColumn(job_events::list,L"Last seen",{L"Wed 30 Nov 23:59",L"Yesterday 23:59"}),src=cw*18/100;const int widths[]={std::max(ui::d(120),cw-lv-tm-ls-src),lv,tm,ls,src};for(int c=0;c<5;++c)ListView_SetColumnWidth(job_events::list,c,widths[c]);}
+  RECT inside{};GetClientRect(job_events::list,&inside);const int cw=inside.right-ui::scrollbarWidth(job_events::list),lv=ui::fitColumn(job_events::list,L"Level",{L"Warning",L"Information"}),tm=ui::fitColumn(job_events::list,L"Count",{L"999"}),ls=ui::fitColumn(job_events::list,L"Last seen",{L"Wed 30 Nov 23:59",L"Yesterday 23:59"}),wide=cw*18/100,src=cw-lv-tm-ls-wide<ui::d(260)?0:wide; /* a narrow list keeps its width for the event; the details show the source */const int widths[]={std::max(ui::d(120),cw-lv-tm-ls-src),lv,tm,ls,src};for(int c=0;c<5;++c)ListView_SetColumnWidth(job_events::list,c,widths[c]);}
  else if(prefsPage){int top=y; // the report folder comes first
-  y+=18;at(generalLabels[3],40,y,w-80,28);y+=36;{const int choose=std::max(128,ui::fitButton(prefButtons[0])),clear=std::max(128,ui::fitButton(prefButtons[1]));at(folderLabel,40,y+6,180,22);at(folderEdit,230,y,std::max(160,w-270-choose-12),30);at(prefButtons[0],w-40-choose,y,choose,34);y+=48;at(prefButtons[1],w-40-clear,y,clear,36);y+=52;}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
+  y+=18;at(generalLabels[3],40,y,w-80,28);y+=36;{const int choose=std::max(128,ui::fitButton(prefButtons[0])),clear=std::max(128,ui::fitButton(prefButtons[1]));at(folderLabel,40,y+6,180,22);at(folderEdit,230,y,std::max(160,w-270-choose-12),30);at(prefButtons[0],w-40-choose,y,choose,34);y+=48;const int noteWidth=w-80-clear-16,noteHeight=wrappedHeight(folderNote,noteWidth,20,60);at(prefButtons[1],w-40-clear,y,clear,36);at(folderNote,40,y,noteWidth,noteHeight);y+=std::max(52,noteHeight+14);}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
   top=y;y+=18;at(generalLabels[0],40,y,180,28);y+=34;
   at(prefsIcons,40,y,w-80,32);y+=38;at(prefsUpdates,40,y,w-80,32);y+=38;{const int sh=wrappedHeight(generalStatus,w-80,22,40);at(generalStatus,40,y,w-80,sh);y+=sh+10;if(!preferencesReady){at(generalReload,40,y,170,32);y+=42;}}ui::card(window,24,top-scroll,w-48,y-top);y+=14;
   top=y;y+=16;const int sharedHeight=wrappedHeight(sharedHelp,w-80,24,92);
@@ -331,11 +331,11 @@ bool pinnedPrefs(HWND c){return c==prefsFooter||c==generalSave;} /* Reload saved
 void scrollTo(int next){next=std::clamp(next,0,std::max(0,content-viewH));if(next==scroll)return;const int from=scroll;scroll=next;ui::scrollPage(window,from,next,pinnedPrefs);SCROLLINFO si{sizeof(si),SIF_POS};si.nPos=scroll;SetScrollInfo(window,SB_VERT,&si,TRUE);}
 void windowIcon(){const int id=page==LogPage?123:page==SettingsPage?112:101;SendMessageW(window,WM_SETICON,ICON_BIG,(LPARAM)ui::icon(id,32));SendMessageW(window,WM_SETICON,ICON_SMALL,(LPARAM)ui::icon(id,16));} // the taskbar tells the three pages apart
 void setPage(Page p){page=p;windowIcon();ui::composite(window,p!=LogPage);SetPropW(ui::brandControl,L"FixmereIconId",(HANDLE)(INT_PTR)(p==LogPage?123:p==SettingsPage?112:101)); /* About keeps the Fixmere mark; the program's own icon is the Fixmere Logs's */ui::symbolSize(ui::brandControl,40); // the page's own header icon, as on its Home card
- const auto heading=p==LogPage?L"Fixmere Logs":p==SettingsPage?L"Preferences":L"About Fixmere";SetWindowTextW(title,heading);SetWindowTextW(subtitle,p==LogPage?L"Windows errors and warnings from the last 7 days.":p==SettingsPage?L"Where reports are saved, and how Home looks.":L"Version details and third-party notices.");SetWindowTextW(window,(std::wstring(L"Fixmere - ")+heading).c_str());for(int i=0;i<3;++i){if(i==int(p))SetPropW(nav[i],L"FixmerePrimary",(HANDLE)1);else RemovePropW(nav[i],L"FixmerePrimary");InvalidateRect(nav[i],nullptr,FALSE);}
+ const auto heading=p==LogPage?L"Fixmere Logs":p==SettingsPage?L"Preferences":L"About Fixmere";SetWindowTextW(title,heading);SetWindowTextW(subtitle,p==LogPage?L"Windows errors and warnings from the last 7 days.":p==SettingsPage?L"Where reports are saved, and how Home looks.":L"Version details and third-party notices.");SetWindowTextW(window,p==LogPage?L"Fixmere - Logs":p==SettingsPage?L"Fixmere - Preferences":L"Fixmere - About");for(int i=0;i<3;++i){if(i==int(p))SetPropW(nav[i],L"FixmerePrimary",(HANDLE)1);else RemovePropW(nav[i],L"FixmerePrimary");InvalidateRect(nav[i],nullptr,FALSE);}
  ui::choose(job_events::tabs,2,job_events::app?1:0);
- scroll=0;gliding=false;KillTimer(window,18);if(p==LogPage&&!job_events::loaded){job_events::load([](const std::wstring& s){sayFor(EventsView,s);});armPolling();}if(p==SettingsPage){loadMetadata();if(viewMessages[PrefsView].empty())say(L"Save report in Fixmere Latency and Fixmere Monitor, and the activity log, use this folder.");}SetWindowTextW(status,viewMessages[currentView()].c_str());layout();}
+ scroll=0;gliding=false;KillTimer(window,18);if(p==LogPage&&!job_events::loaded){job_events::load([](const std::wstring& s){sayFor(EventsView,s);});armPolling();}if(p==SettingsPage)loadMetadata();SetWindowTextW(status,viewMessages[currentView()].c_str());layout();}
 void fonts(){SendMessageW(sharedHelp,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(pcLabel,WM_SETFONT,WPARAM(ui::section),TRUE);SendMessageW(pcHelp,WM_SETFONT,WPARAM(ui::body),TRUE);for(HWND c:{subtitle,status})SendMessageW(c,WM_SETFONT,WPARAM(c==status?ui::captionFont:ui::body),TRUE);SendMessageW(title,WM_SETFONT,WPARAM(ui::title),TRUE);
- for(HWND c:{folderEdit,aboutText})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(folderLabel,WM_SETFONT,WPARAM(ui::strong),TRUE);SendMessageW(aboutLabel,WM_SETFONT,WPARAM(ui::section),TRUE);
+ for(HWND c:{folderEdit,aboutText})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(folderLabel,WM_SETFONT,WPARAM(ui::strong),TRUE);SendMessageW(folderNote,WM_SETFONT,WPARAM(ui::captionFont),TRUE);SendMessageW(aboutLabel,WM_SETFONT,WPARAM(ui::section),TRUE);
  for(auto c:nav)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);job_events::fonts();
  for(auto c:generalLabels)SendMessageW(c,WM_SETFONT,WPARAM(ui::section),TRUE);for(auto c:generalHelp)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);for(auto c:cleanerFields)SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);for(auto c:{prefsIcons,prefsUpdates,prefsPriority,prefsPrompt})SendMessageW(c,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(generalStatus,WM_SETFONT,WPARAM(ui::captionFont),TRUE);
 }
@@ -351,7 +351,7 @@ void create(HWND w){window=w;ui::init(w);ui::surface(w);title=ui::text(w,L"Fixme
  job_events::create(w);job_events::clipboard=toClipboard;job_events::relayout=[]{if(page==LogPage)layout();};const wchar_t*names[]={L"Fixmere Logs",L"Preferences",L"About"};for(int i=0;i<3;++i){nav[i]=ui::button(w,names[i],NavFirst+i,i==0);SetPropW(nav[i],L"FixmereNav",(HANDLE)1);ShowWindow(nav[i],SW_HIDE);}
  createPreferences(w);
  // The folder is shown read-only and saved as soon as it is chosen or cleared, like every other preference (one save model).
- folderLabel=ui::text(w,L"Report folder",0,ui::strong);folderEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0,0,1,1,w,(HMENU)FolderEdit,nullptr,nullptr);ui::field(folderEdit);
+ folderLabel=ui::text(w,L"Report folder",0,ui::strong);folderNote=ui::text(w,L"The activity log, and tools that save a report without asking where, use this folder.",0,ui::captionFont);ui::secondary(folderNote);folderEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0,0,1,1,w,(HMENU)FolderEdit,nullptr,nullptr);ui::field(folderEdit);
  const wchar_t*prefActions[]={L"Choose folder...",L"Clear folder",L"Third-party notices"};for(int i=0;i<3;++i)prefButtons[i]=ui::button(w,prefActions[i],FolderBrowse+i,i==0);prefButtons[3]=ui::button(w,L"Copy details",CopyDetails);aboutLinks[0]=ui::button(w,L"Project page on GitHub",ProjectPage);aboutLinks[1]=ui::button(w,L"Report a problem",ReportProblem);for(HWND l:aboutLinks)SetPropW(l,L"FixmereLink",(HANDLE)1);
 #if defined(_M_ARM64)
  const wchar_t* architecture=L"64-bit (ARM64)";

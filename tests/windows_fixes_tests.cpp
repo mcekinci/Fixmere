@@ -37,6 +37,7 @@ static void reviewNamesEveryChange(){fresh();fake::services()[L"Spooler"]=2;
  CHECK(has(text,L"Mixed"));CHECK(has(text,L"Set HKLM\\SOFTWARE\\T\\v = 1"));CHECK(has(text,L"Service Spooler: start type Automatic -> Manual"));
  CHECK(has(text,L"Run: ipconfig /flushdns"));CHECK(has(text,L"Can be undone: no"));
  Fix g{9001,L"Reg",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1}}};CHECK(has(review({&g}),L"Can be undone: yes"));
+ Fix pc{9003,L"Pc",L"",{{StepKind::RegistrySet,L"HKLM\\T",L"v",1}}};CHECK(review({&pc}).rfind(L"Applies to this PC",0)==0&&!has(review({&pc}),L"Windows account")&&has(review({&pc,&g}),L"Applies to Windows account")); // a machine setting names no account
  Fix h{9002,L"Opt",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1,L"",1}}};CHECK(!has(review({&h}),L"HKCU\\T")&&has(review({&h},1),L"HKCU\\T"));
  Fix k{9009,L"Del",L"",{{StepKind::Command,L"x",L"",0,L"",2}}};CHECK(has(review({&k},2),L"(cannot be undone)")&&!has(review({&k},1),L"Run: x"));}
 

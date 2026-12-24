@@ -70,7 +70,9 @@ inline bool EnsurePackedComponent(HWND parent,const wchar_t* action) {
  std::wstring command=L"\""+owner.path+L"\" --"+action+L" --runtime \""+root+L"\"";
  STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
  if(!CreateProcessW(owner.path.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi))return false;
- CloseHandle(pi.hThread);if(parent)EnableWindow(parent,FALSE);
- for(;;){DWORD wait=MsgWaitForMultipleObjects(1,&pi.hProcess,FALSE,100,QS_ALLINPUT);if(wait==WAIT_OBJECT_0)break;if(wait==WAIT_FAILED){CloseHandle(pi.hProcess);if(parent)EnableWindow(parent,TRUE);return false;}MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}}
- DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);if(parent)EnableWindow(parent,TRUE);return code==0;
+ owner=secure_launch::Pin(); // the program is running now; the held folders would stop it from replacing its list of verified files
+ CloseHandle(pi.hThread);const bool wasEnabled=parent&&!EnableWindow(parent,FALSE);
+ const auto done=[&](bool ok){CloseHandle(pi.hProcess);if(wasEnabled&&IsWindow(parent))EnableWindow(parent,TRUE);return ok;};
+ for(;;){DWORD wait=MsgWaitForMultipleObjects(1,&pi.hProcess,FALSE,100,QS_ALLINPUT);if(wait==WAIT_OBJECT_0)break;if(wait==WAIT_FAILED)return done(false);MSG msg;while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){if(msg.message==WM_QUIT){PostQuitMessage(int(msg.wParam));return done(false);} /* the program is closing: its own loop must see this, and the helper finishes alone */TranslateMessage(&msg);DispatchMessageW(&msg);}}
+ DWORD code=1;GetExitCodeProcess(pi.hProcess,&code);return done(code==0);
 }

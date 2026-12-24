@@ -137,6 +137,21 @@ int main(){int failures=0;auto check=[&](bool ok,const char* what){if(!ok){std::
  refusedName.clear();SendMessageW(app.apply,BM_CLICK,0,0);
  check(changes()==0&&fixmere_privacy::matches(all[settings],false),"retry finishes the group and clears its pending choice");
  DestroyWindow(w);
+ {// A small window: the page follows the focus and a resize, while Apply and Undo stay in view.
+  app=App{};HWND s=CreateWindowW(cls.lpszClassName,L"",WS_POPUP|WS_VSCROLL,0,0,700,430,nullptr,nullptr,cls.hInstance,nullptr);
+  const HWND page=GetParent(app.toggles.back());
+  const auto at=[](HWND child,HWND in){RECT r{};GetWindowRect(child,&r);MapWindowPoints(nullptr,in,reinterpret_cast<POINT*>(&r),2);return r;};
+  const auto inside=[&](HWND child,HWND in){RECT v{};GetClientRect(in,&v);const RECT r=at(child,in);return r.top>=0&&r.bottom<=v.bottom;};
+  check(GetWindowTextLengthW(app.banner)>0,"the summary has text for screen readers");
+  check(!inside(app.toggles.back(),page),"the last switch starts below the window");
+  SetFocus(app.toggles.back());check(GetFocus()==app.toggles.back()&&inside(app.toggles.back(),page)&&inside(app.details.back(),page),"Tab brings the focused switch and its description into view");
+  check(inside(app.apply,s)&&inside(app.undo,s)&&inside(app.allOff,s),"the action buttons stay visible while the settings scroll");
+  SendMessageW(page,WM_VSCROLL,SB_BOTTOM,0);SetWindowPos(s,nullptr,0,0,700,700,SWP_NOMOVE|SWP_NOZORDER);
+  const LONG settled=at(app.toggles.back(),page).top;SendMessageW(s,WM_SIZE,0,0);
+  check(app.scroll>0&&at(app.toggles.back(),page).top==settled,"after growing the window from the bottom of the page, the controls are where the scroll bar says");
+  SetWindowPos(s,nullptr,0,0,900,1300,SWP_NOMOVE|SWP_NOZORDER);
+  check(app.scroll==0&&inside(app.banner,page)&&inside(app.toggles.back(),page),"a taller window shows the page from its top");
+  DestroyWindow(s);app=App{};}
  reg.clear();
  check(fixmere_privacy::apply({{0,true}},why),"seed the Undo record before lock contention");
  const auto path=fixmere_privacy::journal();

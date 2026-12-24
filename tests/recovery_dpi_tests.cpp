@@ -37,7 +37,7 @@ int main(){INITCOMMONCONTROLSEX common{sizeof(common),ICC_PROGRESS_CLASS};InitCo
   RECT placed{};const bool inside=GetWindowRect(host,&placed)&&placed.left>=work.left&&placed.top>=work.top&&placed.right<=work.right&&placed.bottom<=work.bottom;
   if(!found||!inside)puts("DETAIL: the 200-percent suggested window must fit above the taskbar");
   ok=ok&&found&&inside;
-  SendMessageW(host,WM_DPICHANGED,MAKELONG(96,96),0);
+  RECT place{};GetWindowRect(host,&place);SendMessageW(host,WM_DPICHANGED,MAKELONG(96,96),(LPARAM)&place);
  }
  {wchar_t t[64]{};if(modeLabel)GetWindowTextW(modeLabel,t,64);const bool labelled=modeLabel&&IsWindow(modeLabel)&&!wcscmp(t,L"What is wrong with this Windows?");if(!labelled)puts("DETAIL: the problem label was never created, or the combo height ignored the DPI");ok=ok&&labelled;}
  {ui::taskDialog=probe;answer=IDOK;const bool yes=confirm(host,L"Start this repair?",L"details",L"Start repair");const bool warned=seen.nDefaultButton==IDCANCEL&&seen.hwndParent==host&&seen.pszMainIcon==TD_WARNING_ICON&&!wcscmp(seen.pszWindowTitle,L"Windows Recovery")&&(seen.dwFlags&TDF_ALLOW_DIALOG_CANCELLATION);
@@ -84,12 +84,13 @@ int main(){INITCOMMONCONTROLSEX common{sizeof(common),ICC_PROGRESS_CLASS};InitCo
   const COLORREF plain=pixel(false,false),main=pixel(true,false),chosen=pixel(false,true);const bool paint=plain==ui::white&&main==ui::accent&&chosen==ui::tintAccent()&&chosen!=main&&chosen!=plain&&pixel(true,true)==main;
   HWND busy=progress;wchar_t barClass[64]{};GetClassNameW(busy,barClass,64);const bool owner=!_wcsicmp(barClass,L"STATIC")&&GetDlgCtrlID(busy)==230;bool stock=false;for(HWND c=GetWindow(host,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT)){GetClassNameW(c,barClass,64);if(!_wcsicmp(barClass,PROGRESS_CLASSW))stock=true;}
   busyBar(host,true);const bool shownBar=(GetWindowLongW(busy,GWL_STYLE)&WS_VISIBLE)!=0;const int before=busySweep;SendMessageW(host,WM_TIMER,4,0);const bool swept=busySweep!=before;busyBar(host,false);const bool hidden=!(GetWindowLongW(busy,GWL_STYLE)&WS_VISIBLE);
-  ui::highContrast=true;const bool edges=ui::fieldEdge(false,true)==GetSysColor(COLOR_WINDOWTEXT)&&ui::fieldEdge(false,false)==GetSysColor(COLOR_WINDOWTEXT)&&ui::fieldEdge(true,true)==ui::accent;ui::highContrast=false;const bool softEdges=ui::fieldEdge(false,true)==RGB(190,200,210)&&ui::fieldEdge(false,false)==RGB(221,227,233);
+  ui::highContrast=true;const bool edges=ui::fieldEdge(false,true)==GetSysColor(COLOR_WINDOWTEXT)&&ui::fieldEdge(false,false)==GetSysColor(COLOR_WINDOWTEXT)&&ui::fieldEdge(true,true)==ui::accent;ui::highContrast=false;const bool softEdges=ui::fieldEdge(false,true)==RGB(116,134,153)&&ui::fieldEdge(false,false)==RGB(221,227,233);
   const bool good=edges&&softEdges&&bare&&full&&normal&&contrast&&paint&&owner&&!stock&&shownBar&&swept&&hidden;if(!good)printf("DETAIL: C1 notify=%d%d tokens=%d%d paint=%d (plain %06lx main %06lx chosen %06lx) bar owner=%d stock=%d shown=%d swept=%d hidden=%d\n",bare,full,normal,contrast,paint,plain,main,chosen,owner,stock,shownBar,swept,hidden);ok=ok&&good;}
  // The registry viewer must preserve the owner's ui:: fonts: theme and DPI messages must never delete them.
  {const bool opened=viewer::open(host,L"Z:\\NoSuchFixmereFixture\\Windows",L"Fixture");const HFONT mine=ui::body;HFONT label=modeLabel?reinterpret_cast<HFONT>(SendMessageW(modeLabel,WM_GETFONT,0,0)):nullptr;
-  if(opened){SendMessageW(viewer::win,WM_THEMECHANGED,0,0);SendMessageW(viewer::win,WM_SETTINGCHANGE,0,0);SendMessageW(viewer::win,WM_DPICHANGED,MAKELONG(144,144),0);}
-  if(opened){bool own=true;for(UINT scale:{96,144,192,96}){SendMessageW(viewer::win,WM_DPICHANGED,MAKELONG(scale,scale),0);const HFONT f=reinterpret_cast<HFONT>(SendMessageW(viewer::tree,WM_GETFONT,0,0));LOGFONTW lf{};own=GetObjectW(f,sizeof(lf),&lf)&&lf.lfHeight==-MulDiv(14,scale,96)&&f!=ui::body&&own;
+  RECT spot{};if(opened)GetWindowRect(viewer::win,&spot); /* newer Windows builds drop WM_DPICHANGED without a rectangle */
+  if(opened){SendMessageW(viewer::win,WM_THEMECHANGED,0,0);SendMessageW(viewer::win,WM_SETTINGCHANGE,0,0);SendMessageW(viewer::win,WM_DPICHANGED,MAKELONG(144,144),(LPARAM)&spot);}
+  if(opened){bool own=true;for(UINT scale:{96,144,192,96}){SendMessageW(viewer::win,WM_DPICHANGED,MAKELONG(scale,scale),(LPARAM)&spot);const HFONT f=reinterpret_cast<HFONT>(SendMessageW(viewer::tree,WM_GETFONT,0,0));LOGFONTW lf{};own=GetObjectW(f,sizeof(lf),&lf)&&lf.lfHeight==-MulDiv(14,scale,96)&&f!=ui::body&&own;
     for(UINT message:{WM_THEMECHANGED,WM_SETTINGCHANGE,WM_SYSCOLORCHANGE})SendMessageW(viewer::win,message,0,0);
     own=own&&viewer::dpi==scale&&reinterpret_cast<HFONT>(SendMessageW(viewer::tree,WM_GETFONT,0,0))==f;}
    if(!own)puts("DETAIL: viewer body font must follow its own DPI and survive theme changes");ok=ok&&own;}

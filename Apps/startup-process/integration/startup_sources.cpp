@@ -120,7 +120,7 @@ void fillPublishers(startup_ui::Inventory& data,const startup_registry::Cancel& 
 }
 startup_ui::Inventory read(const Readers& readers,const std::shared_ptr<startup_ui::Operation>& operation,bool keepRegistryAliases){
  auto data=startup_ui::supportedLocations();
- for(auto& source:data.sources)if(source.views==2){source.state=startup_core::State::Unsupported;source.detail=L"This source is unavailable in Fixmere Startup.";}for(std::size_t i=0;i<12;++i)data.sources[i].views=1;data.sources.push_back({16,L"Recovery history",L"Recovery history has not been read. Existing records are preserved.",startup_core::State::Pending,4,0});const auto canceled=[operation]{return operation&&operation->cancelled();};std::uint64_t source=1;std::size_t first32=0;
+ for(auto& source:data.sources)source.views=1;data.sources.push_back({16,L"Recovery history",L"Recovery history has not been read. Existing records are preserved.",startup_core::State::Pending,4,0});const auto canceled=[operation]{return operation&&operation->cancelled();};std::uint64_t source=1;std::size_t first32=0;
  for(auto hive:{startup_core::Hive::User,startup_core::Hive::Machine})for(auto location:{startup_registry::Location::Run,startup_registry::Location::RunOnce})for(auto view:{startup_core::View::Native32,startup_core::View::Native64}){
   if(canceled())return data;
   if(view==startup_core::View::Native32)first32=data.entries.size();

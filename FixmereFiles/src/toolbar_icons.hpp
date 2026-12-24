@@ -2,7 +2,7 @@
 
 // Original vector artwork shared by native GDI and the development preview.
 // Coordinates use a 24-unit grid; no icon fonts, image files or runtime libraries.
-enum class ToolbarIcon { CopyRight,CopyLeft,Split,NewFolder,Rename,Refresh,Favorites,Log,Trees,Transfers,Sizes,Warning,Computer,Copy,Cut,Paste,Delete,Toolkit,Search,Properties,History,Settings,NewTab,Back,Forward,Up,Stacked,Single,Close,Compare,Checksum,Open,OpenWith,Folder,Eject,Compress,Extract,Count };
+enum class ToolbarIcon { CopyRight,CopyLeft,Split,NewFolder,Rename,Refresh,Favorites,Log,Trees,Transfers,Sizes,Warning,Computer,Copy,Cut,Paste,Delete,Toolkit,Search,Properties,History,Settings,NewTab,Back,Forward,Up,Stacked,Single,Close,Compare,Checksum,Open,OpenWith,Folder,Eject,Compress,Extract,Uninstall,Count };
 template<class Canvas> void RenderToolbarIcon(Canvas& c,ToolbarIcon icon) {
     auto path=[&](const auto& points,bool close=false) {
         c.Path(points,static_cast<unsigned>(sizeof(points)/sizeof(points[0])/2),close);
@@ -68,6 +68,7 @@ template<class Canvas> void RenderToolbarIcon(Canvas& c,ToolbarIcon icon) {
     case ToolbarIcon::Settings:c.Line(3,6,21,6);c.Rect(7,3,11,9);c.Line(3,18,21,18);c.Rect(14,15,18,21);break;
     case ToolbarIcon::Toolkit:
         c.Rect(3,7,21,21); c.Rect(8,3,16,7); c.Line(3,13,21,13); c.Rect(10,11,14,16); break;
+    case ToolbarIcon::Uninstall:c.Rect(3,4,21,20);c.Line(3,9,21,9);c.Line(9,12,15,17);c.Line(9,17,15,12);break;
     case ToolbarIcon::Back:{const int a[]={13,5,6,12,13,19};path(a);c.Line(6,12,21,12);break;}
     case ToolbarIcon::Forward:{const int a[]={11,5,18,12,11,19};path(a);c.Line(3,12,18,12);break;}
     case ToolbarIcon::Up:{const int a[]={5,11,12,4,19,11};path(a);c.Line(12,4,12,21);break;}

@@ -20,9 +20,29 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
  SendMessageW(w.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(w.control(FindRun)),BN_CLICKED),0);
  drain(w);
  assert(w.controller().showingSearch()&&w.controller().details().find(L"7 matches")!=std::wstring::npos);
+ {// 640 x 400 has no room for the details: search results take the list's place until Back, and messages keep a line
+  const auto on=[&](Control id){return (GetWindowLongW(w.control(id),GWL_STYLE)&WS_VISIBLE)!=0;};
+  SetWindowPos(w.hwnd(),nullptr,0,0,ui::d(640),ui::d(400),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+  assert(on(Details)&&on(Reveal)&&on(Copy)&&!on(Entries)&&on(Status));
+  wchar_t caption[32]{};GetWindowTextW(w.control(FindRun),caption,32);assert(!wcscmp(caption,L"Back")); // follows the size at once, also while paused
+  RECT box{};GetClientRect(w.control(Details),&box);assert(box.bottom>=ui::d(68));
+  SendMessageW(w.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(w.control(FindRun)),BN_CLICKED),0);
+  assert(!w.controller().showingSearch()&&on(Entries)&&!on(Details)&&IsWindowEnabled(w.control(FindRun)));
+  SendMessageW(w.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(w.control(FindRun)),BN_CLICKED),0);drain(w);
+  assert(w.controller().showingSearch()&&on(Details)&&!on(Entries)); // the same words can be searched again
+ }
  SetWindowTextW(w.control(Filter),L"");
- assert(!w.controller().showingSearch());
- for(int width:{640,1180,1280}){
+ assert(!w.controller().showingSearch()&&(GetWindowLongW(w.control(Entries),GWL_STYLE)&WS_VISIBLE));
+ {// the sorted column carries the arrow; ranked views carry none
+  const auto header=ListView_GetHeader(w.control(Entries));
+  const auto arrow=[&](int column){HDITEMW item{};item.mask=HDI_FORMAT;Header_GetItem(header,column,&item);return item.fmt&(HDF_SORTUP|HDF_SORTDOWN);};
+  const auto press=[&](int column){NMLISTVIEW n{};n.hdr.hwndFrom=w.control(Entries);n.hdr.idFrom=UINT_PTR(GetDlgCtrlID(w.control(Entries)));n.hdr.code=LVN_COLUMNCLICK;n.iSubItem=column;SendMessageW(w.hwnd(),WM_NOTIFY,n.hdr.idFrom,reinterpret_cast<LPARAM>(&n));};
+  assert(arrow(NameColumn)==HDF_SORTUP&&!arrow(PidColumn));
+  press(PidColumn);assert(arrow(PidColumn)==HDF_SORTUP&&!arrow(NameColumn));press(PidColumn);assert(arrow(PidColumn)==HDF_SORTDOWN);
+  SendMessageW(w.control(TabCpu),BM_CLICK,0,0);for(int c=0;c<ColumnCount;++c)assert(!arrow(c));
+  SendMessageW(w.control(TabAll),BM_CLICK,0,0);press(NameColumn);assert(arrow(NameColumn)==HDF_SORTUP);
+ }
+ for(int width:{640,700,1180,1280}){
   SetWindowPos(w.hwnd(),nullptr,0,0,ui::d(width),ui::d(width==640?400:680),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
   const auto list=w.control(Entries);
   RECT viewport{};GetClientRect(list,&viewport);
@@ -30,6 +50,9 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   assert(used<=viewport.right&&!(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL));
   assert(ListView_GetColumnWidth(list,IoColumn)>=ui::d(88));
   assert(viewport.bottom>=ui::d(68));
+  const auto on=[&](Control id){return (GetWindowLongW(w.control(id),GWL_STYLE)&WS_VISIBLE)!=0;};
+  assert(on(Details)==(width!=640)&&on(PaneCombo)==on(Details)&&on(Reveal)==on(Details)&&on(Copy)==on(Details)); // 640 x 400: the list takes the space of the detail view
+  if(!on(Details))continue;
   RECT pane{},reveal{},copy{},detail{};
   GetWindowRect(w.control(PaneCombo),&pane);GetWindowRect(w.control(Reveal),&reveal);
   GetWindowRect(w.control(Copy),&copy);GetWindowRect(w.control(Details),&detail);
@@ -106,10 +129,13 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
    sample.frame.rows[5].image.value=LR"(C:)" LR"(\Users\Fixture User\AppData\Local\Temp\upd31\updater.exe)";
    return sample;
   };
+  bool agree=false;unsigned asked=0;preview.copyInstead=[&](bool noFolder){assert(noFolder);++asked;return agree;};
   Window profile;assert(profile.create(profileHooks,preview));
   for(unsigned i=0;i<100&&profile.attentionCount()<2;++i){profile.refresh();drain(profile);Sleep(5);}
   copied.clear();
   SendMessageW(profile.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(profile.control(SaveReport)),BN_CLICKED),0);
+  assert(asked==1&&copied.empty()); // a refused copy leaves the clipboard alone
+  agree=true;SendMessageW(profile.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(profile.control(SaveReport)),BN_CLICKED),0);
   assert(copied.find(L"Fixture User")==std::wstring::npos&&copied.find(L"%USERPROFILE%")!=std::wstring::npos);
   SendMessageW(profile.hwnd(),WM_CLOSE,0,0);
  }

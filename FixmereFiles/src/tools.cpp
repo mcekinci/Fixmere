@@ -1,6 +1,7 @@
 #include "tools.hpp"
 #include "system_overview.hpp"
 #include "ui_theme.hpp"
+#include "archive_ui.hpp"
 #include "toolbar_icons.hpp"
 #include "name_patterns.hpp"
 #include "computer_location.hpp"
@@ -101,7 +102,7 @@ Job* RepeatCompletedJob(unsigned id) {
 }
 struct ToolRow { ToolRow* next; wchar_t* name; wchar_t* detail; wchar_t* path; wchar_t* other; unsigned id; };
 struct ToolState {
-    HWND window,owner,list,status,header,description,labels[4],root,include,exclude,target,start,stop,open,copy,close,extra,checks[7];
+    HWND window,owner,list,status,header,description,labels[4],root,include,exclude,target,start,stop,open,copy,close,extra,checks[7],browse[2];
     HFONT font,headingFont,boldFont;
     HBRUSH canvasBrush,cardBrush;
     RECT frames[4]; // painted frames of root, include, exclude and target
@@ -240,7 +241,7 @@ static void ProfilesIn(ToolState* s,const wchar_t* users,const wchar_t* installa
         if (!(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) || (data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) ||
             Equal(data.cFileName,L".") || Equal(data.cFileName,L"..") || Equal(data.cFileName,L"Default") || Equal(data.cFileName,L"Default User") || Equal(data.cFileName,L"All Users")) continue;
         auto path=Join(users,data.cFileName);
-        if (path) { AddRow(s,data.cFileName,L"Profile folder candidate",path,installation); Release(path); }
+        if (path) { AddRow(s,data.cFileName,L"Profile found",path,installation); Release(path); }
         else s->limited=true;
     } while (FindNextFileW(find,&data));
     DWORD error=GetLastError();
@@ -260,6 +261,9 @@ static void Profiles(ToolState* s) {
         UINT type=GetDriveTypeW(root); if (type!=DRIVE_FIXED && type!=DRIVE_REMOVABLE) continue;
         auto hive=Join(root,L"Windows\\System32\\config\\SYSTEM"),users=Join(root,L"Users");
         DWORD a=hive ? GetFileAttributesW(hive) : INVALID_FILE_ATTRIBUTES;
+        if (a==INVALID_FILE_ATTRIBUTES) { // the 32-bit edition on 64-bit Windows sees System32 only under this name
+            Release(hive); hive=Join(root,L"Windows\\Sysnative\\config\\SYSTEM"); a=hive ? GetFileAttributesW(hive) : INVALID_FILE_ATTRIBUTES;
+        }
         if (a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_DIRECTORY) && users && Directory(users)) ProfilesIn(s,users,root);
         Release(hive); Release(users);
     }
@@ -627,9 +631,10 @@ static void LayoutTool(ToolState* s) {
     int listTop=78;
     if(s->mode==ToolMode::Search || s->mode==ToolMode::Profiles){
         bool search=s->mode==ToolMode::Search;
-        PlaceTool(s,s->labels[0],L,78+T,76,26);PlaceField(s,0,F,74+T,fw,28);
+        PlaceTool(s,s->labels[0],L,78+T,76,26);const int room=search?fw:fw-96;PlaceField(s,0,F,74+T,room,28);
+        if(!search){PlaceTool(s,s->browse[0],w-R-88,74+T,88,28);PlaceTool(s,s->browse[1],w-R-88,110+T,88,28);}
         if(search){int half=(fw-32)/2;PlaceTool(s,s->labels[1],L,114+T,76,26);PlaceField(s,1,F,110+T,half,28);PlaceTool(s,s->labels[2],F+half+16,114+T,64,26);PlaceField(s,2,F+half+80,110+T,fw-half-80,28);}
-        int y=search?146:110;PlaceTool(s,s->labels[3],L,y+4+T,76,26);PlaceField(s,3,F,y+T,fw,28);
+        int y=search?146:110;PlaceTool(s,s->labels[3],L,y+4+T,76,26);PlaceField(s,3,F,y+T,room,28);
         if(!search)for(unsigned i=0;i<7;++i)PlaceTool(s,s->checks[i],L+static_cast<int>(i)*(w-L-R)/7,148+T,(w-L-R)/7,26);
         listTop=184;
     }else if(s->mode==ToolMode::Compare){PlaceTool(s,s->labels[0],L,78+T,76,26);PlaceField(s,0,F,74+T,fw,28);PlaceTool(s,s->labels[3],L,114+T,76,26);PlaceField(s,3,F,110+T,fw,28);listTop=146;
@@ -733,7 +738,7 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         s->root=Widget(s,L"EDIT",s->scanRoot ? s->scanRoot : L"",WS_TABSTOP|ES_AUTOHSCROLL,10); SendMessageW(s->root,EM_SETLIMITTEXT,PATH_LIMIT-1,0);
         s->include=Widget(s,L"EDIT",L"*",WS_TABSTOP|ES_AUTOHSCROLL,11); s->exclude=Widget(s,L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,12);
         SendMessageW(s->include,EM_SETLIMITTEXT,255,0); SendMessageW(s->exclude,EM_SETLIMITTEXT,255,0);
-        SendMessageW(s->root,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Root folder; leave blank in profile discovery to scan local Windows volumes"));
+        SendMessageW(s->root,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(s->mode==ToolMode::Profiles?L"Leave blank to look on every local drive":L"Full path"));
         SendMessageW(s->include,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Include name patterns, for example *.jpg;*.png"));
         SendMessageW(s->exclude,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Exclude name patterns, for example cache;temp*"));
         s->target=Widget(s,L"EDIT",s->action.destination ? s->action.destination : L"",WS_TABSTOP|ES_AUTOHSCROLL,13); SendMessageW(s->target,EM_SETLIMITTEXT,PATH_LIMIT-1,0); SendMessageW(s->target,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Existing destination folder for reviewed copies"));
@@ -750,6 +755,7 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         if(s->mode==ToolMode::Profiles){columns[0]=L"Profile";columns[1]=L"Status";columns[2]=L"Profile folder";columns[3]=L"Windows volume";}
         for (int i=0;i<4;++i) { LVCOLUMNW c={}; c.mask=LVCF_TEXT|LVCF_WIDTH; c.cx=180; c.pszText=const_cast<wchar_t*>(columns[i]); ListView_InsertColumn(s->list,i,&c); }
         s->status=Widget(s,L"STATIC",s->mode==ToolMode::Profiles ? L"Current account folders use Windows paths. Confirm local paths for other profiles. Choose an existing destination to review the copy." : L"Results are bounded to 5,000 rows / 8 MB. Work is not a filesystem snapshot.",SS_LEFT|SS_NOPREFIX,0);
+        if(s->mode==ToolMode::Profiles)for(int i=0;i<2;++i)s->browse[i]=Widget(s,L"BUTTON",L"Browse...",WS_TABSTOP,105+i);
         s->start=Widget(s,L"BUTTON",s->mode==ToolMode::Delete ? L"Delete permanently..." : s->mode==ToolMode::Profiles?L"Find profiles":compare?L"Compare":s->mode==ToolMode::Checksums?L"Create list":L"Search",WS_TABSTOP,100);
         s->stop=Widget(s,L"BUTTON",L"Stop",WS_TABSTOP,101); EnableWindow(s->stop,FALSE);
         s->open=Widget(s,L"BUTTON",s->mode==ToolMode::History ? L"Jump to source" : L"Open folder",WS_TABSTOP,102);
@@ -767,8 +773,8 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         ShowWindow(s->copy,searchable || profiles || compare || s->mode==ToolMode::History ? SW_SHOW : SW_HIDE);
         if(compare){SendMessageW(s->target,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Folder to compare with"));SetWindowTextW(s->status,L"Copy to right / Copy to left copies what is missing or newer on the other side, through the usual transfer review. Files that differ only in size are listed, not copied.");}
         if(s->mode==ToolMode::History)SetWindowTextW(s->status,historyStatus);
-        HWND formOrder[]={s->labels[0],s->root,s->labels[1],s->include,s->labels[2],s->exclude,s->labels[3],s->target};
-        for(HWND field:formOrder)SetWindowPos(field,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        HWND formOrder[]={s->labels[0],s->root,s->browse[0],s->labels[1],s->include,s->labels[2],s->exclude,s->labels[3],s->target,s->browse[1]};
+        for(HWND field:formOrder)if(field)SetWindowPos(field,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         RefreshToolTheme(s); SelectionActions(s);SetTimer(h,1,100,nullptr); return 0;
     }
     if (message==WM_SYSCOLORCHANGE || message==WM_SETTINGCHANGE || message==WM_THEMECHANGED) {
@@ -794,9 +800,15 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if (message==WM_CONTEXTMENU && reinterpret_cast<HWND>(w)==s->list) {
         auto row=SelectedRow(s); if (!row || row->id==0xffffffffu) return 0;
         POINT point={static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))};
-        if (point.x==-1 && point.y==-1) { RECT r={}; GetWindowRect(s->list,&r); point={r.left+20,r.top+30}; }
+        TPMPARAMS avoid={sizeof(avoid)}; bool keep=false; // Shift+F10 or the Menu key: beside the selected row without covering it, as in the file panes
+        if (point.x==-1 && point.y==-1) {
+            const int at=ListView_GetNextItem(s->list,-1,LVNI_SELECTED); RECT r={};
+            keep=at>=0 && ListView_EnsureVisible(s->list,at,FALSE) && ListView_GetItemRect(s->list,at,&r,LVIR_BOUNDS);
+            if (keep) { MapWindowPoints(s->list,nullptr,reinterpret_cast<POINT*>(&r),2); avoid.rcExclude=r; point={r.left+40,r.bottom}; }
+            else { GetWindowRect(s->list,&r); point={r.left+20,r.top+30}; }
+        }
         HMENU menu=CreatePopupMenu(); AppendMenuW(menu,MF_STRING,1,L"Copy full path as text"); AppendMenuW(menu,MF_STRING,2,L"Windows properties");
-        UINT choice=static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,h,nullptr)); DestroyMenu(menu);
+        UINT choice=static_cast<UINT>(TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON|TPM_VERTICAL,point.x,point.y,h,keep ? &avoid : nullptr)); DestroyMenu(menu);
         if (choice==1) {
             SIZE_T bytes=(Length(row->path)+1)*sizeof(wchar_t); HGLOBAL data=GlobalAlloc(GMEM_MOVEABLE,bytes);
             auto text=data ? static_cast<wchar_t*>(GlobalLock(data)) : nullptr;
@@ -826,6 +838,12 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         else if (id==102) ChooseAction(s,false);
         else if (id==103) ChooseAction(s,true);
         else if (id==104) { if (s->mode==ToolMode::Checksums) { s->verifyList=true; StartWorker(s); } else ChooseAction(s,s->mode==ToolMode::Compare,true); }
+        else if (id==105 || id==106) {
+            HWND edit=id==105 ? s->root : s->target; if (!IsWindowEnabled(edit)) return 0; // a scan is reading it
+            archive_ui::Request request; request.extract=true; request.title=id==105 ? L"Choose a Windows drive or Users folder" : L"Choose where to save the backup";
+            request.target.resize(static_cast<size_t>(GetWindowTextLengthW(edit))+1); request.target.resize(static_cast<size_t>(GetWindowTextW(edit,request.target.data(),static_cast<int>(request.target.size()))));
+            std::wstring path,error; if (archive_ui::pickDestination(h,request,path,error)) SetWindowTextW(edit,path.c_str()); else if (!error.empty()) SetWindowTextW(s->status,error.c_str());
+        }
         else if (id==IDCANCEL) SendMessageW(h,WM_CLOSE,0,0);
         return 0;
     }
@@ -841,7 +859,7 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             if (s->mode==ToolMode::Checksums) lstrcpynW(status,s->summary,420);
             else if (s->mode==ToolMode::Delete) wsprintfW(status,L"%s. %u objects deleted; %u errors. Completed deletions cannot be undone. Remaining selected paths are retained.",result,s->deleted,s->errors);
             else wsprintfW(status,L"%s. %u results; %u errors. %s",result,s->count,s->errors,
-                s->mode==ToolMode::Profiles ? L"No candidates? Choose a Windows or Users root above. Redirected/cloud-only folders require manual review." : s->mode==ToolMode::Shadows ? L"No rows with no errors means no visible snapshots." : s->mode==ToolMode::Compare ? L"Copy to right / Copy to left copies what is missing or newer on the other side." : L"Hover a result for its full path. Start can run another query.");
+                s->mode==ToolMode::Profiles ? L"Profile missing? Choose its Windows drive or Users folder above. Check redirected and cloud-only folders by hand." : s->mode==ToolMode::Shadows ? L"No rows with no errors means no visible snapshots." : s->mode==ToolMode::Compare ? L"Copy to right / Copy to left copies what is missing or newer on the other side." : L"Hover a result for its full path. Start can run another query.");
             SetWindowTextW(s->status,status); if (!s->plain) InvalidateRect(h,nullptr,FALSE); // fields are enabled again
             if (s->mode==ToolMode::Delete && s->confirmed && !s->errors && !s->cancel) PostMessageW(h,WM_CLOSE,0,0); // nothing to review: back to Fixmere Files
         }

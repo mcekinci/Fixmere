@@ -1,0 +1,25 @@
+Fixmere 0.9.9.7
+
+- Windows, lists and labels stay readable at 150% and 200% scaling and in small windows.
+- Drop-downs and empty-list messages are readable in high contrast. Enter presses the focused button.
+- Startup no longer has the Add-ons and devices page.
+- Repair refreshes its results after a fix and says when a change applies to the whole PC.
+- WDIAG keeps its results when a check ends while the close question is open, and shows correct progress after a stop.
+- Disk prefers a drive with enough free space, warns when an image may not fit and reports the real amount of data.
+- Files shows normal paths, sizes and dates in the conflict window. Its 32-bit edition finds user profiles again.
+- PE Builder media made from this PC starts on PCs with Secure Boot that showed error 0xc000000f, and its text is no longer italic.
+- Sensors, Latency, Crash Analyzer and Monitor ask before a report replaces the clipboard.
+- Files has an Uninstaller button. The standalone File Manager includes Fixmere Uninstaller.
+- Tabs and switches move smoothly. The motion is off when Windows animations are off, in high contrast and in Windows PE.
+- Repairing the Fixmere files and preparing tools in the portable edition no longer report a failure after they finish.
+- Clicking anywhere inside a text field's frame puts the cursor in it.
+- Disk checks only the images shown when a search is active, and Enter opens or closes a folder of images.
+- Cleaner says when a location could not be read or files were skipped, instead of reporting a clean result.
+- Privacy keeps Apply and Undo in view while you scroll, and the page follows the keyboard.
+- Monitor shows search results and messages in small windows, and marks the column the list is sorted by.
+- Crash Analyzer, Network, Home and WDIAG say why a copy or a save did not work.
+- Fields, drop-downs and switches have clearer outlines.
+- Arrow keys choose the compression in Disk, ISO or USB in PE Builder and the check in WDIAG. Screen readers read them as one choice.
+- Screen readers say the right name for the disk lists, messages and comment field in Disk.
+- Find now in Monitor also works while the list is being refreshed.
+- The partition map in Disk can be read with the keyboard: Tab reaches it and the arrow keys go through the partitions.

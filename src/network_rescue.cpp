@@ -959,7 +959,7 @@ static void renderPack(){
    const int at=ListView_InsertItem(packList,&item);
    std::wstring status=p.state==network_catalog::PackState::Verified?(p.earlier?L"Verified earlier":L"Verified"):
      p.state==network_catalog::PackState::Damaged?L"Damaged":
-     p.state==network_catalog::PackState::Older?L"Newer available":L"Missing";
+     p.state==network_catalog::PackState::Older?L"Newer available":L"Not downloaded";
    const bool failed=std::any_of(downloadState.failures.begin(),downloadState.failures.end(),[&](const auto& f){return f.id==p.row.id;});
    if(p.state!=network_catalog::PackState::Verified&&(failed||p.row.id==downloadState.current.id)){
     if(failed||downloadState.stopped)status+=L" · Download failed";
@@ -1061,14 +1061,16 @@ static void copyHardware(HWND w){
  std::wstring text;
  for(const auto& id:inventory.devices[rows[size_t(selection)].device].hardware)text+=id+L"\r\n";
  const auto bytes=(text.size()+1)*sizeof(wchar_t);
- HGLOBAL data=GlobalAlloc(GMEM_MOVEABLE,bytes);
- if(!data)return;
- auto target=GlobalLock(data);
- if(!target){GlobalFree(data);return;}
- memcpy(target,text.c_str(),bytes);GlobalUnlock(data);
- if(!OpenClipboard(w)){GlobalFree(data);return;}
- if(!EmptyClipboard()||!SetClipboardData(CF_UNICODETEXT,data))GlobalFree(data);
- CloseClipboard();
+ bool copied=false;
+ if(HGLOBAL data=GlobalAlloc(GMEM_MOVEABLE,bytes)){
+  if(auto target=GlobalLock(data)){
+   memcpy(target,text.c_str(),bytes);GlobalUnlock(data);
+   if(OpenClipboard(w)){copied=EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,data);CloseClipboard();}
+  }
+  if(!copied)GlobalFree(data);
+ }
+ SetWindowTextW(noticeLabel,copied?L"Hardware IDs copied.":L"The hardware IDs could not be copied; another program may be using the clipboard. Try Copy again.");
+ InvalidateRect(noticeLabel,nullptr,FALSE);
 }
 static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT painted=0;ui::paintSurface(w,msg,painted))return painted;switch(msg){
  case WM_CREATE:{ui::init(w);ui::surface(w);networkTitle=ui::text(w,L"Fixmere Network",1,ui::title);networkSubtitle=ui::text(w,L"Inspect adapter problems and restore drivers from Windows or offline packages.",2);ui::secondary(networkSubtitle);SetPropW(networkTitle,L"FixmereCanvas",(HANDLE)1);SetPropW(networkSubtitle,L"FixmereCanvas",(HANDLE)1);
@@ -1746,7 +1748,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){linkedDriver=t
   else tell(nullptr,TD_INFORMATION_ICON,L"Shared driver pack removed",root.wstring());
   return removed?0:1;
  }
- if(cli){const auto result=scanForReport();auto r=report(result);DWORD n=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),r.data(),(DWORD)r.size(),&n,nullptr);return scanExit(result);}if(!nativeBinary()&&!previewBuild){tell(nullptr,TD_INFORMATION_ICON,L"Open the native Fixmere Network build",L"Use the build made for this computer. ARM64 support requires a separately built ARM64 binary and native ARM64 drivers.");return 2;}ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);WNDCLASSW c{};c.lpfnWndProc=wnd;c.hInstance=instance;c.lpszClassName=L"FixmereNetwork";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,previewBuild?L"Fixmere - Network (preview, fixture data)":L"Fixmere - Network",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,660,nullptr,nullptr,instance,nullptr);if(w){ui::initialSize(w,900,710);if(!buildPack)SendMessageW(w,WM_COMMAND,100,0);} // DPI-scaled, like the other suite tools; the first scan is under way (banner and progress card set) before the first paint
+ if(cli){const auto result=scanForReport();auto r=report(result);DWORD n=0;WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),r.data(),(DWORD)r.size(),&n,nullptr);return scanExit(result);}if(!nativeBinary()&&!previewBuild){if(nativeArch()==L"X64"){tell(nullptr,TD_INFORMATION_ICON,L"Open the 64-bit Fixmere Network",L"This is the 32-bit edition and this PC runs 64-bit (x64) Windows. Open Fixmere Network from Fixmere Home, or FixmereNetwork.exe in the X64 folder beside this X86 folder.");return 2;}tell(nullptr,TD_INFORMATION_ICON,L"Open the native Fixmere Network build",L"Use the build made for this computer. ARM64 support requires a separately built ARM64 binary and native ARM64 drivers.");return 2;}ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);WNDCLASSW c{};c.lpfnWndProc=wnd;c.hInstance=instance;c.lpszClassName=L"FixmereNetwork";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,previewBuild?L"Fixmere - Network (preview, fixture data)":L"Fixmere - Network",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,900,660,nullptr,nullptr,instance,nullptr);if(w){ui::initialSize(w,900,710);if(!buildPack)SendMessageW(w,WM_COMMAND,100,0);} // DPI-scaled, like the other suite tools; the first scan is under way (banner and progress card set) before the first paint
  ShowWindow(w,show);
  if(w&&reviewShared&&IsUserAnAdmin()&&confirmShared(w,network_catalog::sharedRoot(),selected.size()))
   startCatalog(w,selected,nullptr,network_catalog::Where::Shared);

@@ -14,7 +14,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
  try{
   int count=0;auto argv=CommandLineToArgvW(GetCommandLineW(),&count);if(!argv)return ERROR_NOT_ENOUGH_MEMORY;
   std::vector<std::wstring> args;try{for(int i=1;i<count;++i)args.emplace_back(argv[i]);}catch(...){LocalFree(argv);throw;}LocalFree(argv);
-  startup_app::Options options;if(!startup_app::options(args,options)){MessageBoxW(nullptr,L"Use --page startup, addons or undo; --preview uses synthetic data only.",L"Fixmere",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
+  startup_app::Options options;if(!startup_app::options(args,options)){MessageBoxW(nullptr,L"Use --page startup or undo; --preview uses synthetic data only.",L"Fixmere",MB_OK|MB_ICONERROR);return ERROR_INVALID_PARAMETER;}
 #ifdef STARTUP_FORCE_PREVIEW
   options.preview=true;
 #endif

@@ -80,7 +80,7 @@ inline void draw(HDC dc,RECT area,const Card& c,const Style& in){
  const auto bar=[&](const Box& b,int permille,COLORREF fill){RECT r=rect(b);const int radius=std::max(1,int(r.bottom-r.top)/2);round(r,radius,s.track,s.highContrast?GetSysColor(COLOR_WINDOWTEXT):CLR_NONE);
   if(permille>0){RECT f=r;f.right=f.left+std::max<LONG>(2*radius,MulDiv(r.right-r.left,std::min(permille,1000),1000));round(f,radius,s.highContrast?GetSysColor(COLOR_HIGHLIGHT):fill,CLR_NONE);}};
  if(c.indeterminate)sweepBar(dc,rect(g.bar),c.sweep,s,strongColor);
- else bar(g.bar,c.permille,strongColor);if(c.itemPermille>=0)bar(g.item,c.itemPermille,s.highContrast?strongColor:RGB(122,160,196));
+ else bar(g.bar,c.permille,strongColor);if(c.itemPermille>=0)bar(g.item,c.itemPermille,s.highContrast?strongColor:RGB(80,124,164));
  if(!c.steps.empty()){RECT row=rect(g.steps);auto old=SelectObject(dc,s.caption);LONG x=row.left;const size_t n=c.steps.size();
   std::vector<std::wstring> labels;std::vector<LONG> widths;for(auto& t:c.steps){labels.push_back(t.name+(t.note.empty()?L"":L" \u00b7 "+t.note));SIZE size{};GetTextExtentPoint32W(dc,labels.back().c_str(),int(labels.back().size()),&size);widths.push_back(size.cx+px(30));}
   const auto moreWidth=[&](size_t hidden){const auto t=L"+"+std::to_wstring(hidden);SIZE size{};GetTextExtentPoint32W(dc,t.c_str(),int(t.size()),&size);return size.cx;};

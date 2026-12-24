@@ -82,7 +82,7 @@ void syncDisplay(){const bool active=app.revert.active();std::vector<DEVMODEW> m
  if(active||app.preset>=0)displayOpen=true; // a change waiting for Keep, or one Home pointed at, is always in view
  if(!displayOpen){for(HWND c:app.presets)ShowWindow(c,SW_HIDE);ShowWindow(app.monitor,SW_HIDE);}
  ShowWindow(app.displayTitle,displayOpen?SW_SHOWNA:SW_HIDE);layout();} // while a change is pending the countdown text takes the dropdown's place
-void setBanner(int tone,const std::wstring&text){app.bannerTone=tone;app.bannerText=text;if(app.banner)InvalidateRect(app.banner,nullptr,FALSE);}
+void setBanner(int tone,const std::wstring&text){app.bannerTone=tone;app.bannerText=text;if(app.banner){SetWindowTextW(app.banner,text.c_str());InvalidateRect(app.banner,nullptr,FALSE);}} // the text is for screen readers
 std::vector<unsigned> problemIds(){std::vector<unsigned> v;for(auto*f:app.all){auto it=app.health.find(f->id);if(it!=app.health.end()&&it->second.health==fixes::Health::Problem)v.push_back(f->id);}return v;}
 const Fix* selectedFix(){const int r=ListView_GetNextItem(app.list,-1,LVNI_SELECTED);return r>=0&&size_t(r)<app.rows.size()?app.rows[size_t(r)]:nullptr;}
 // The right panel shows the selected fix until a review or a run owns it; a tick change gives it back.
@@ -373,7 +373,7 @@ DWORD WINAPI reviewer(void*p){std::unique_ptr<ReviewJob> j(static_cast<ReviewJob
  if(cancelChecks){delete r;--counters;return 0;}
  std::vector<const Fix*> chosen;for(auto&f:j->plan)chosen.push_back(&f);
  r->text=fixes::review(chosen,j->options);
- for(auto&n:j->idle)r->text+=n+L"\r\n  Nothing to change. Tick one of the options under the list to include it.\r\n\r\n";
+ for(auto&n:j->idle)r->text+=n+L"\r\n  Nothing to change. Turn on one of the options under the list to include it.\r\n\r\n";
  for(auto&n:j->merged)r->text+=n+L"\r\n";
  std::wstring restart;for(auto&f:j->plan)if(f.restartNeeded&&!f.steps.empty())restart+=(restart.empty()?L"":L", ")+std::wstring(f.name);
  if(!restart.empty())r->text+=L"Restart needed after: "+restart+L"\r\n";
@@ -546,10 +546,20 @@ void offerWindowsMedia(){
  if(ask(L"Use Windows media?",L"DISM could not download repair files. Mount a Windows ISO or insert a Windows USB stick of the same version, then choose Use media. Fixmere Repair finds the matching image on it.",L"",{kUseMedia,L"Use media"},L"Not now")!=kUseMedia||app.running)return;
  const auto&all=fixes::catalog();const auto f=std::find_if(all.begin(),all.end(),[](const Fix&x){return x.id==fixes::kSystemFileRepair;});if(f==all.end())return;
  fixes::repair::useMedia=true;app.plan={*f};app.outcomes.clear();newRun();startOperation();}
+// After Apply or Undo: read again what the finished steps changed, so no row still asks for a fix that was made. Registry
+// and service settings only, which read at once; the other checks wait for the next Check this PC.
+void recheckSettings(){if(!app.checked)return;size_t problems=0,warnings=0,incomplete=0;bool changed=false;app.nOk=0;
+ for(auto*f:app.all){auto it=app.health.find(f->id);if(it==app.health.end())continue;
+  if(!f->steps.empty()&&!fixes::scanned(f->id)&&std::all_of(f->steps.begin(),f->steps.end(),[](const fixes::Step&s){using K=fixes::StepKind;return s.kind==K::RegistrySet||s.kind==K::RegistryDelete||s.kind==K::ServiceStartType;})){auto now=fixes::checkFix(*f);changed|=now.health!=it->second.health;it->second=std::move(now);}
+  const auto h=it->second.health;problems+=h==fixes::Health::Problem;warnings+=h==fixes::Health::Warning;app.nOk+=h==fixes::Health::Healthy;incomplete+=it->second.why.rfind(L"Could not check",0)==0;}
+ if(!changed)return;
+ app.nProblem=problems;app.nWarn=warnings;fillList();
+ setBanner(problems?3:(warnings||incomplete)?2:1,problems?std::to_wstring(problems)+(problems==1?L" problem found on this PC.":L" problems found on this PC."):warnings?L"No problems found. "+std::to_wstring(warnings)+(warnings==1?L" item is":L" items are")+L" worth a look (marked below).":std::wstring(incomplete?L"Some checks could not be completed.":L"No problems found on this PC."));
+ updateOverview();}
 void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.thread,5000);CloseHandle(app.thread);app.thread=nullptr;}app.running=false;
  if(app.undoTotal){
   const bool earlier=app.undoingEarlier;app.undoingEarlier=false;app.earlier.clear();app.earlierRun.reset();
-  app.undoTotal=0;ShowWindow(app.card,SW_HIDE);refreshPane();recount();sync();syncDisplay();
+  app.undoTotal=0;ShowWindow(app.card,SW_HIDE);recheckSettings();refreshPane();recount();sync();syncDisplay();
   if(app.undoRestart){
    app.health.erase(fixes::kCrashDumpFix);fillList();
    setBanner(2,L"Crash dump settings changed. Restart Windows and check again.");
@@ -573,6 +583,7 @@ void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.threa
    for(auto&o:app.lost)app.outcomes.push_back(o);app.lost.clear();
    auto at=[](const fixes::Outcome&o){size_t i=0;while(i<app.plan.size()&&app.plan[i].id!=o.id)++i;return i;};
    std::stable_sort(app.outcomes.begin(),app.outcomes.end(),[&](const fixes::Outcome&a,const fixes::Outcome&b){return at(a)<at(b);});}}
+ recheckSettings();
  std::wstring t;bool failed=false,restart=false;for(size_t i=0;i<app.outcomes.size();++i){auto&o=app.outcomes[i];const std::wstring name=app.plan[i].name;
   if(o.incomplete){failed=true;t+=name+L": "+fixes::resultText(app.plan[i],o)+L"\r\n";}
   else if(o.ok&&o.id==fixes::kCrashDumpFix){
@@ -904,7 +915,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   app.overview=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_TABSTOP|WS_VSCROLL|SS_NOTIFY,
    0,0,1,1,w,(HMENU)(INT_PTR)idOverview,nullptr,nullptr);
   SetWindowSubclass(app.overview,overviewProc,1,0);ui::modern(app.overview);
-  app.banner=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)idBanner,nullptr,nullptr);app.bannerTone=0;app.bannerText=L"Tick the fixes you want, then choose Review.";
+  app.banner=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)idBanner,nullptr,nullptr);setBanner(0,L"Tick the fixes you want, then choose Review.");
   app.review=ui::button(w,L"Review changes",idReview);app.run=ui::button(w,L"Run",idRun,true);app.undo=ui::glyphButton(w,L"Undo all",idUndo,0xE7A7);app.history=ui::glyphButton(w,L"History",idHistory,0xE81C);
   app.undoStore=opts.preview?fixmere_repair_undo::Store{}:fixmere_repair_undo::Store::open();app.undoStore.prune();
   app.displayTitle=ui::text(w,L"Display",idDisplay,ui::section);displayOpen=false;displayMore=ui::glyphButton(w,L"Screen resolution",idDisplayMore,0xE7F4);app.countdown=ui::text(w,L"",idCountdown,ui::strong);

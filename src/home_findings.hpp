@@ -141,7 +141,7 @@ inline void drawRow(DRAWITEMSTRUCT* item,const job_findings::Finding& f){
  auto old=SelectObject(dc,ui::strong);SetTextColor(dc,ui::ink);
  const bool twoLines=r.bottom-r.top>=ui::d(54);
  const int timeW=ui::d(120),titleBottom=twoLines?r.top+ui::d(23):r.bottom;
- RECT tool{r.left+ui::d(20),r.top,twoLines?r.right-timeW-ui::d(16):r.left+ui::d(130),titleBottom};DrawTextW(dc,f.tool.c_str(),-1,&tool,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
+ RECT tool{r.left+ui::d(20),r.top,twoLines?r.right-timeW-ui::d(16):r.left+ui::d(184),titleBottom}; /* fits "Fixmere Crash Analyzer" */DrawTextW(dc,f.tool.c_str(),-1,&tool,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
  RECT when{r.right-ui::d(8)-timeW,r.top,r.right-ui::d(8),titleBottom};SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::muted);
  const auto time=job_findings::when(f.timeMs);DrawTextW(dc,time.c_str(),-1,&when,DT_RIGHT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
  RECT text=twoLines?RECT{tool.left,titleBottom,r.right-ui::d(12),r.bottom-ui::d(3)}:
@@ -207,13 +207,14 @@ struct Host {
 inline void reload(Board& b,const Host& host){++changes;collect(b);host.changed();}
 // Home's status worker read its board before a job change on the UI thread: keep the newer one.
 inline void arrived(Board& incoming,const Board& shown){if(incoming.generation!=changes)incoming=shown;}
+inline std::wstring menuText(std::wstring s){for(size_t i=0;(i=s.find(L'&',i))!=s.npos;i+=2)s.insert(i,1,L'&');return s;} // a menu shows "&&" as "&"
 inline void pickJob(Board& b,const Host& host){
  RECT r{};GetWindowRect(c.job,&r);
  HMENU menu=CreatePopupMenu();
  AppendMenuW(menu,MF_STRING,1,L"New job...");
  if(!b.jobs.empty())AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
  for(size_t i=0;i<b.jobs.size();++i)
-  AppendMenuW(menu,MF_STRING|(b.jobs[i].id==b.job?MF_CHECKED:0),UINT(100+i),job_findings::jobName(b.jobs[i]).c_str());
+  AppendMenuW(menu,MF_STRING|(b.jobs[i].id==b.job?MF_CHECKED:0),UINT(100+i),menuText(job_findings::jobName(b.jobs[i])).c_str());
  AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
  AppendMenuW(menu,MF_STRING|(b.job==job_findings::unassigned?MF_CHECKED:0),2,L"No job");
  const UINT pick=UINT(TrackPopupMenu(menu,TPM_LEFTALIGN|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,r.left,r.bottom+ui::d(4),0,host.window,nullptr));
@@ -248,7 +249,7 @@ inline void saveReport(const Board& b,const Host& host){
  wchar_t path[32768]{};wcscpy_s(path,job_findings::reportFileName(job_findings::detail::nowMs()).c_str());
  OPENFILENAMEW o{sizeof(o)};o.hwndOwner=host.window;o.lpstrFile=path;o.nMaxFile=32768;o.lpstrFilter=L"Text report (*.txt)\0*.txt\0\0";o.lpstrDefExt=L"txt";
  o.Flags=OFN_EXPLORER|OFN_PATHMUSTEXIST|OFN_OVERWRITEPROMPT|OFN_NOCHANGEDIR;
- if(!GetSaveFileNameW(&o))return;
+ if(!GetSaveFileNameW(&o)){if(CommDlgExtendedError())host.say(L"The Save window could not open, so no report was saved. Try again, or use Copy report.");return;}
  if(atomic_text_save::save(path,text))host.say(L"Job report saved.");
  else host.say(L"The job report could not be saved (Windows error "+std::to_wstring(GetLastError())+L"). Choose another folder or drive.");
 }

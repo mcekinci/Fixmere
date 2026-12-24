@@ -238,7 +238,7 @@ void Populate(){
  if(inventoryRun || productionRun)return;
  try{auto pending=std::make_shared<InventoryRun>();
   std::thread([pending]{try{Collect(pending->rows);pending->description=Computer()+L"  /  "+RegistryText(L"HARDWARE\\DESCRIPTION\\System\\BIOS",L"SystemProductName");}catch(...){pending->error=L"Inventory could not be refreshed. Previous results have been retained.";}pending->ready.store(true);}).detach();
-  inventoryRun=pending;EnableWindow(refresh,FALSE);EnableWindow(copy,!sections.empty());SetWindowTextW(subtitle,L"Collecting hardware details... Previous results remain available.");SetTimer(window,7,100,nullptr);
+  inventoryRun=pending;EnableWindow(refresh,FALSE);EnableWindow(copy,!sections.empty());SetWindowTextW(subtitle,L"Collecting hardware details... Previous results remain available.");if(!SetTimer(window,7,100,nullptr)){inventoryRun.reset();EnableWindow(refresh,TRUE);SetWindowTextW(subtitle,L"The inventory could not start. Try Refresh again.");}
  }catch(...){SetWindowTextW(subtitle,L"The inventory worker could not start. Try Refresh again.");}
 }
 void CopyReport(){
@@ -296,7 +296,7 @@ void SaveProductionReport(){
  std::wstring header;bool includeName=false,includeSerial=false;if(!AskHeader(header,includeName,includeSerial))return;const auto name=production::fileName(header);if(name.empty()){SetWindowTextW(subtitle,L"The header needs a letter or digit; it also names the file.");return;}
  try{auto pending=std::make_shared<ProductionRun>();pending->name=name;
   std::thread([pending,title=includeName?header:std::wstring(),includeSerial]{try{auto facts=production::live::collect();if(!includeSerial)facts.serial.clear();pending->text=production::ascii(production::format(title,facts));}catch(...){pending->error=L"The production report could not be collected. Try Production Report again.";}pending->ready.store(true);}).detach();
-  productionRun=pending;EnableWindow(productionButton,FALSE);EnableWindow(refresh,FALSE);SetWindowTextW(subtitle,L"Building production report in the background... Close this window to cancel saving.");SetTimer(window,8,100,nullptr);
+  productionRun=pending;EnableWindow(productionButton,FALSE);EnableWindow(refresh,FALSE);SetWindowTextW(subtitle,L"Building production report in the background... Close this window to cancel saving.");if(!SetTimer(window,8,100,nullptr)){productionRun.reset();EnableWindow(productionButton,TRUE);EnableWindow(refresh,!inventoryRun);SetWindowTextW(subtitle,L"The production report could not start. Try Production Report again.");}
  }catch(...){SetWindowTextW(subtitle,L"The production report worker could not start. Try Production Report again.");}
 }
 void SelectTab(int index){

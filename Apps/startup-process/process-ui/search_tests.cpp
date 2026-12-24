@@ -56,5 +56,11 @@ int main(){
     assert(controller.details().find(L"Secret File")!=std::wstring::npos);
     controller.clearSearch();
     assert(!controller.showingSearch());
+    assert(controller.refresh()&&controller.busy()&&controller.canSearch());
+    assert(controller.find(SearchScope::Handles,L"secret"));drain();
+    assert(controller.showingSearch());
+    controller.clearSearch();
+    assert(controller.refresh()&&controller.find(SearchScope::Handles,L"secret"));controller.clearSearch();drain();
+    assert(!controller.showingSearch());
     std::cout<<"PASS Processes Find: scope, case, identity, bounds, cancellation and sensitive result masking\n";
 }

@@ -8,6 +8,7 @@
 #define NOMINMAX
 #include "fixmere_sensors_sources.hpp"
 #include "native_ui.hpp"
+#include "grouped_list.hpp"
 #include "portable_settings.hpp"
 #include "fixmere_local.hpp"
 #include "tool_links.hpp"
@@ -132,6 +133,12 @@ void storageSample(int i){
 }
 #endif
 // ---- list model ----
+const wchar_t* emptyListText(){
+ if(app.board.rows().empty())return L"Reading sensors…";
+ static constexpr const wchar_t* texts[]={L"No processor sensors could be read.",L"No graphics sensors could be read.",L"No drive sensors could be read.",
+  L"No battery was found.",L"No other sensors could be read.",L"Nothing has happened in this session yet."};
+ return app.temperaturesOnly&&app.device<5?L"No temperatures here. Turn off the temperatures filter to see other sensors.":texts[app.device];
+}
 void rebuildView(){
  std::vector<Row> v;
  static constexpr const wchar_t* prefixes[]={L"CPU",L"GPU",L"Drive",L"Battery"};
@@ -140,7 +147,7 @@ void rebuildView(){
  else v=viewRows(app.board,[](const std::wstring& group){
   const auto matches=[&](int device){return group.rfind(prefixes[device],0)==0;};
   return app.device<4?matches(app.device):!(matches(0)||matches(1)||matches(2)||matches(3));},app.temperaturesOnly,app.coresOpen,app.folded);
- const bool grew=v.size()!=app.view.size();app.view=std::move(v);
+ const bool grew=v.size()!=app.view.size();app.view=std::move(v);if(app.view.empty())grouped::refreshEmpty(app.list);
  if(grew)ListView_SetItemCountEx(app.list,static_cast<int>(app.view.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
  InvalidateRect(app.list,nullptr,FALSE);
 }
@@ -464,7 +471,7 @@ void refreshChips(){
   }
   if(ui::highContrast&&!label.empty())label+=L"  \x00D7";
   setLabel(app.chips[i],label);
-  const bool want=!label.empty();if(want!=(IsWindowVisible(app.chips[i])!=FALSE))ShowWindow(app.chips[i],want?SW_SHOWNA:SW_HIDE);
+  const bool want=!label.empty()&&(GetWindowLongPtrW(app.timeline,GWL_STYLE)&WS_VISIBLE); /* no chips without the timeline */if(want!=(IsWindowVisible(app.chips[i])!=FALSE))ShowWindow(app.chips[i],want?SW_SHOWNA:SW_HIDE);
   InvalidateRect(app.chips[i],nullptr,FALSE);
  }
 }
@@ -537,12 +544,13 @@ LRESULT CALLBACK timelineProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR
 void drawBanner(HDC dc,RECT area){
  const auto& rows=app.board.rows();const int worst=app.board.worst();const Series* top=nullptr;
  for(const auto& s:rows)if(s.level()==worst&&worst>=2&&(!top||s.last>top->last))top=&s;
- std::wstring headline=rows.empty()?L"Reading sensors…":top?top->group+L": "+top->name+L" at "+format(top->kind,top->last)+(top&&top->limit.low?(worst==3?L", below its limit":L", getting low"):worst==3?L", over its limit":L", running high"):L"All readings are within their limits";
+ std::wstring headline=rows.empty()?L"Reading sensors…":top?top->group+L": "+top->name+L" at "+format(top->kind,top->last)+(top&&top->limit.low?(worst==3?L", below its limit":L", getting low"):worst==3?L", over its limit":L", running high"):app.board.hottest(L"CPU")?L"All readings are within their limits":L"Readings are within their limits; processor temperature not read";
  std::wstring rest;
  if(!app.pawnReady&&!app.missing.empty())rest=app.missing.front()+(canInstallPawn()?L". Install PawnIO to add it.":L".");
  if(top&&top->name==L"Battery health")headline=L"Battery health "+format(top->kind,top->last)+L" of design capacity";
  if(app.paused)headline=L"Paused \x00b7 "+headline;
- ui::banner(dc,area,rows.empty()?0:worst>=2?worst:1,headline,ui::ground,ui::d(30));
+ ui::banner(dc,area,rows.empty()||(worst<2&&!app.board.hottest(L"CPU"))?0:worst>=2?worst:1,headline,ui::ground,ui::d(30));
+ setLabel(app.banner,rest.empty()?headline:headline+L". "+rest); // for screen readers: the headline changes with the readings
  words(dc,rest,RECT{area.left+ui::d(50),area.top+ui::d(28),area.right-ui::d(12),area.bottom-ui::d(6)},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
 }
 
@@ -614,7 +622,7 @@ void saveReport(){
  const auto folder=bench_log::lastFolder();std::wstring outcome;
  if(!folder.empty()&&bench_log::plainFolder(folder)){const auto path=folder+(folder.back()==L'\\'?L"":L"\\")+L"Fixmere Sensors-report-"+stampName()+L".txt";
   if(atomic_text_save::save(path,L"\xFEFF"+text,atomic_text_save::Mode::CreateOnly)){if(!app.preview)bench_log::append(folder,{bench_log::now(),L"Fixmere Sensors",L"Report",path,L"",L"",std::to_wstring(app.board.worst()>=3?1:0)+L" over the limit"});outcome=L"Report saved to "+path;}}
- if(outcome.empty())outcome=copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
+ if(outcome.empty())outcome=!ui::offerCopy(app.window,L"Fixmere Sensors",folder.empty())?L"Report not saved":copyText(text)?L"Report copied to the clipboard":L"Could not save or copy the report";
  say(outcome);status();
 }
 
@@ -654,16 +662,18 @@ void pawnDone(){
 // ---- window ----
 void layout(){
  RECT c{};GetClientRect(app.window,&c);const int w=MulDiv(c.right,96,static_cast<int>(ui::dpi)),h=MulDiv(c.bottom,96,static_cast<int>(ui::dpi)),pad=16,gap=8;
- ui::place(ui::brandControl,16,11,28,28);ui::place(app.heading,52,10,110,30);ui::place(app.pause,w-pad-100,10,100,30);ui::place(app.reset,w-pad-100-gap-100,10,100,30);
+ ui::place(ui::brandControl,16,11,28,28);const int titleWidth=ui::labelWidth(app.heading),subtitleX=52+titleWidth+14;ui::place(app.heading,52,10,titleWidth,30);ui::place(app.pause,w-pad-100,10,100,30);ui::place(app.reset,w-pad-100-gap-100,10,100,30);
  ui::place(app.graphMenu,w-pad-416,10,200,30);
  const int subtitleRight=w-pad-416-12;SIZE need{};{HDC dc=GetDC(app.subtitle);auto old=SelectObject(dc,reinterpret_cast<HFONT>(SendMessageW(app.subtitle,WM_GETFONT,0,0)));GetTextExtentPoint32W(dc,Subtitle,static_cast<int>(wcslen(Subtitle)),&need);SelectObject(dc,old);ReleaseDC(app.subtitle,dc);}
- ShowWindow(app.subtitle,ui::d(subtitleRight-170)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,170,10,std::max(1,subtitleRight-170),30);
+ ShowWindow(app.subtitle,ui::d(subtitleRight-subtitleX)>=need.cx?SW_SHOWNA:SW_HIDE);ui::place(app.subtitle,subtitleX,10,std::max(1,subtitleRight-subtitleX),30);
  const bool pawn=IsWindowVisible(app.pawn)!=FALSE;
  ui::place(app.summary,pad,48,w-2*pad,89);ui::place(app.banner,pad,143,w-2*pad-(pawn?150+gap:0),49);if(pawn)ui::place(app.pawn,w-pad-150,151,150,32);
- const int bar=h-58,top=355,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.log,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
+ const int bar=h-58,bottom=bar-10;
+ const bool charted=bottom-355>=150; /* a short window (200% on a small screen) gives the timeline's place to the sensor rows */const int top=charted?355:200;for(HWND part:{app.listTitle,app.timeline})ShowWindow(part,charted?SW_SHOWNA:SW_HIDE);
+ ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.log,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
  ui::place(app.logInterval,pad+239,h-45,70,140);
- ui::place(app.status,pad+321,h-47,std::max(1,w-pad-100-(pad+321)),40);
- ui::clearCards(app.window);ui::card(app.window,pad,200,w-2*pad,145);ui::card(app.window,pad,top,w-2*pad,bottom-top);
+ ui::place(app.status,pad+321,h-49,std::max(1,w-pad-100-(pad+321)),40);
+ ui::clearCards(app.window);if(charted)ui::card(app.window,pad,200,w-2*pad,145);ui::card(app.window,pad,top,w-2*pad,bottom-top);
  ui::place(app.listTitle,pad+13,207,160,26);
  {const int room=w-pad*2-183,each=std::min(320,(room-2*gap)/static_cast<int>(TimelineSeries));for(std::size_t i=0;i<app.chips.size();++i)ui::place(app.chips[i],pad+170+static_cast<int>(i)*(each+gap),205,each,30);}
  ui::place(app.timeline,pad+8,239,w-2*pad-16,99);
@@ -745,7 +755,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    setPaused(true);
   }
 #endif
-  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);
+  app.status=ui::text(w,L"",idStatus,ui::captionFont,SS_LEFT|SS_NOPREFIX);ui::secondary(app.status);ui::centred(app.status);
   app.pawnFolder=findPawnFolder();app.wantPawn=!app.preview&&(!app.reduced||pawnio::shipped(app.pawnFolder))&&pawnio::present();app.since=GetTickCount64();
 #ifdef FIXMERE_SENSORS_PREVIEW
   if(!app.csvPreview&&!app.storagePreview)
@@ -767,6 +777,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   if(ui::drawButton(b))return TRUE;break;}
  case WM_NOTIFY:{auto header=reinterpret_cast<NMHDR*>(b);
   if(header->hwndFrom==app.list){
+   if(LRESULT shown=0;grouped::emptyText(b,shown,app.list,emptyListText()))return shown;
    if(header->code==NM_CUSTOMDRAW)return drawRow(reinterpret_cast<NMLVCUSTOMDRAW*>(b));
    if(header->code==NM_CLICK){activateRow(reinterpret_cast<NMITEMACTIVATE*>(b)->iItem);return 0;}
    if(header->code==LVN_KEYDOWN){const int key=reinterpret_cast<NMLVKEYDOWN*>(b)->wVKey;if(key==VK_SPACE||key==VK_RETURN||key==VK_LEFT||key==VK_RIGHT)activateRow(ListView_GetNextItem(app.list,-1,LVNI_FOCUSED),key);return 0;}

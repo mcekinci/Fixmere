@@ -4,6 +4,7 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <shlwapi.h>
 #include <taskschd.h>
 #include <iwscapi.h>
@@ -12,6 +13,7 @@
 #include <array>
 #include <cstring>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string_view>
 #include "bench_log.hpp"
@@ -774,6 +776,28 @@ inline std::wstring manifestPublisher(const std::wstring& folder) {
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), wide.data(), n);
     return wide;
 }
+// What Start shows for each packaged app: package family (lower case) -> the app's id and its name.
+inline std::map<std::wstring, std::pair<std::wstring, std::wstring>> startApps() {
+    std::map<std::wstring, std::pair<std::wstring, std::wstring>> apps;
+    IShellItem* folder = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&folder)))) return apps;
+    IEnumShellItems* items = nullptr;
+    if (SUCCEEDED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&items)))) {
+        IShellItem* item = nullptr;
+        while (items->Next(1, &item, nullptr) == S_OK) {
+            PWSTR id = nullptr, name = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &id)) &&
+                SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)))
+                if (const auto* bang = wcschr(id, L'!')) apps.try_emplace(lower(std::wstring(id, static_cast<std::size_t>(bang - id))), id, name);
+            CoTaskMemFree(id);
+            CoTaskMemFree(name);
+            item->Release();
+        }
+        items->Release();
+    }
+    folder->Release();
+    return apps;
+}
 // The Store apps of the account Fixmere Uninstaller runs as. Empty when PowerShell is missing (Fixmere PE) or did not answer.
 inline std::vector<Program> storeApps() {
     std::vector<Program> rows;
@@ -786,15 +810,21 @@ inline std::vector<Program> storeApps() {
     const int n = MultiByteToWideChar(CP_UTF8, 0, output.data(), static_cast<int>(output.size()), nullptr, 0);
     std::wstring text(static_cast<size_t>(n > 0 ? n : 0), L'\0');
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, output.data(), static_cast<int>(output.size()), text.data(), n);
+    const auto started = startApps();
     std::size_t start = 0;
     while (start < text.size()) {
         auto end = text.find(L'\n', start);
         if (end == std::wstring::npos) end = text.size();
         StoreLine line;
         Program program;
-        if (parseStoreLine(text.substr(start, end - start), line) &&
-            storeProgram(line, storeDisplayName(line.full), manifestPublisher(line.location), shell, program))
-            rows.push_back(std::move(program));
+        if (parseStoreLine(text.substr(start, end - start), line)) {
+            const auto app = started.find(lower(packageFamily(line.full)));
+            const auto name = app == started.end() ? storeDisplayName(line.full) : app->second.second;
+            if (storeProgram(line, name, manifestPublisher(line.location), shell, program)) {
+                if (app != started.end()) program.icon = L"shell:AppsFolder\\" + app->second.first;
+                rows.push_back(std::move(program));
+            }
+        }
         start = end + 1;
     }
     return rows;

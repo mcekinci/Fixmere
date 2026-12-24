@@ -148,6 +148,10 @@ inline Outcome service(const Job& job,const Platform& p,const std::atomic<bool>&
    appendLog(log,o.wlan?"WinRE WLAN startup enabled.":"WinRE WLAN unavailable: the image lacks the WLAN stack.");}
   for(size_t i=0;i<job.drivers.size();++i){checkpoint();report(Service,L"Adding network drivers ("+std::to_wstring(i+1)+L" of "+std::to_wstring(job.drivers.size())+L")");
    must(dism(L"/Image:"+quoted(mount)+L" /Add-Driver /Driver:"+quoted(job.drivers[i].path)+(job.drivers[i].recurse?L" /Recurse":L"")),L"Adding a network driver",true);}
+  // Windows leaves the regular Segoe UI out of its recovery image, so every text would come out italic. The PE Hub loads it.
+  if(const auto font=fs::path(L"Windows")/L"Fonts"/L"segoeui.ttf";!isFile(mount/font)){
+   std::error_code ec;fs::create_directories((mount/font).parent_path(),ec);
+   appendLog(log,CopyFileW((windowsFolder()/L"Fonts"/L"segoeui.ttf").c_str(),(mount/font).c_str(),TRUE)?"Added the regular Segoe UI font.":"The regular Segoe UI font could not be added; text will look italic.");}
   checkpoint();
   report(Service,L"Copying Fixmere into the image");
   bool pawnio=false;

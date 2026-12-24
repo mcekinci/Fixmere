@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <cassert>
 #include <cwchar>
+#include <filesystem>
 static bool warningFits=false;
 static int WINAPI checkDraw(HDC dc,LPCWSTR text,int length,LPRECT box,UINT flags){
  if(!(flags&DT_CALCRECT)&&text&&wcsstr(text,L"IT approval")){
@@ -40,5 +41,14 @@ int main(){
   HDC dc=GetDC(app.detail);warningFits=false;drawDetail(dc,r);ReleaseDC(app.detail,dc);
   assert(warningFits);
  }
+ {// Copy dumps says why nothing, or not everything, was copied
+  wchar_t temp[MAX_PATH]{};GetTempPathW(MAX_PATH,temp);const std::wstring base=std::wstring(temp)+L"fixmere-bsod-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+  assert(CreateDirectoryW(base.c_str(),nullptr));SetEnvironmentVariableW(L"LOCALAPPDATA",base.c_str());
+  bench_log::writeFolder(base+L"\\gone");assert(bench_log::lastFolder()==base+L"\\gone");
+  app.message.clear();copyDumps();assert(app.message.find(L"report folder")!=std::wstring::npos);
+  bench_log::writeFolder(base);const auto dump=base+L"\\one.dmp";{HANDLE h=CreateFileW(dump.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);DWORD n=0;WriteFile(h,"x",1,&n,nullptr);CloseHandle(h);}
+  app.scan->crashes.clear();for(int i=0;i<2;++i){Crash c;c.source=Source::Dump;c.path=dump;app.scan->crashes.push_back(c);} // the second copy meets the first one's name
+  copyDumps();assert(app.message.find(L"1 dump file copied")!=std::wstring::npos&&app.message.find(L"Windows error 80")!=std::wstring::npos&&app.message.find(L"too large")==std::wstring::npos);
+  std::error_code ignored;std::filesystem::remove_all(base,ignored);}
  DestroyWindow(w);ui::cleanup();
 }

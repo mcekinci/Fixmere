@@ -13,7 +13,7 @@
 namespace report_privacy {
 // Never disclose a complete short serial, even when it fits in the suffix.
 inline std::wstring maskedSerial(const std::wstring& serial){
- if(serial.empty())return {};
+ if(serial.empty()||serial==L"unavailable")return serial; // the disk scan's word for "no serial" is not a serial
  return serial.size()<=4?L"...":L"..."+serial.substr(serial.size()-4);
 }
 inline std::wstring maskKnown(std::wstring text,const std::wstring& serial){
