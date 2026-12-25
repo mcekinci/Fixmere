@@ -560,7 +560,7 @@ inline bool under(const std::wstring&p,const std::wstring&dir){return p.size()>d
 inline DWORD regGet(const std::wstring&path,const std::wstring&name,Val&v){auto k=keys().find(path);if(k==keys().end())return ERROR_FILE_NOT_FOUND;auto i=k->second.find(name);if(i==k->second.end())return ERROR_FILE_NOT_FOUND;v=i->second;return 0;}
 inline DWORD regSet(const std::wstring&path,const std::wstring&name,const Val&v){if(fail())return ERROR_ACCESS_DENIED;keys()[path][name]=v;return 0;}
 inline DWORD regDelValue(const std::wstring&path,const std::wstring&name){if(fail())return ERROR_ACCESS_DENIED;auto k=keys().find(path);return k!=keys().end()&&k->second.erase(name)?0:ERROR_FILE_NOT_FOUND;}
-inline DWORD regDelKey(const std::wstring&path){if(fail())return ERROR_ACCESS_DENIED;return keys().erase(path)?0:ERROR_FILE_NOT_FOUND;}
+inline DWORD regDelKey(const std::wstring&path){if(fail())return ERROR_ACCESS_DENIED;size_t gone=0;for(auto it=keys().lower_bound(path);it!=keys().end()&&it->first.compare(0,path.size(),path)==0;){if(it->first==path||it->first[path.size()]==L'\\'){it=keys().erase(it);++gone;}else ++it;}return gone?0:ERROR_FILE_NOT_FOUND;} // the whole tree, as RegDeleteTreeW
 inline std::wstring hiveIdentity(const std::wstring&file){const auto id=fileIdentities().find(file);return file+(id==fileIdentities().end()?L"":L":"+std::to_wstring(id->second));}
 inline DWORD loadHive(const std::wstring&name,const std::wstring&file){
  if(fail())return ERROR_ACCESS_DENIED;
@@ -807,7 +807,7 @@ inline const ServiceRow serviceTable[]={ // Windows 10/11 defaults (assumed; com
  {L"EventLog",2,false},{L"Winmgmt",2,false},{L"Schedule",2,false},{L"ProfSvc",2,false},{L"Themes",2,false},{L"AudioSrv",2,false},{L"AudioEndpointBuilder",2,false},{L"CryptSvc",2,false},{L"Spooler",2,false},{L"UserManager",2,false},{L"msiserver",3,false},{L"wuauserv",3,false},{L"TrustedInstaller",3,false},{L"BITS",2,false}};
 inline Fix servicesFix(unsigned id,const wchar_t*name,const wchar_t*summary,bool networkingOnly){Fix f{id,name,summary,{}};for(auto&r:serviceTable)if(r.networking||!networkingOnly)f.steps.push_back({StepKind::ServiceStartType,r.name,L"",r.start});return f;}
 inline std::vector<Fix> buildCatalog(){std::vector<Fix> c;
- // Only the machine registration is repaired: a per-user choice (UserChoice, HKCU Classes) is Windows-protected and Undo could not put it back, so it is reported instead (userOverrides).
+ // The PC-wide registration. This account's own choice is reported, and removed only when asked (ownChoices).
  {Fix f{3289,L"File Association Fix",L"Repairs file associations for com, exe, bat, pif, scr and reg files.",{}};const wchar_t*ext[]={L"com",L"exe",L"bat",L"pif",L"scr",L"reg"};
   for(auto e:ext)f.steps.push_back({StepKind::RegistrySet,std::wstring(L"HKLM\\SOFTWARE\\Classes\\.")+e,L"",0,std::wstring(e)+L"file"});
   const wchar_t*cmd[]={L"\"%1\" %*",L"\"%1\" %*",L"\"%1\" %*",L"\"%1\" %*",L"\"%1\" /S",L"regedit.exe \"%1\""};
@@ -987,7 +987,9 @@ inline std::wstring expand(const std::wstring&s){if(s.find(L'%')==std::wstring::
  for(size_t i=0;i<s.size();){if(s[i]==L'%'){const size_t j=s.find(L'%',i+1);bool hit=false;if(j!=std::wstring::npos)for(auto&row:table)if(wcslen(row.var)==j-i+1&&_wcsnicmp(s.c_str()+i,row.var,j-i+1)==0){out+=row.value;i=j+1;hit=true;break;}if(hit)continue;}out+=s[i++];}
  return out;}
 inline std::vector<std::wstring> split(const std::wstring&s){std::vector<std::wstring> out;size_t at=0;for(;;){const auto cut=s.find(L'|',at);out.push_back(s.substr(at,cut==std::wstring::npos?cut:cut-at));if(cut==std::wstring::npos)return out;at=cut+1;}}
-inline bool permanent(const Step&s){return s.kind==StepKind::StoreRegister||(s.kind==StepKind::Command&&s.value!=L"nothing to undo")||s.kind==StepKind::SystemFileRepair||(s.kind==StepKind::FileOp&&(s.value==L"deleteContents"||s.value==L"delete"||s.value==L"deleteAtRestart"));}
+// Windows signs an Explorer choice (Hash), so putting the old values back would not bring it back.
+inline bool explorerChoice(const Step&s){return s.kind==StepKind::RegistryDelete&&s.value.empty()&&s.target.find(L"\\UserChoice")!=std::wstring::npos;}
+inline bool permanent(const Step&s){return explorerChoice(s)||s.kind==StepKind::StoreRegister||(s.kind==StepKind::Command&&s.value!=L"nothing to undo")||s.kind==StepKind::SystemFileRepair||(s.kind==StepKind::FileOp&&(s.value==L"deleteContents"||s.value==L"delete"||s.value==L"deleteAtRestart"));}
 // options: the chosen optional steps (default all); a step whose option is not chosen never runs, so it cannot make the fix permanent.
 // Scanned fixes whose scan yields commands (bcdedit, reg.exe) cannot be undone, though their steps are empty until Review.
 inline bool undoable(const Fix&f,unsigned options=~0u){if(f.id==kSafeModeFix||f.id==kProfileFix||f.id==kGhostFix)return false;for(auto&s:f.steps)if((s.option==0||(options&(1u<<(s.option-1)))!=0)&&permanent(s))return false;return true;}
@@ -1093,7 +1095,7 @@ inline std::wstring review(const std::vector<const Fix*>&chosen,unsigned options
     out+=L"    Warning: running services depend on "+s.target+L" ("+n+L"), so this step will fail until they are stopped.\r\n";}}
    if(s.kind==StepKind::FileAttributes){const size_t shown=(std::min)(hit.size(),cap-listed);for(size_t i=0;i<shown;++i)out+=L"    "+hit[i].path+L"\r\n";listed+=shown;
     if(hit.size()>shown)out+=L"    ... and "+std::to_wstring(hit.size()-shown)+L" more\r\n";if(readErr==ERROR_REPARSE_POINT_ENCOUNTERED)out+=L"    Skipped: this folder is a link or redirected, so it is not changed.\r\n";else if(readErr==ERROR_INVALID_PARAMETER)out+=L"    Skipped: this is not a safe folder path, so it is not changed.\r\n";else if(readErr)out+=L"    Some folders could not be read.\r\n";}}
-  out+=stuck?L"  Can be undone: no - "+describe(*stuck)+(stuck->kind==StepKind::Command&&!stuck->extra.empty()?stuck->extra.c_str():stuck->kind==StepKind::Command?L" rewrites Windows settings in place":L" deletes files permanently")+L"\r\n\r\n":L"  Can be undone: yes\r\n\r\n";}
+  out+=stuck?L"  Can be undone: no - "+describe(*stuck)+(stuck->kind==StepKind::Command&&!stuck->extra.empty()?stuck->extra.c_str():stuck->kind==StepKind::Command?L" rewrites Windows settings in place":explorerChoice(*stuck)?L" removes a choice that only Windows can sign":L" deletes files permanently")+L"\r\n\r\n":L"  Can be undone: yes\r\n\r\n";}
  return out;}
 
 // ---- Check this PC (read-only; nothing is changed) ----
@@ -1241,14 +1243,21 @@ inline std::vector<Step> scan(unsigned id,std::wstring* notice=nullptr,const std
   auto star=std::find_if(list.begin(),list.end(),[](const std::wstring&n){return _wcsicmp(n.c_str(),L"autocheck autochk *")==0;});list.insert(star,want);
   out.push_back(checkedMultiSz(key,L"BootExecute",list,e?nullptr:&v));}
  return out;}
-// File types whose opening this account overrides on its own (an Explorer UserChoice, or HKCU Classes naming another type). File Association Fix
-// leaves these alone and says so: they are Windows-protected, may be the technician's or user's own choice, and Undo could not restore them.
-inline std::vector<std::wstring> userOverrides(){std::vector<std::wstring> out;
- for(const wchar_t*e:{L"com",L"exe",L"bat",L"pif",L"scr",L"reg"}){const std::wstring ext=e;std::vector<std::wstring> names;Val v;
-  const bool choice=FIX_SYS_REG_NAMES(L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\."+ext+L"\\UserChoice",names)==0;
-  const bool classes=FIX_SYS_REG_GET(L"HKCU\\Software\\Classes\\."+ext,L"",v)==0&&!(stringValue(v.type)&&_wcsicmp(valText(v).c_str(),(ext+L"file").c_str())==0);
-  if(choice||classes)out.push_back(L"."+ext);}
+// How this account opens the six file types when that differs from Windows' default: an Explorer choice (UserChoice, and UserChoiceLatest since
+// Windows 11 24H2) or its own HKCU Classes entry. File Association Fix removes these only when the technician turns its option on.
+struct OwnChoice{std::wstring ext,opens;Step step;};
+inline std::vector<OwnChoice> ownChoices(){std::vector<OwnChoice> out;const auto fix=findFix(3289);
+ const wchar_t*ext[]={L"com",L"exe",L"bat",L"pif",L"scr",L"reg"};
+ for(auto e:ext){const std::wstring type=std::wstring(e)+L"file",dot=std::wstring(L".")+e;const auto wrong=[&](const Val&v){return !stringValue(v.type)||_wcsicmp(valText(v).c_str(),type.c_str())!=0;};Val v;
+  const std::wstring key=L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\"+dot;
+  for(auto k:{std::pair{L"\\UserChoice",L""},std::pair{L"\\UserChoiceLatest",L"\\ProgId"}})
+   if(FIX_SYS_REG_GET(key+k.first+k.second,L"ProgId",v)==0&&wrong(v))out.push_back({dot,valText(v),{StepKind::RegistryDelete,key+k.first}});
+  if(FIX_SYS_REG_GET(L"HKCU\\Software\\Classes\\"+dot,L"",v)==0&&wrong(v))out.push_back({dot,valText(v),{StepKind::RegistrySet,L"HKCU\\Software\\Classes\\"+dot,L"",0,type}});
+  const std::wstring command=type+L"\\shell\\open\\command";
+  for(auto&s:fix->steps)if(s.target==L"HKLM\\SOFTWARE\\Classes\\"+command&&FIX_SYS_REG_GET(L"HKCU\\Software\\Classes\\"+command,L"",v)==0&&(!stringValue(v.type)||_wcsicmp(valText(v).c_str(),s.extra.c_str())!=0))
+   out.push_back({dot,valText(v),{StepKind::RegistrySet,L"HKCU\\Software\\Classes\\"+command,L"",0,s.extra}});}
  return out;}
+inline std::wstring choiceTypes(const std::vector<OwnChoice>&own){std::wstring list;std::wstring last;for(auto&c:own)if(c.ext!=last){list+=(list.empty()?L"":L", ")+c.ext;last=c.ext;}return list;}
 inline bool matchesReview(const Fix& f){
  if(!scanned(f.id))return true;
  const auto now=scan(f.id);
@@ -1257,8 +1266,8 @@ inline bool matchesReview(const Fix& f){
    a.option==b.option&&a.regType==b.regType&&a.multiBytes==b.multiBytes&&a.expectedMultiBytes==b.expectedMultiBytes&&a.dumpBefore==b.dumpBefore;
  });
 }
-inline std::wstring overrideText(const std::vector<std::wstring>&exts){std::wstring list;for(auto&e:exts)list+=(list.empty()?L"":L", ")+e;
- return L"This Windows account has its own setting for how "+list+L" files open, which overrides the repair. Change it in Settings > Apps > Default apps if it is wrong.";}
+inline std::wstring overrideText(const std::vector<OwnChoice>&own){
+ return L"This Windows account has its own setting for how "+choiceTypes(own)+L" files open (now: "+own.front().opens+L"), which overrides the repair. If it is wrong, tick File Association Fix and turn on its option below the list.";}
 inline Check checkFixAs(const Fix&f);
 // When an administrator elevated Fixmere Repair for a standard user, HKCU is the administrator's: the user's own settings are
 // neither read nor changed. Empty when Fixmere Repair runs as the account at the screen.
@@ -1323,7 +1332,7 @@ inline Check checkFixAs(const Fix&f){Check c;
    if(!same){c.health=Health::Problem;c.why=s.target+(s.value.empty()?L"":L"\\"+s.value)+L" is "+L"\""+valText(v)+L"\", not the Windows default.";return c;}}
   else if(s.kind==StepKind::RegistryDelete&&!s.value.empty()){Val v;const DWORD e=FIX_SYS_REG_GET(s.target,s.value,v);if(e&&!notFound(e))continue;judged=true; // a value this fix removes is there
    if(!e&&!(v.type==REG_DWORD&&valText(v)==L"0")){c.health=Health::Problem;c.why=s.target+L"\\"+s.value+L" is set"+(stringValue(v.type)?L" to \""+valText(v)+L"\"":std::wstring())+L".";return c;}}}
- if(f.id==3289){const auto own=userOverrides();if(!own.empty()){c.health=Health::Warning;c.why=overrideText(own);return c;}}
+ if(f.id==3289){const auto own=ownChoices();if(!own.empty()){c.health=Health::Warning;c.why=overrideText(own);return c;}}
  if(judged)c.health=Health::Healthy;return c;}
 
 // ---- runner ----
@@ -1520,7 +1529,8 @@ inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vecto
    }
   }
   return 0;}
- case StepKind::RegistryDelete:{auto c=change(ChangeKind::RegistryDeleted,what);c->target=offline::registryTarget(s.target);
+ case StepKind::RegistryDelete:{if(explorerChoice(s)){const DWORD gone=FIX_SYS_REG_DEL_KEY(s.target);if(gone)return notFound(gone)?0:gone;FIX_SYS_ASSOC_CHANGED();keep(session,saver,change(ChangeKind::Permanent,what));return 0;}
+  auto c=change(ChangeKind::RegistryDeleted,what);c->target=offline::registryTarget(s.target);
   std::vector<std::wstring> names;DWORD e=FIX_SYS_REG_NAMES(s.target,names);if(e)return notFound(e)?0:e;
   if(!s.value.empty()){names.assign(1,s.value);}
   for(auto&n:names){Val v;e=FIX_SYS_REG_GET(s.target,n,v);if(e)return notFound(e)&&!s.value.empty()?0:e;c->values.push_back({n,stored(v)});}
@@ -1740,7 +1750,7 @@ inline Outcome run(const Fix&f,std::vector<journal::Entry>&session,unsigned chos
  for(auto&s:f.steps){if(!runs(s,chosenOptions))continue;if(!o.ok){if(!restoresAfterFailure(s)||!tookDown(s))continue;std::vector<std::wstring> ignored;const DWORD e=runStep(s,session,ignored,nullptr,saver);o.notes.push_back(std::wstring(e?L"after the failure, could not run: ":L"after the failure, still ran: ")+describe(s));continue;}
   bool serviceChanged=false;const DWORD e=runStep(s,session,o.notes,&o.detail,saver,&o.incomplete,&serviceChanged);if(e){o.ok=false;o.error=e;o.failedStep=describe(s);continue;}++o.stepsRun;if(s.kind!=StepKind::SystemFileRepair&&s.kind!=StepKind::StoreRegister)o.detail.clear(); // the repair's detail is its summary
   if(serviceChanged)stopped.push_back(s.target);else if(s.kind==StepKind::Command&&s.target.find(L"/release")!=std::wstring::npos)released=true;}
- if(f.id==3289){const auto own=userOverrides();if(!own.empty())o.notes.push_back(overrideText(own));}
+ if(f.id==3289&&o.ok){const auto own=ownChoices();if(!own.empty()){o.detail=L"This account's own setting for "+choiceTypes(own)+L" files was not changed";o.notes.push_back(overrideText(own));}}
  if(f.id==kCrashDumpFix&&o.ok&&!f.steps.empty()){
   const auto after=dumpAssessment(dumpSnapshot(),true);
   if(!after.restartNeeded){
@@ -1761,7 +1771,7 @@ inline Outcome run(const Fix&f,std::vector<journal::Entry>&session,unsigned chos
  // Fixmere Logs finding links back to it.
  const auto job=context&&!context->jobId.empty()?context->jobId:job_findings::currentJob();
  job_findings::recordForJob(job,L"Fixmere Repair",L"repair",o.ok?L"info":L"problem",o.ok?(f.restartNeeded?L"done - restart needed":L"done"):o.incomplete?L"incomplete":L"failed",
-                      std::wstring(f.name)+(o.ok?(f.restartNeeded?L": done. Restart Windows to finish.":L": done."):o.incomplete?L": "+o.detail:L": failed at "+o.failedStep+L"."),{},std::move(related));
+                      std::wstring(f.name)+(o.ok?(f.restartNeeded?L": done. Restart Windows to finish.":L": done.")+(f.id==3289&&!o.detail.empty()?L" "+o.detail+L".":std::wstring()):o.incomplete?L": "+o.detail:L": failed at "+o.failedStep+L"."),{},std::move(related));
  return o;}
 
 // ---- display presets (2961-2964) with automatic revert ----

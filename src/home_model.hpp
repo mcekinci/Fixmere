@@ -11,12 +11,12 @@ inline constexpr const wchar_t* tileName(const wchar_t* name){
  for(unsigned i=0;i<8;++i)if(name[i]!=prefix[i])return name;
  return name+8;
 }
-// Start here (Fixmere Files, Fixmere Disk, Windows Recovery); System maintenance (Fixmere Startup, Fixmere Cleaner, Fixmere Uninstaller, Fixmere Privacy); Diagnostics (WDIAG, Drive Health,
-// Fixmere Sensors, Fixmere Monitor); Troubleshoot and repair (Fixmere Repair, Fixmere Latency, Fixmere Crash Analyzer, Fixmere Network, Fixmere PE); Workspace (All tools, Fixmere Logs, Preferences).
-inline constexpr std::array<int,19> cardOrder={0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,18,7,8,9};
+// Start here (Fixmere Files, Fixmere Disk, Windows Recovery); System maintenance (Fixmere Startup, Fixmere Cleaner, Fixmere Uninstaller, Fixmere Privacy); Diagnostics (Fixmere Monitor, WDIAG, Drive Health,
+// Fixmere Sensors); Troubleshoot and repair (Fixmere Repair, Fixmere Latency, Fixmere Crash Analyzer, Fixmere Network, Fixmere PE); Workspace (All tools, Fixmere Logs, Preferences).
+inline constexpr std::array<int,19> cardOrder={0,10,6,1,2,3,15,17,4,11,14,5,16,13,12,18,7,8,9};
 inline constexpr std::array<int,4> groupCounts={4,4,5,3};
-// Tools that carry a "New" chip on their Home row for one release: Fixmere PE (the PE Builder, 0.9.8.5).
-inline constexpr std::array<int,1> newTools={18};
+// Tools that carry a "New" chip on their Home row for one release: none now.
+inline constexpr std::array<int,0> newTools={};
 inline constexpr unsigned Catalog=0xffff;
 inline constexpr const wchar_t* arm64ToolPath(int index){
  switch(index){
@@ -89,7 +89,7 @@ inline Layout geometry(int width,bool notice=false,int recentRows=0,int viewHeig
  // Link buttons flow left to right under the card's hairline and wrap inside it; side-by-side cards share the tallest card's height.
  // Glyphs show only when every card's links fit one line with them, so all cards look alike.
  bool& glyphs=result.linkGlyphs;glyphs=true;for(size_t card=0;card<3;++card){int x=-8;for(const auto& l:links)if(l.tool==cardOrder[card])x+=linkWidth(l.label,true)+8;if(x>cardWidth-32)glyphs=false;}
- // Links that need a second line split evenly, so none stands alone (Capture, Restore / Verify, Clone).
+ // Links that need a second line split evenly, so none stands alone.
  std::array<int,3> lines{},split{};
  for(size_t card=0;card<3;++card){int all=-8,count=0;for(const auto& l:links)if(l.tool==cardOrder[card]){all+=linkWidth(l.label,glyphs)+8;++count;}split[card]=all>cardWidth-32?(count+1)/2:count;}
  const auto breaks=[&](size_t card,int at,int x,int w){return x&&(at==split[card]||x+w>cardWidth-32);};

@@ -59,7 +59,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){try{
  preview=true;
 #endif
  ui::awareness();processes_ui::Environment environment;environment.preview=preview;const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);struct ComScope{bool on;~ComScope(){if(on)CoUninitialize();}} comScope{SUCCEEDED(com)};processes_ui::Window window;processes_ui::Hooks hooks;
- if(preview){auto sequence=std::make_shared<std::atomic<unsigned>>(0);hooks.sample=[sequence](const std::shared_ptr<processes_ui::Operation>&){return processes_ui::syntheticSample(++*sequence);};hooks.details=processes_ui::syntheticDetails;environment.extras=[sequence]{return processes_ui::syntheticExtras(sequence->load());};environment.trust=processes_ui::syntheticTrust;hooks.clipboard=[&window](const std::wstring& text){return native_clipboard::copy(window.hwnd(),text);};
+ if(preview){auto sequence=std::make_shared<std::atomic<unsigned>>(0);hooks.sample=[sequence](const std::shared_ptr<processes_ui::Operation>&){return processes_ui::syntheticSample(++*sequence);};hooks.details=processes_ui::syntheticDetails;environment.extras=[sequence]{return processes_ui::syntheticExtras(sequence->load());};environment.trust=processes_ui::syntheticTrust;environment.look=processes_ui::syntheticLook;hooks.clipboard=[&window](const std::wstring& text){return native_clipboard::copy(window.hwnd(),text);};
   hooks.search=[](const auto& targets,bool limited,auto scope,const auto& query,const auto& operation){
    return processes_ui::searchSnapshot(targets,limited,scope,query,operation,[](auto id,auto selected,const auto& control){
     return processes_ui::syntheticDetails(id,processes_ui::searchPane(selected),control);
@@ -67,7 +67,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){try{
   };}
  else{auto sampler=std::make_shared<processes_ui::NativeSampler>();hooks.sample=[sampler](const std::shared_ptr<processes_ui::Operation>& operation){auto sample=sampler->read([](unsigned fields,const process_provider::Cancel& cancel){return process_provider::capture(fields|process_provider::ActionSafety,cancel);},operation);
   if(!operation||!operation->cancelled())sample.system.network=processes_ui::extras::readAdapters();
-  return sample;};hooks.details=processes_ui::nativeDetails;{auto reader=std::make_shared<processes_ui::extras::Reader>();environment.extras=[reader]{return reader->read();};}environment.trust=processes_ui::extras::trust;hooks.clipboard=[&window](const std::wstring& text){return native_clipboard::copy(window.hwnd(),text);};
+  return sample;};hooks.details=processes_ui::nativeDetails;{auto reader=std::make_shared<processes_ui::extras::Reader>();environment.extras=[reader]{return reader->read();};}environment.trust=processes_ui::extras::trust;environment.look=processes_ui::extras::appLook;hooks.clipboard=[&window](const std::wstring& text){return native_clipboard::copy(window.hwnd(),text);};
   hooks.end=processes_ui::endNativeProcess;
   hooks.endTree=processes_ui::endNativeTree;
   hooks.search=processes_ui::nativeSearch;

@@ -822,11 +822,12 @@ static void ReconcileDriveTree(Pane& p,DWORD mask) {
 static void StorageRemoved(DWORD mask) {
     if (!mask) return;
     app.removedMask|=mask; app.storageDirty=true;
+    bool affected=false; /* a volume neither pane shows can go (another disk being partitioned): nothing to say then */
     for (unsigned i=0;i<2;++i) {
         Pane& p=app.panes[i];
         auto pending=listingRuns[i];const wchar_t* requested=pending?pending->path.c_str():p.path;
         DWORD dependency=pending?pending->storageMask:(p.storageMask|PathDriveMask(p.path));
-        if (StorageAffects(dependency,mask)) UnavailableTab(i,requested);
+        if (StorageAffects(dependency,mask)) {UnavailableTab(i,requested);affected=true;}
         else if(pending&&StorageAffects(p.storageMask|PathDriveMask(p.path),mask)){
             // Keep loading an unaffected destination, but never restore stale
             // fallback rows if that request subsequently fails.
@@ -843,7 +844,7 @@ static void StorageRemoved(DWORD mask) {
         if (cancel && app.job->thread) cancel(app.job->thread);
         app.paused=false; EnableWindow(app.pause,FALSE); EnableWindow(app.cancel,FALSE);
         Status(L"Storage disconnected - stopping transfer; completed copies are kept");
-    } else if (!app.job) Status(app.executableStorageLost ?
+    } else if (!app.job&&(affected||app.executableStorageLost)) Status(app.executableStorageLost ?
         L"Application drive disconnected - workspace changes cannot be saved this session" : L"Storage disconnected - choose another folder or reconnect, then Go");
     if (app.pendingDrop) {
         DWORD dependencies=PathDriveMask(app.pendingDrop->destination);

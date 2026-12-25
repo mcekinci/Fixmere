@@ -531,6 +531,7 @@ src/disk_clone_engine.hpp
 src/disk_image_clone.cpp
 src/disk_image_source.hpp
 src/disk_image_ui.hpp
+src/disk_map_style.hpp
 src/disk_inventory_native.hpp
 src/drive_health.hpp
 src/drive_health_ui.hpp
@@ -609,6 +610,7 @@ src/target_lock.hpp
 src/temp_cleaner.cpp
 src/temp_cleaner_core.hpp
 src/tool_route_kind.hpp
+src/ui_choice.hpp
 src/ui_radio.hpp
 src/ui_tokens.hpp
 src/vss_live.hpp
@@ -727,6 +729,7 @@ tests/recovery_metadata_tests.cpp
 tests/reference_sam_probe.cpp
 tests/report_io_tests.cpp
 tests/shared_theme_tests.cpp
+tests/ui_choice_tests.cpp
 tests/stage_home_workspace_test.py
 tests/support_compact_layout_tests.cpp
 tests/temp_cleaner_tests.cpp
@@ -823,9 +826,17 @@ src/network_catalog_download.hpp
 tests/fixtures/network-catalog-policy.tsv
 release-notes/0.9.9.6.txt
 release-notes/0.9.9.7.txt
+release-notes/0.9.9.8.txt
 src/brand_migration.hpp
+src/partition_core.hpp
+src/partition_disk.hpp
+src/partition_engine.hpp
+src/partition_ui.hpp
 tests/brand_migration_tests.cpp
 tools/release/bridge.py
 tests/fixtures/update_planner_0995.hpp
+tests/partition_core_tests.cpp
+tests/partition_engine_tests.cpp
+tests/partition_ui_tests.cpp
 tests/test_bridge.py
 winpe/Fixmere.script

@@ -575,11 +575,45 @@ static void desktopFollowsKnownFolder(){fresh();fake::desktopText()=L"C:\\Profil
 static void associationsKeepUserChoice(){fresh();const std::wstring choice=L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.reg\\UserChoice";
  fake::keys()[choice][L"ProgId"]=szVal(L"Notepad++.reg");const auto*f=find(3289);
  for(auto&st:f->steps)if(st.kind==StepKind::RegistrySet)fake::keys()[st.target][st.value]=stepVal(st);
- auto c=checkFix(*f);CHECK(c.health==Health::Warning&&has(c.why,L".reg")&&has(c.why,L"Default apps"));
+ auto c=checkFix(*f);CHECK(c.health==Health::Warning&&has(c.why,L".reg")&&has(c.why,L"Notepad++.reg")&&has(c.why,L"turn on its option"));
  fake::keys()[L"HKLM\\SOFTWARE\\Classes\\.exe"][L""]=szVal(L"txtfile");CHECK(checkFix(*f).health==Health::Problem); // a broken machine registration is still the problem it fixes
  std::vector<journal::Entry> s;auto o=run(*f,s);
  CHECK(o.ok&&fake::keys()[choice].count(L"ProgId")==1&&std::any_of(o.notes.begin(),o.notes.end(),[](const std::wstring&n){return has(n,L".reg");})&&fake::assocNotices()==1&&s.size()==1);
+ CHECK(has(resultText(*f,o),L"own setting for .reg files was not changed")); // never a bare "done" while the account still overrides it
  CHECK(journal::undo(s[0])==0&&fake::keys()[L"HKLM\\SOFTWARE\\Classes\\.exe"][L""].bytes==szVal(L"txtfile").bytes&&fake::assocNotices()==2);}
+// The account's own choice: Windows' own default (or a key without a choice) is no override; a real one is cleared only when asked, and then the warning is gone.
+static void associationsClearOwnChoice(){fresh();const auto*f=find(3289);const std::wstring ext=L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\",classes=L"HKCU\\Software\\Classes\\";
+ for(auto&st:f->steps)fake::keys()[st.target][st.value]=stepVal(st);
+ fake::keys()[ext+L".scr\\UserChoice"][L"ProgId"]=szVal(L"scrfile");fake::keys()[ext+L".bat\\UserChoice"][L"Hash"]=szVal(L"x");
+ CHECK(ownChoices().empty()&&checkFix(*f).health==Health::Healthy);
+ fake::keys()[ext+L".scr\\UserChoice"][L"ProgId"]=szVal(L"AutoCADScriptFile");fake::keys()[ext+L".scr\\UserChoiceLatest"][L"Hash"]=szVal(L"x");fake::keys()[ext+L".scr\\UserChoiceLatest\\ProgId"][L"ProgId"]=szVal(L"AutoCADScriptFile");
+ fake::keys()[classes+L".exe"][L""]=szVal(L"badfile");fake::keys()[classes+L"exefile\\shell\\open\\command"][L""]=szVal(L"bad.exe \"%1\"");
+ auto own=ownChoices();CHECK(own.size()==4&&choiceTypes(own)==L".exe, .scr"&&checkFix(*f).health==Health::Warning);
+ Fix chosen=*f;for(auto&c:own)chosen.steps.push_back(c.step);CHECK(undoable(*f)&&!undoable(chosen)&&has(review({&chosen}),L"UserChoice (cannot be undone)"));
+ std::vector<journal::Entry> s;auto o=run(chosen,s);
+ CHECK(o.ok&&o.notes.empty()&&o.detail.empty()&&ownChoices().empty()&&checkFix(*f).health==Health::Healthy);
+ CHECK(fake::keys().count(ext+L".scr\\UserChoice")==0&&fake::keys().count(ext+L".scr\\UserChoiceLatest")==0&&fake::keys().count(ext+L".bat\\UserChoice")==1);
+ for(auto i=s.rbegin();i!=s.rend();++i)if(i->kind!=journal::Permanent)CHECK(journal::undo(*i)==0);
+ CHECK(valText(fake::keys()[classes+L".exe"][L""])==L"badfile"&&fake::keys().count(ext+L".scr\\UserChoice")==0);}
+// Every fix that can warn about something it repairs must clear its own warning; a fix that says "done" while its row keeps warning looks broken.
+static void fixesClearTheirOwnWarning(){
+ const std::wstring sm=L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager",win=L"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+ size_t covered=0;
+ for(auto&f:catalog()){ // each value, service or policy a fix sets, broken one at a time
+  if(scanned(f.id)||f.id==9019)continue;
+  for(auto&st:f.steps){fresh();if(st.option)continue;
+   for(auto&o:f.steps){if(o.kind==StepKind::ServiceStartType)fake::services()[o.target]=o.data;else if(o.kind==StepKind::RegistrySet)fake::keys()[o.target][o.value]=stepVal(o);
+    else if(o.kind==StepKind::ServiceControl)fake::serviceStates()[o.target]=SERVICE_RUNNING;}
+   if(st.kind==StepKind::ServiceStartType)fake::services()[st.target]=SERVICE_DISABLED;
+   else if(st.kind==StepKind::RegistrySet)fake::keys()[st.target][st.value]=st.regType==REG_MULTI_SZ?multiSzVal({L"C:\\pagefile.sys 800 800"}):st.extra.empty()?dwordVal(st.data?0:1):szVal(L"changed");
+   else if(st.kind==StepKind::RegistryDelete&&!st.value.empty())fake::keys()[st.target][st.value]=st.value.find(L"Shell")==0||st.value.find(L"Auto")==0?szVal(L"changed.exe"):dwordVal(1);
+   else continue;
+   const auto before=checkFix(f);if(before.health!=Health::Problem&&before.health!=Health::Warning)continue;
+   std::vector<journal::Entry> s;const auto o=run(f,s);const auto after=checkFix(f);++covered;
+   const bool clear=o.ok&&(after.health==Health::Healthy||after.health==Health::Unknown);
+   if(!clear)std::printf("  %u %ls: %ls -> %ls\n",f.id,f.name,st.target.c_str(),after.why.c_str());
+   CHECK(clear);}}
+ CHECK(covered>=60);std::printf("  %zu broken settings cleared by their own fix\n",covered);}
 // A command that fails says how: its exit code and the last line it printed; one that never started says so.
 static void commandFailureKeepsOutput(){fresh();fake::failAt()=1;fake::runOutput()=L"first line\r\nThe requested operation requires elevation.\r\n";
  Fix f{9073,L"Cmd",L"",{{StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" int ip reset"}}};std::vector<journal::Entry> s;auto o=run(f,s);
@@ -1120,7 +1154,7 @@ static void crashSetup(){
  mode=dwordVal(7);CHECK(!matchesReview(f)&&!run(f,session).ok&&session.empty());
  fakeCapacity={};
 }
-int main(){crashSetup();offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
+int main(){crashSetup();offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();associationsClearOwnChoice();fixesClearTheirOwnWarning();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
  catalogMatchesChecklist();reviewNamesEveryChange();runJournalsBeforeChange();failureStopsAndUndoesOnlyRun();commandMarkedPermanent();benchLogLine();optionalStepsSkippedUnlessChosen();affectedCountAndAttributeUndo();hiddenSubfoldersAreUnhidden();undoRestoresEveryKind();protectedServiceIsSkippedNotFailed();fileWriteUndoUsesBackupCopy();nativePathMapsSystem32WhenWow64();quotedSystem32CommandMapped();deleteValidatesAllDirsFirst();deleteRefusesUnsafeTargets();reviewListsFilesThatWouldChange();
  presetsExact();unsupportedRefusedBeforeChange();revertsWithoutInput();keepCancels();keepPersists();
  stopThenStartUndo();stopTimeoutStopsTheFix();renameUndoAfterRebuild();failedStepStillRestartsServices();alreadyStoppedRecordsNothing();missingServiceSkippedWithNote();copyStepUndo();subkeysFromFake();

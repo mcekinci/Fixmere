@@ -5,8 +5,31 @@
 #include "../ui/publisher.hpp"
 #include "service_eligibility.hpp"
 #include <taskschd.h>
+#include <shobjidl.h>
+#include <shlguid.h>
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"uuid.lib")
 namespace startup_sources {
 bool sharedView(startup_core::Hive hive){if(hive==startup_core::Hive::User)return true;SYSTEM_INFO info{};GetNativeSystemInfo(&info);return info.wProcessorArchitecture==PROCESSOR_ARCHITECTURE_INTEL;}
+// The file behind a task's COM class. Empty when this account has its own entry for the class: that one would run instead, a known way to hide.
+std::wstring classImage(const std::wstring& id){
+ if(id.size()!=38||id.front()!=L'{'||id.find(L'\\')!=id.npos)return {};
+ const auto key=L"Software\\Classes\\CLSID\\"+id;HKEY own=nullptr;
+ const auto user=RegOpenKeyExW(HKEY_CURRENT_USER,key.c_str(),0,KEY_QUERY_VALUE|KEY_WOW64_64KEY,&own);if(user==ERROR_SUCCESS)RegCloseKey(own);if(user!=ERROR_FILE_NOT_FOUND)return {};
+ for(const auto server:{L"\\InprocServer32",L"\\LocalServer32"}){wchar_t text[1024]{};DWORD size=sizeof(text);
+  if(RegGetValueW(HKEY_LOCAL_MACHINE,(key+server).c_str(),nullptr,RRF_RT_REG_SZ|RRF_SUBKEY_WOW6464KEY,nullptr,text,&size)==ERROR_SUCCESS)return startup_ui::programOf(text);}
+ return {};
+}
+// What a shortcut names. The target is read as stored: never searched for, contacted or opened.
+Shortcut shortcut(const std::wstring& file){
+ Shortcut out;const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);IShellLinkW* link=nullptr;IPersistFile* stored=nullptr;
+ if(SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_IShellLinkW,reinterpret_cast<void**>(&link)))){
+  wchar_t path[1024]{},arguments[1024]{};
+  if(SUCCEEDED(link->QueryInterface(IID_IPersistFile,reinterpret_cast<void**>(&stored)))&&SUCCEEDED(stored->Load(file.c_str(),STGM_READ))&&link->GetPath(path,static_cast<int>(std::size(path)),nullptr,SLGP_RAWPATH)==S_OK){out.path=path;if(SUCCEEDED(link->GetArguments(arguments,static_cast<int>(std::size(arguments)))))out.arguments=arguments;}
+ }
+ if(stored)stored->Release();if(link)link->Release();if(SUCCEEDED(com))CoUninitialize();
+ return out;
+}
 namespace {
 std::wstring errorText(std::uint32_t error){return error?L"\r\nProvider error: "+std::to_wstring(error):std::wstring{};}
 void registryRows(startup_ui::Inventory& data,std::uint64_t source,const startup_registry::Result& result){
@@ -39,6 +62,9 @@ void folderRows(startup_ui::Inventory& data,std::uint64_t source,const startup_f
   startup_ui::Entry row;row.source=source;row.snapshot=observed.snapshot;const auto split=id.path.find_last_of(u'\\');row.name=startup_ui::wide(id.path.substr(split==id.path.npos?0:split+1));
   row.sizeDates=std::to_wstring(observed.metadata.size)+L" bytes (entry file)";
   row.detail=L"Entry: "+startup_ui::wide(id.path)+L"\r\n"+startup_ui::wide(observed.restoreReason)+errorText(observed.error.code);
+  const auto file=startup_ui::wide(id.path);const auto kind=startup_ui::fold(file.size()>4?file.substr(file.size()-4):file);
+  if(kind==L".lnk"){const auto to=shortcut(file);if(!to.path.empty()){row.command=L"\""+to.path+L"\""+(to.arguments.empty()?L"":L" "+to.arguments);row.publisherImages.push_back(startup_ui::expandImagePath(to.path));}}
+  else if(kind==L".exe")row.publisherImages.push_back(file);
   if(observed.metadata.hasNamedStreams)row.detail+=L"\r\nNamed streams present; restoration is not authorized.";
   data.entries.push_back(std::move(row));
  }
@@ -54,7 +80,7 @@ void taskRows(startup_ui::Inventory& data,const startup_tasks::Result& result){
   row.detail=L"Task: "+startup_ui::wide(id.path)+L"\r\nPrincipal: "+startup_ui::wide(observed.principal.user)+L" / group "+startup_ui::wide(observed.principal.group)+L"\r\nLogon type: "+std::to_wstring(observed.principal.logonType)+L" / run level: "+std::to_wstring(observed.principal.runLevel)+L"\r\nTriggers: "+std::to_wstring(observed.triggers.size())+errorText(observed.error.code);
   for(const auto& action:observed.actions){if(!row.command.empty())row.command+=L"\r\n";row.command+=L"Action type "+std::to_wstring(action.type)+L": "+startup_ui::wide(action.path)+L" "+startup_ui::wide(action.arguments)+L"\r\nWorking directory: "+startup_ui::wide(action.workingDirectory);if(!action.classId.empty())row.command+=L"\r\nCOM class: "+startup_ui::wide(action.classId)+L"\r\nData: "+startup_ui::wide(action.data);}
   for(const auto& action:observed.actions)
-   row.publisherImages.push_back(action.type==TASK_ACTION_EXEC?startup_ui::expandImagePath(startup_ui::wide(action.path)):std::wstring{});
+   row.publisherImages.push_back(action.type==TASK_ACTION_EXEC?startup_ui::expandImagePath(startup_ui::wide(action.path)):action.type==TASK_ACTION_COM_HANDLER?classImage(startup_ui::wide(action.classId)):std::wstring{});
   row.detail+=L"\r\nEnable and Disable require protected machine recovery. Task deletion is unavailable.";
   data.entries.push_back(std::move(row));
  }

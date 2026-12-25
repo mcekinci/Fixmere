@@ -190,6 +190,20 @@ int main(){
    inventory.devices.resize(40,hp);renderRows();
    if(ListView_GetItemCount(listBox)!=40||rectIn(real,listBox).bottom<=shortTable.bottom){++failures;std::cout<<"FAIL scrolling list grows\n";}
    inventory.devices.resize(1);renderRows();ListView_SetItemState(listBox,0,LVIS_SELECTED,LVIS_SELECTED);
+   { // 1080p at 200%: nothing may cover the bottom bar while a download card is up, and the details come back after it
+    RECT before{};GetWindowRect(real,&before);RECT inner{};GetClientRect(real,&inner);
+    const int chrome=(before.bottom-before.top)-inner.bottom;const bool was=showDownload,wasPack=showPack;const auto wasState=downloadState;
+    for(int height:{451,456,460,500,560,640,760})for(int look=0;look<7;++look){ // idle, starting, a file on its way, the same on the driver pack page, Catalog unreachable, failed files on both pages
+     const bool downloading=look>0;downloadState=wasState;if(look>=2){downloadState.checking=false;downloadState.count=3;downloadState.index=1;downloadState.total=26800000;downloadState.transferred=downloadState.bytes=9000000;downloadState.current.id=downloadState.current.name="Intel-WiFi-24.10.0.4";downloadState.current.version="24.10.0.4";}downloadState.catalogUnreachable=look==4;if(look>=5){downloadState.done=true;downloadState.failed=4;downloadState.failures.assign(4,{"x","Intel-WiFi-1.2.3.4","No answer"});}
+     showPack=look==3||look==6;ShowWindow(packList,showPack?SW_SHOWNA:SW_HIDE);showDownload=downloading;SetWindowPos(real,nullptr,0,0,ui::d(887),ui::d(height)+chrome,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOSENDCHANGING);networkLayout(real); /* past the minimum size this screen would keep */
+     RECT now{};GetClientRect(real,&now);const int got=MulDiv(now.bottom,96,int(ui::dpi)),bar=rectIn(real,closeButton).top-ui::d(4);
+     for(HWND c:{listBox,packList,catalogProgress,cancelButton,filterButton,packFilter,summaryLabel,installedBox,statusBox,hardwareButton,copyButton})if(visible(c)&&rectIn(real,c).bottom>bar){++failures;std::cout<<"FAIL a control covers the bottom bar at "<<got<<" look "<<look<<"\n";}
+     if(got>height+1){++failures;std::cout<<"FAIL the window did not shrink\n";}
+     if(!downloading&&(!visible(statusBox)||!visible(noticeLabel))){++failures;std::cout<<"FAIL details missing at "<<got<<"\n";}
+    }
+    showDownload=was;showPack=wasPack;downloadState=wasState;ShowWindow(packList,SW_HIDE);SetWindowPos(real,nullptr,0,0,before.right-before.left,before.bottom-before.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);networkLayout(real);
+    if(!visible(statusBox)||!visible(installedBox)){++failures;std::cout<<"FAIL details come back\n";}
+   }
    importRun=std::make_shared<ImportRun>();
    SetWindowTextW(noticeLabel,L"Copying fixture package.");working(true,L"Importing");
    auto checkImport=[&](const wchar_t* message){

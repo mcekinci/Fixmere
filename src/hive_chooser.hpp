@@ -2,7 +2,7 @@
 // Finds an offline Windows by itself: every connected disk's \Windows folder other than the running Windows, with the registry
 // file a tool needs (SAM for accounts, SOFTWARE for keys and the registry). People choose a Windows, never a file: one found is
 // used as it is, several are offered as choices, and "Another location" picks a Windows folder (or its drive). Nothing is written.
-#include "native_ui.hpp"
+#include "ui_choice.hpp"
 #include "offline_windows.hpp"
 #include <commdlg.h>
 #include <filesystem>
@@ -117,7 +117,8 @@ inline bool choose(HWND owner,const wchar_t* title,const wchar_t* hive,std::wstr
  const wchar_t* content=found.empty()?L"No other Windows was found on the connected disks. Connect its disk and open this again, or choose its Windows folder.":L"These Windows installations are on the connected disks. Choose one.";
  TASKDIALOGCONFIG c{sizeof(c)};c.hwndParent=owner;c.dwFlags=TDF_USE_COMMAND_LINKS|TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;c.dwCommonButtons=TDCBF_CANCEL_BUTTON;
  c.pszWindowTitle=L"Fixmere";c.pszMainInstruction=title;c.pszContent=content;c.cButtons=UINT(buttons.size());c.pButtons=buttons.data();c.nDefaultButton=found.empty()?Other:1000;
- const int pressed=ui::askConfig(c);
+ ui::ChoiceLook look;for(const auto& b:buttons)look.cards.push_back({b.nButtonID,b.nButtonID==Other?wchar_t(0xE8B7):wchar_t(0xEDA2)});
+ const int pressed=ui::askChoice(c,look);
  if(pressed>=1000&&size_t(pressed-1000)<found.size()){path=found[size_t(pressed-1000)].hive;if(windows)*windows=found[size_t(pressed-1000)].windows;return true;}
  Found picked;if(pressed!=Other||!pickWindows(owner,hive,picked))return false;path=picked.hive;if(windows)*windows=picked.windows;return true;}
 }

@@ -15,6 +15,9 @@
 #include <wincrypt.h>
 #include <psapi.h>
 #include <winevt.h>
+#include <shobjidl.h>
+#include <appmodel.h>
+#include <dxgi.h>
 #include <algorithm>
 #include <winternl.h>
 #include <cstring>
@@ -28,12 +31,35 @@
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"wevtapi.lib")
+#pragma comment(lib,"version.lib")
+#pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"gdi32.lib")
 #pragma comment(lib,"advapi32.lib")
 namespace processes_ui::extras {
 bool parseInstance(const std::wstring& instance,DWORD& pid,std::wstring& engine){
  if(instance.compare(0,4,L"pid_")!=0)return false;std::size_t i=4;unsigned long long value=0;bool digits=false;
  while(i<instance.size()&&instance[i]>=L'0'&&instance[i]<=L'9'){value=value*10+static_cast<unsigned>(instance[i]-L'0');if(value>0xFFFFFFFFull)return false;digits=true;++i;}
  if(!digits)return false;pid=static_cast<DWORD>(value);const auto at=instance.find(L"_engtype_");engine=at==std::wstring::npos?std::wstring():instance.substr(at+9);return true;
+}
+std::uint64_t instanceGpu(const std::wstring& instance){
+ const auto at=instance.find(L"_luid_0x");unsigned long high=0,low=0;
+ return at!=std::wstring::npos&&swscanf_s(instance.c_str()+at,L"_luid_0x%8lx_0x%8lx",&high,&low)==2?static_cast<std::uint64_t>(high)<<32|low:0;
+}
+// Names from DXGI, loaded only when it is there: Windows PE may lack it, and Monitor must still open.
+static std::vector<Adapter> readAdapters(const std::set<std::uint64_t>& used){
+ std::vector<Adapter> out;const HMODULE library=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!library)return out;
+ using Create=HRESULT(WINAPI*)(REFIID,void**);const auto create=reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(library,"CreateDXGIFactory1")));IDXGIFactory1* factory=nullptr;
+ if(create&&SUCCEEDED(create(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory)))){
+  IDXGIAdapter1* adapter=nullptr;for(UINT i=0;i<32&&SUCCEEDED(factory->EnumAdapters1(i,&adapter));++i){
+   DXGI_ADAPTER_DESC1 d{};if(SUCCEEDED(adapter->GetDesc1(&d))){
+    const auto id=static_cast<std::uint64_t>(static_cast<DWORD>(d.AdapterLuid.HighPart))<<32|d.AdapterLuid.LowPart;const bool software=(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)!=0;
+    /* a virtual display lists itself as a GPU but runs nothing and has no memory of its own */
+    const bool real=software||used.count(id)||d.DedicatedVideoMemory>=(256u<<20);
+    if(real&&std::none_of(out.begin(),out.end(),[&](const Adapter& a){return a.id==id;}))out.push_back({id,std::wstring(d.Description,wcsnlen(d.Description,128)),software});}
+   adapter->Release();}
+  factory->Release();}
+ FreeLibrary(library);return out;
 }
 void addEngine(Gpu& gpu,const std::wstring& engine,double percent){
  if(percent<0.0)return;if(engine==L"3D")gpu.engine3d+=percent;else if(engine.compare(0,5,L"Video")==0)gpu.video+=percent;else if(engine==L"Copy")gpu.copy+=percent;else gpu.other+=percent;
@@ -66,7 +92,7 @@ bool readCrashes(std::map<std::wstring,Crashes>& out){
  EvtClose(values);EvtClose(results);return true;
 }
 struct Reader::State {PDH_HQUERY query=nullptr;PDH_HCOUNTER engine=nullptr,pagesIn=nullptr,idle=nullptr,transfer=nullptr;bool ok=false,primed=false;
- ULONGLONG crashesAt=0;bool crashesRead=false;std::map<std::wstring,Crashes> crashes;};
+ std::set<std::uint64_t> gpus;std::vector<Adapter> adapters;ULONGLONG crashesAt=0;bool crashesRead=false;std::map<std::wstring,Crashes> crashes;};
 Reader::Reader():state_(new State){
  if(PdhOpenQueryW(nullptr,0,&state_->query)!=ERROR_SUCCESS){state_->query=nullptr;return;}
  state_->ok=PdhAddEnglishCounterW(state_->query,L"\\GPU Engine(*)\\Utilization Percentage",0,&state_->engine)==ERROR_SUCCESS;
@@ -171,7 +197,10 @@ Reading Reader::read(){
   const bool fresh=!state_->primed;state_->primed=true; // rates need two collections
   if(!fresh){const double idle=single(state_->idle),transfer=single(state_->transfer);
    out.pressure={single(state_->pagesIn),idle<0.0?-1.0:(std::max)(0.0,100.0-(std::min)(idle,100.0)),transfer<0.0?-1.0:transfer*1000.0};}
-  if(!fresh&&state_->ok){const bool engines=each(state_->engine,[&](const std::wstring& name,double value){DWORD pid=0;std::wstring engine;if(parseInstance(name,pid,engine))addEngine(out.gpu[pid],engine,value);});out.gpuRead=engines;}
+  if(!fresh&&state_->ok){const bool engines=each(state_->engine,[&](const std::wstring& name,double value){DWORD pid=0;std::wstring engine;if(parseInstance(name,pid,engine))addEngine(out.gpu[pid][instanceGpu(name)],engine,value);});out.gpuRead=engines;
+   /* ask for names again only when a new GPU shows up: a docked one, or one that restarted */
+   const auto before=state_->gpus.size();for(const auto& process:out.gpu)for(const auto& g:process.second)state_->gpus.insert(g.first);
+   if(state_->gpus.size()!=before)state_->adapters=readAdapters(state_->gpus);out.adapters=state_->adapters;}
  }
  return out;
 }
@@ -259,5 +288,60 @@ verdicts::Trust trust(const std::wstring& path){
  else if(embedded.status==TRUST_E_NOSIGNATURE||embedded.status==TRUST_E_SUBJECT_FORM_UNKNOWN||embedded.status==TRUST_E_PROVIDER_UNKNOWN){if(!catalog(path,file,out))out.state=verdicts::Signed::Unsigned;}
  else out.state=verdicts::Signed::Invalid;
  CloseHandle(file);return out;
+}
+static std::wstring ownName(const std::wstring& path){
+ DWORD unused=0;const DWORD size=GetFileVersionInfoSizeW(path.c_str(),&unused);if(!size)return {};
+ std::vector<BYTE> data(size);if(!GetFileVersionInfoW(path.c_str(),0,size,data.data()))return {};
+ struct Language {WORD language,page;};Language* languages=nullptr;UINT bytes=0;
+ if(!VerQueryValueW(data.data(),L"\\VarFileInfo\\Translation",reinterpret_cast<void**>(&languages),&bytes)||bytes<sizeof(Language))return {};
+ wchar_t key[64];swprintf_s(key,L"\\StringFileInfo\\%04x%04x\\FileDescription",languages->language,languages->page);
+ const wchar_t* value=nullptr;UINT length=0;if(!VerQueryValueW(data.data(),key,reinterpret_cast<void**>(const_cast<wchar_t**>(&value)),&length)||!value)return {};
+ return std::wstring(value,wcsnlen(value,length));
+}
+bool lostOnWhite(const std::vector<DWORD>& pixels){
+ std::size_t seen=0,pale=0;for(const auto p:pixels)if((p>>24)>=64){++seen;if((std::min)({(p>>16)&255,(p>>8)&255,p&255})>=225)++pale;}
+ return !seen||(seen<pixels.size()*9/10&&pale*20>=seen*19);
+}
+// The shell's logo has premultiplied colours; an icon needs them plain.
+static HICON logoIcon(HBITMAP picture){
+ BITMAP info{};if(!GetObjectW(picture,sizeof(info),&info)||info.bmWidth<=0||info.bmWidth>512||info.bmHeight<=0||info.bmHeight>512)return nullptr;
+ BITMAPINFO format{};format.bmiHeader={sizeof(BITMAPINFOHEADER),info.bmWidth,-info.bmHeight,1,32,BI_RGB,0,0,0,0,0};
+ std::vector<DWORD> pixels(static_cast<std::size_t>(info.bmWidth)*static_cast<std::size_t>(info.bmHeight));HICON out=nullptr;const HDC dc=GetDC(nullptr);if(!dc)return nullptr;
+ if(GetDIBits(dc,picture,0,static_cast<UINT>(info.bmHeight),pixels.data(),&format,DIB_RGB_COLORS)==info.bmHeight){
+  for(auto& p:pixels){const DWORD a=p>>24;if(!a||a==255)continue;const auto plain=[&](int shift){return (std::min)(255ul,((p>>shift)&255)*255/a)<<shift;};p=a<<24|plain(16)|plain(8)|plain(0);}
+  if(lostOnWhite(pixels)){ReleaseDC(nullptr,dc);return nullptr;} /* the program's own icon is used instead */
+  void* bits=nullptr;const HBITMAP colour=CreateDIBSection(dc,&format,DIB_RGB_COLORS,&bits,nullptr,0);
+  const std::vector<BYTE> none(static_cast<std::size_t>((info.bmWidth+15)/16*2)*static_cast<std::size_t>(info.bmHeight));const HBITMAP mask=CreateBitmap(info.bmWidth,info.bmHeight,1,1,none.data());
+  if(colour&&mask){memcpy(bits,pixels.data(),pixels.size()*sizeof(DWORD));ICONINFO icon{TRUE,0,0,mask,colour};out=CreateIconIndirect(&icon);}
+  if(colour)DeleteObject(colour);if(mask)DeleteObject(mask);
+ }
+ ReleaseDC(nullptr,dc);return out;
+}
+// Helpers in one package have their own names. The Store name is for the app's main program (ChatGPT.exe) and for a file without a name of its own.
+std::wstring storeOrOwn(const std::wstring& file,const std::wstring& store,const std::wstring& own){
+ if(store.empty())return own;
+ return own.empty()||!_wcsicmp(own.c_str(),file.c_str())||!_wcsicmp((store+L".exe").c_str(),file.c_str())?store:own;
+}
+AppLook appLook(const std::wstring& path,DWORD pid){
+ AppLook out;if(path.empty())return out;std::wstring store;
+ const auto low=verdicts::lower(path);
+ /* only programs inside a package folder: a shared host such as WWAHost.exe runs many apps from one path */
+ if(low.find(L"\\windowsapps\\")!=std::wstring::npos||low.find(L"\\systemapps\\")!=std::wstring::npos){
+  std::wstring app;if(const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid)){
+   std::wstring now(32768,L'\0');DWORD length=32768;wchar_t id[256]{};UINT32 count=256;
+   if(QueryFullProcessImageNameW(process,0,now.data(),&length)&&!_wcsicmp(now.c_str(),path.c_str())&&GetApplicationUserModelId(process,&count,id)==ERROR_SUCCESS)app=id; /* the number may belong to another program by now */
+   CloseHandle(process);}
+  const HRESULT com=app.empty()?E_FAIL:CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);
+  if(!app.empty()&&(SUCCEEDED(com)||com==RPC_E_CHANGED_MODE)){
+   IShellItem* item=nullptr;if(SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\"+app).c_str(),nullptr,IID_PPV_ARGS(&item)))){
+    PWSTR name=nullptr;if(SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY,&name))){store=name;out.store=true;CoTaskMemFree(name);}
+    IShellItemImageFactory* images=nullptr;if(SUCCEEDED(item->QueryInterface(IID_PPV_ARGS(&images)))){HBITMAP picture=nullptr;
+     if(SUCCEEDED(images->GetImage(SIZE{64,64},SIIGBF_ICONONLY,&picture))){if(const HICON icon=logoIcon(picture))out.icon.reset(icon,[](HICON h){DestroyIcon(h);});DeleteObject(picture);}
+     images->Release();}
+    item->Release();}
+   if(SUCCEEDED(com))CoUninitialize();}
+ }
+ out.name=storeOrOwn(path.substr(path.find_last_of(L'\\')+1),store,ownName(path));
+ return out;
 }
 }

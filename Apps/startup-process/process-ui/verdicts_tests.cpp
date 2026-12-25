@@ -128,5 +128,25 @@ int main(){
  {const auto f=assessPc(pcSeries(150,60.f,50.f,0.f,95.f,80.f));assert(f.size()==1&&f.front().finding.tag==L"Disk is the bottleneck"&&f.front().kind==2&&f.front().finding.level==3);}
  assert(pcHas(assessPc(pcSeries(150,60.f,50.f,0.f,75.f,5.f)),L"Disk often busy")&&assessPc(pcSeries(150,60.f,50.f,0.f,30.f,5.f)).empty());
  assert(assessPc(pcSeries(150,-1.f,-1.f,-1.f,-1.f,-1.f)).empty()&&assessPc(pcSeries(60,95.f,95.f,5000.f,99.f,90.f)).empty());
- std::cout<<"PASS Fixmere Monitor findings: sustained CPU and coverage, core equivalent, CPU bursts, repeated starts, connections, unread gaps, memory growth and plateau, heavy I/O, unsigned odd places, listening and GPU, bad signature, look-alike names, handle/GDI/USER/private leaks, not responding, crash history, PC memory and disk pressure\n";
+ // The answer line: the PC's own pressure first, then the processor, then a hung window; calm says so, and never claims what was not read.
+ {Now n;assert(answer(n).title==L"Reading this PC"&&answer(n).show==Show::Nothing);
+  n.read=true;n.pressure=true;n.busiest=L"editor.exe";n.busiestCpu=18.4;auto a=answer(n);
+  assert(a.title==L"Nothing is slowing this PC down so far"&&a.detail.find(L"editor.exe, 18% CPU")!=std::wstring::npos&&a.level==0&&a.show==Show::Busiest);
+  n.settled=true;n.attention=1;n.first=L"svch0st.exe";n.firstTag=L"Look-alike";a=answer(n);
+  assert(a.title==L"Nothing is slowing this PC down"&&a.detail.find(L"One process needs a look: svch0st.exe (Look-alike).")!=std::wstring::npos&&a.show==Show::Attention);
+  n.attention=3;assert(answer(n).detail.find(L"3 processes need a look, first svch0st.exe")!=std::wstring::npos);
+  n.pressure=false;a=answer(n);assert(a.title==L"The processor is not overloaded"&&a.detail.find(L"cannot be read")!=std::wstring::npos);n.pressure=true;
+  n.hung=L"paint.exe";a=answer(n);assert(a.title==L"paint.exe is not responding"&&a.level==2&&a.show==Show::Hung);
+  n.cpuMean=84.9;assert(answer(n).show==Show::Hung);n.cpuMean=92.0;a=answer(n);assert(a.show==Show::Cpu&&a.level==3&&a.detail.find(L"averaged 92%")!=std::wstring::npos);
+  PcFinding disk{{3,L"Disk is the bottleneck",L"The disk was busy 95% of the time. Most: copy.exe (80 MB/s)"},2};n.pc=&disk;a=answer(n);
+  assert(a.title==L"The disk is slowing this PC down"&&a.detail==L"Most: copy.exe (80 MB/s). The disk was busy 95% of the time."&&a.show==Show::Disk);
+  disk.finding.level=2;assert(answer(n).title==L"The disk is often busy");
+  PcFinding commit{{3,L"Near the commit limit",L"Committed memory averaged 93% of the limit"},1};n.pc=&commit;a=answer(n);assert(a.title==L"This PC is running out of memory"&&a.show==Show::Memory);}
+ {const std::wstring none,bad=L"Look-alike";
+  assert(rowWord(bad,true,false,true,true)==bad&&rowWord(bad,true,true,true,false)==bad); /* one old or ended process in a folded row hides no warning */
+  assert(rowWord(bad,false,true,true,false)==L"Exited"&&rowWord(none,false,false,true,true)==L"Old reading");
+  assert(rowWord(none,true,false,true,false).empty()); /* one old value among many says nothing about the row */
+  assert(rowWord(none,true,true,true,false).empty()&&rowWord(none,false,false,false,true)==L"Unsigned"&&rowWord(none,false,false,false,false).empty());}
+ assert(friendlyName(L"brave.exe",L" Brave\r\n  Browser ",true)==L"Brave Browser"&&friendlyName(L"a.exe",L"Windows Security",false)==L"a.exe"&&friendlyName(L"a.exe",L" \t",true)==L"a.exe"&&friendlyName(L"a.exe",std::wstring(500,L'x'),true).size()==60);
+ std::cout<<"PASS Fixmere Monitor findings: the answer line, sustained CPU and coverage, core equivalent, CPU bursts, repeated starts, connections, unread gaps, memory growth and plateau, heavy I/O, unsigned odd places, listening and GPU, bad signature, look-alike names, handle/GDI/USER/private leaks, not responding, crash history, PC memory and disk pressure\n";
 }

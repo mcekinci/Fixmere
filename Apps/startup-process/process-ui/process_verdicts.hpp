@@ -280,4 +280,34 @@ inline std::vector<PcFinding> assessPc(const Pc& pc,std::uint64_t cadence=1000){
   out.push_back({{2,L"Disk often busy",L"The disk was busy "+number(busy.mean)+L"% of the time"+coverage(busy,span)},2});
  std::stable_sort(out.begin(),out.end(),[](const PcFinding& a,const PcFinding& b){return a.finding.level>b.finding.level;});return out;
 }
+/* The name a row shows. A file can call itself anything, so its own name counts only when the file is signed or belongs to an installed Store app. */
+inline std::wstring friendlyName(const std::wstring& file,const std::wstring& own,bool vouched){
+ std::wstring out;if(vouched)for(const wchar_t c:own){if(out.size()>=60)break;if(iswspace(c)||iswcntrl(c)){if(!out.empty()&&out.back()!=L' ')out+=L' ';}else out+=c;}
+ while(!out.empty()&&out.back()==L' ')out.pop_back();
+ return out.empty()?file:out;
+}
+/* The one word in a row. A warning comes first: in a folded row one ended or old process must not hide it. */
+inline std::wstring rowWord(const std::wstring& tag,bool folded,bool exited,bool old,bool notSigned){
+ return exited&&!folded?L"Exited":!tag.empty()?tag:old&&!exited&&!folded?L"Old reading":notSigned?L"Unsigned":L"";
+}
+/* The answer line at the top: what slows this PC down now, or that nothing does. Show says where its button leads. */
+enum class Show {Nothing,Cpu,Memory,Disk,Attention,Hung,Busiest};
+struct Now {const PcFinding* pc=nullptr;double cpuMean=-1.0,busiestCpu=-1.0;std::wstring hung,busiest,first,firstTag;std::size_t attention=0;bool read=false,settled=false,pressure=false;};
+struct Answer {std::wstring title,detail;int level=0;Show show=Show::Nothing;};
+inline Answer answer(const Now& now){
+ if(!now.read)return {L"Reading this PC",L"The first readings take a moment."};
+ std::wstring busiest,look;
+ if(now.busiestCpu>=0.0){wchar_t cpu[16];swprintf_s(cpu,L"%.0f%%",now.busiestCpu);busiest=L"Busiest now: "+now.busiest+L", "+cpu+L" CPU. ";}
+ if(now.attention)look=(now.attention==1?std::wstring(L"One process needs a look: "):std::to_wstring(now.attention)+L" processes need a look, first ")+now.first+L" ("+now.firstTag+L").";
+ if(now.pc){
+  const auto& f=now.pc->finding;auto detail=f.reason+L".";
+  constexpr wchar_t mark[]=L". Most: ";if(const auto at=f.reason.find(mark);at!=std::wstring::npos)detail=L"Most: "+f.reason.substr(at+std::size(mark)-1)+L". "+f.reason.substr(0,at)+L"."; /* the programs first: a long line is cut at its end */
+  const bool disk=now.pc->kind==2;
+  return {disk?f.level>=3?L"The disk is slowing this PC down":L"The disk is often busy":f.tag==L"Near the commit limit"?L"This PC is running out of memory":L"Too little free memory is slowing this PC down",detail,f.level,disk?Show::Disk:Show::Memory};
+ }
+ if(now.cpuMean>=85.0)return {L"The processor is slowing this PC down",busiest+L"It averaged "+number(now.cpuMean)+L"% over the last minute.",3,Show::Cpu};
+ if(!now.hung.empty())return {now.hung+L" is not responding",busiest+look,2,Show::Hung};
+ return {!now.pressure?L"The processor is not overloaded":now.settled?L"Nothing is slowing this PC down":L"Nothing is slowing this PC down so far",
+  busiest+look+(now.pressure?L"":L" Memory and disk pressure cannot be read on this PC."),0,now.attention?Show::Attention:now.busiestCpu>=0.0?Show::Busiest:Show::Nothing};
+}
 }

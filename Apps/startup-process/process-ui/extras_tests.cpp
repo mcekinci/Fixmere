@@ -8,6 +8,16 @@ int main(){
  assert(extras::parseInstance(L"pid_77_luid_0x00000000_0x0000D1A2_phys_0",pid,engine)&&pid==77&&engine.empty());
  assert(!extras::parseInstance(L"luid_0x0_pid_5",pid,engine)&&!extras::parseInstance(L"pid__luid",pid,engine)&&!extras::parseInstance(L"pid_99999999999_x",pid,engine));
  extras::Gpu gpu;extras::addEngine(gpu,L"3D",30.0);extras::addEngine(gpu,L"3D",12.0);extras::addEngine(gpu,L"VideoDecode",50.0);extras::addEngine(gpu,L"Copy",-1.0);
+ {using namespace extras;assert(instanceGpu(L"pid_4_luid_0x00000001_0x00014A28_phys_0_eng_3_engtype_3D")==0x100014A28ull&&instanceGpu(L"pid_4_engtype_3D")==0);
+  Reading r;r.adapters={{1,L"Intel(R) UHD Graphics",false},{2,L"NVIDIA RTX",false},{9,L"Microsoft Basic Render Driver",true}};
+  r.gpu[10][1].engine3d=40.0;r.gpu[11][2].engine3d=30.0;r.gpu[12][2].engine3d=20.0;r.gpu[12][1].copy=5.0;r.gpu[13][9].engine3d=99.0;
+  const auto loads=gpuLoads(r);assert(loads.size()==2&&loads.at(1)==40.0&&loads.at(2)==50.0&&busiestGpu(loads).first==2&&busiestGpu(loads).second==50.0); /* never 90 */
+  assert(programGpu(r,12).first==2&&programGpu(r,12).second==20.0&&programGpu(r,13).second==0.0&&programGpu(r,99).second==0.0);
+  r.gpu[14][2].engine3d=80.0;assert(gpuLoads(r).at(2)==100.0);
+  assert(gpuName(r.adapters,1)==L"Intel UHD Graphics"&&gpuShortName(r.adapters,2)==L"NVIDIA"&&gpuName(r.adapters,77)==L"GPU");
+  const std::vector<Adapter> twins={{1,L"NVIDIA RTX",false},{2,L"NVIDIA RTX",false}};assert(gpuName(twins,2)==L"NVIDIA RTX 2"&&gpuShortName(twins,1)==L"NVIDIA RTX 1");
+  Reading vm;vm.adapters={{9,L"Microsoft Basic Render Driver",true}};vm.gpu[1][9].engine3d=7.0;assert(gpuLoads(vm).at(9)==7.0); /* no real GPU: the software one counts */
+  Reading none;none.gpu[1][5].engine3d=7.0;assert(gpuLoads(none).at(5)==7.0&&gpuLoads(Reading{}).empty()&&busiestGpu({}).second==0.0);}
  assert(gpu.engine3d==42.0&&gpu.video==50.0&&gpu.copy==0.0&&gpu.busiest()==50.0);
  // Trust on real files: a Windows program (catalog or embedded signature) and an unsigned scratch file.
  wchar_t system[MAX_PATH]{};GetSystemDirectoryW(system,MAX_PATH);const auto signedFile=extras::trust(std::wstring(system)+L"\\notepad.exe");
@@ -28,6 +38,11 @@ int main(){
  extras::Reader reader;reader.read();Sleep(300);const auto reading=reader.read();
  // Live leak and hang inputs: at least this test's own process must be counted and windows must be checked.
  assert(reading.windowsRead&&reading.counts.count(GetCurrentProcessId())&&reading.counts.at(GetCurrentProcessId()).handles>0.f);
+ assert(extras::storeOrOwn(L"ChatGPT.exe",L"ChatGPT",L"Codex")==L"ChatGPT"&&extras::storeOrOwn(L"helper.exe",L"ChatGPT",L"Helper")==L"Helper"&&extras::storeOrOwn(L"codex.exe",L"ChatGPT",L"")==L"ChatGPT"&&extras::storeOrOwn(L"x.exe",L"",L"X")==L"X");
+ {std::vector<DWORD> logo(100,0);for(int k=0;k<40;++k)logo[k]=0xFFFFFFFF;assert(extras::lostOnWhite(logo)&&extras::lostOnWhite(std::vector<DWORD>(100,0)));
+  for(int k=0;k<10;++k)logo[k]=0xFF1060C0;assert(!extras::lostOnWhite(logo)); /* a white logo with a coloured part stays readable */
+  std::vector<DWORD> tile(100,0xFFFFFFFF);assert(!extras::lostOnWhite(tile));}
+ {wchar_t windows[MAX_PATH]{};GetWindowsDirectoryW(windows,MAX_PATH);const auto look=extras::appLook(std::wstring(windows)+L"\\explorer.exe",GetCurrentProcessId());assert(!look.name.empty()&&!look.store&&!look.icon);assert(extras::appLook(L"",0).name.empty()&&extras::appLook(L"C:\\no such\\WindowsApps\\x.exe",GetCurrentProcessId()).name.empty());}
  std::cout<<"PASS Fixmere Monitor extras: GPU instance parsing and engine sums, catalog/embedded trust with publisher, unsigned and missing files; live read gpu="<<reading.gpuRead<<" net="<<reading.netRead<<" processes with GPU="<<reading.gpu.size()<<" with sockets="<<reading.net.size()
   <<" counted="<<reading.counts.size()<<" windows="<<reading.windows.size()<<" pagesIn/s="<<reading.pressure.pagesIn<<" diskBusy%="<<reading.pressure.diskBusy<<" diskMs="<<reading.pressure.diskMs
   <<" crash log read="<<reading.crashesRead<<" programs with crashes="<<reading.crashes.size()<<"\n";

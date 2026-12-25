@@ -1,0 +1,55 @@
+Fixmere 0.9.9.8
+
+IN SHORT
+- File Association Fix can now clear the account setting that kept its warning alive.
+- Startup reads all services and names who made each item more often.
+- Questions with big choices have a new, clearer window.
+- Monitor has a new look that says first what slows the PC down.
+
+REPAIR
+- Fixed: File Association Fix said "done", but the warning stayed.
+  Why: the Windows account had its own setting for that file type (for example .scr), and that wins over the repaired Windows setting.
+  Now: the result says so, names the program the files open with, and offers an option below the list to clear the account's setting. Clearing it cannot be undone, and the option says so.
+- Fixed: after a repair, some rows kept their old warning until Repair was opened again. This affected Hosts File Reset, firewall, policy and Safe Mode fixes, among others. All rows are now checked again after every run and every Undo.
+- Fixed: after a run, Repair promised that Undo all puts the changes back, also when part of the run has no Undo. It now says "Undo all puts back what can be undone".
+
+STARTUP
+- Fixed: "Could not read part of Ordinary services" appeared on many Windows 11 PCs.
+  Why: Windows runs many shared services in their own process, and Startup treated those as unsupported. A service without a description text also counted as unreadable.
+  Now: these services are listed. Windows' own services still cannot be changed here.
+- Fixed: some Windows services stood between your own items, without a publisher.
+  Why: Windows makes a copy of these services for each signed-in user, and the copy does not say which file it runs.
+  Now: Startup reads the file from the original service, shows Microsoft as the publisher and lists it with the Windows items.
+- Fixed: Windows' own scheduled tasks that start a Windows component instead of a program also stood between your items. They are now under System, with Microsoft as the publisher.
+  If the signed-in account has its own entry for that component, the task stays in your list without a publisher, because malware can use that to hide.
+- New: a shortcut in a startup folder shows the program it starts, its options and its publisher. Startup only reads the shortcut; it does not open or search for the program.
+
+NETWORK, DISK, SENSORS AND WDIAG
+- New: a Fixmere window for questions with big choices. It shows the tool's icon and a card per choice with its details, for example the size and free space. One click picks a choice; the arrow keys, Enter and Esc work too.
+  Used for: updating the driver pack, where to save it, choosing a driver, resuming an interrupted capture, choosing a Windows installation, the processor temperature question and the Thermal check.
+- New in Network: download several drivers at once. Tick the ones you want or use Select all; the button shows how many and their total size. Driver pack has a third choice, Choose drivers, next to Drivers for this PC and Full pack. Drivers already on the drive are marked and not downloaded again.
+- Fixed in Network: Hardware IDs and Copy slid under the bottom bar on small screens (1080p at 200% scaling).
+  While a driver download or another task runs on such a screen, nothing covers the bottom bar any more. The details below the list come back when it is done.
+- New in Disk: Drive Health can now be opened from the side bar.
+
+MONITOR
+- New look. The line at the top answers the first question: what slows this PC down, or that nothing does. Show it leads to the program or the list behind the answer.
+  It judges memory, disk, processor and windows that stopped responding. For the first two minutes it says "so far", because memory and disk need two minutes of readings.
+- New: every resource has its own colour (CPU blue, memory violet, disk teal, GPU orange, network amber) in its card, its bars and its graphs. Amber and red numbers still mean a warning.
+- Changed: the status stands in words, for example "Look-alike" or "Crashed recently". Before, it was one letter that needed a key.
+- New: tabs for All, Apps, Background, Windows and services, and Need attention, each with its count.
+- Changed: each process has two lines, with a larger program icon, how many processes it has, and where it runs from when that is unusual (Temp, Downloads, AppData).
+- New: programs show their own name, for example "Brave Browser" with brave.exe below it, and Store apps show their Store logo. Both names work in the search box.
+  Only signed programs and installed Store apps get this name. An unsigned file can call itself anything, so it keeps its file name.
+- Fixed: on a PC with two or more GPUs, the GPU number could be too high.
+  Why: the load of all GPUs was added together, so 40% on one and 50% on another showed as 90%.
+  Now: every GPU is counted on its own. The card shows the busiest one with its name, the GPU view has a graph for each, and the list says which GPU a program uses.
+- Changed: the actions for the chosen process are in its own panel, with the reason it needs a look. Details switches the panel to the full list of values.
+- Changed: refresh rate, show ended processes, show path, crash history, Measure latency, Reset counters and Clear history are now behind the "..." button. Right-click a process for its own menu.
+- Changed: Monitor has a new gauge logo, and is the first tool under Diagnostics in Home. Before, it was the last one and often below the edge of the window.
+
+WINDOWS RECOVERY
+- Fixed: on small screens the first page had the heading "To repair a different Windows installation" with nothing under it. It now says what to do in one line.
+
+FILES
+- Fixed: "Storage disconnected" appeared when a disk that no pane was showing changed, for example while another disk was being partitioned.

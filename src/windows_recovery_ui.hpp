@@ -165,7 +165,8 @@ static bool needsGuide(){for(auto&i:installs)if(!i.running&&!i.locked)return fal
 static void drawGuide(DRAWITEMSTRUCT* p){const RECT r=p->rcItem;HBRUSH back=CreateSolidBrush(ui::white);FillRect(p->hDC,&r,back);DeleteObject(back);SetBkMode(p->hDC,TRANSPARENT);
  int y=r.top+ui::d(8);auto old=SelectObject(p->hDC,ui::strong);SetTextColor(p->hDC,ui::ink);RECT head{r.left+ui::d(8),y,r.right-ui::d(8),y+ui::d(24)};DrawTextW(p->hDC,installs.empty()?L"To repair a Windows installation":L"To repair a different Windows installation",-1,&head,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);y+=ui::d(32);
  const std::pair<wchar_t,const wchar_t*> steps[]={{wchar_t(0xE88E),L"Connect its disk with a USB adapter or dock; it appears here by itself."},{wchar_t(0xE7E8),L"Or start this PC from Fixmere PE to repair the Windows installed on it."},{wchar_t(0xE8B7),L"Or choose Another location and pick the Windows folder of a mounted image."}};
- SelectObject(p->hDC,ui::body);for(const auto& s:steps){if(y+ui::d(26)>r.bottom)break;COLORREF tint,strongColor;ui::tone(0,tint,strongColor);RECT g{r.left+ui::d(8),y,r.left+ui::d(38),y+ui::d(30)};ui::roundRect(p->hDC,g,ui::d(8),tint,CLR_NONE);ui::glyph(p->hDC,g,s.first,strongColor,16);
+ SelectObject(p->hDC,ui::body);if(y+ui::d(26)>r.bottom){SetTextColor(p->hDC,ui::muted);RECT t{r.left+ui::d(8),y-ui::d(8),r.right-ui::d(8),r.bottom};DrawTextW(p->hDC,L"Connect its disk, start this PC from Fixmere PE, or choose Another location.",-1,&t,DT_LEFT|DT_TOP|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);} /* a short window has no room for the steps */
+ for(const auto& s:steps){if(y+ui::d(26)>r.bottom)break;COLORREF tint,strongColor;ui::tone(0,tint,strongColor);RECT g{r.left+ui::d(8),y,r.left+ui::d(38),y+ui::d(30)};ui::roundRect(p->hDC,g,ui::d(8),tint,CLR_NONE);ui::glyph(p->hDC,g,s.first,strongColor,16);
   SelectObject(p->hDC,ui::body);SetTextColor(p->hDC,ui::muted);RECT t{g.right+ui::d(12),y,r.right-ui::d(8),y+ui::d(30)};DrawTextW(p->hDC,s.second,-1,&t,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);y+=ui::d(40);}
  SelectObject(p->hDC,old);}
 static void fillInstalls(){SendMessageW(installList,LB_RESETCONTENT,0,0);for(auto&i:installs)SendMessageW(installList,LB_ADDSTRING,0,(LPARAM)(i.facts.product+L" "+i.windows).c_str());}
@@ -1191,7 +1192,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){
   if(!(found.empty()?viewer::openFile(path):viewer::open(nullptr,found,found)))return 1;
   window=viewer::win;
  }else{
-  WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=instance;c.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+  WNDCLASSW c{};c.lpfnWndProc=proc;c.hInstance=instance;c.hCursor=LoadCursorW(nullptr,IDC_ARROW);c.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));
   c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);c.lpszClassName=L"FixmereWindowsRecovery";
   if(!RegisterClassW(&c))return 1;
   window=CreateWindowExW(0,c.lpszClassName,L"Fixmere - Windows Recovery",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,

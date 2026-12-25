@@ -45,8 +45,8 @@ enum class Sort {Name,Pid,Cpu,Memory};
 struct Line {const Display* d=nullptr;int group=-1,depth=0;std::vector<const Display*> members;std::optional<double> cpu;std::optional<std::uint64_t> memory;bool open=true;std::wstring key;};
 class Controller {
  enum class Kind {Sample,Details,End,Search};struct Completion {std::optional<Sample> sample;std::optional<PaneData> pane;std::optional<EndResult> end;std::optional<SearchResult> search;bool failed=false;};
- Hooks hooks_;std::future<Completion> work_;std::shared_ptr<Operation> operation_;Kind kind_=Kind::Sample;std::optional<std::pair<Identity,Pane>> queuedPane_;std::optional<std::pair<SearchScope,std::wstring>> queuedFind_;bool queuedSample_=false,closing_=false,showExited_=false,reveal_=false;Rate rate_=Rate::Normal;std::uint64_t countdown_=1000,now_=0,difference_=1500,detailGeneration_=0,workerGeneration_=0;std::wstring filter_,sampleMessage_,actionMessage_,actionNote_;Type type_=Type::Unknown;Sort sort_=Sort::Name;bool ascending_=true;std::function<double(const Display&)> rank_;std::function<bool(const Display&)> include_;std::uint64_t cadence_=1000;
- std::function<sections::Facts(const Display&)> facts_;std::vector<Line> lines_;std::set<int> closedGroups_;std::set<std::wstring> openFolds_;std::optional<int> header_;
+ Hooks hooks_;std::future<Completion> work_;std::shared_ptr<Operation> operation_;Kind kind_=Kind::Sample;std::optional<std::pair<Identity,Pane>> queuedPane_;std::optional<std::pair<SearchScope,std::wstring>> queuedFind_;bool queuedSample_=false,closing_=false,showExited_=false,reveal_=false;Rate rate_=Rate::Normal;std::uint64_t countdown_=1000,now_=0,difference_=1500,detailGeneration_=0,workerGeneration_=0;std::wstring filter_,sampleMessage_,actionMessage_,actionNote_;Type type_=Type::Unknown;Sort sort_=Sort::Name;bool ascending_=true;std::function<double(const Display&)> rank_;std::function<bool(const Display&)> include_;unsigned only_=0;std::uint64_t cadence_=1000;
+ std::function<sections::Facts(const Display&)> facts_;std::function<std::wstring(const Display&)> title_;std::vector<Line> lines_;std::set<int> closedGroups_;std::set<std::wstring> openFolds_;std::optional<int> header_;
  Sample last_;std::map<Identity,Display> rows_;std::vector<Display> unknown_;std::vector<const Display*> visible_;std::optional<Identity> selected_;std::optional<std::size_t> unknownSelected_;std::array<PaneData,8> panes_;Pane pane_=Pane::Details;process_core::History history_;std::map<Identity,process_core::CpuSample> baselines_;std::deque<GraphPoint> graphs_;std::optional<EndResult> lastEnd_;
  static std::wstring knowledge(Knowledge k){switch(k){case Knowledge::Known:return L"Available";case Knowledge::Pending:return L"Not read";case Knowledge::Denied:return L"Access denied";case Knowledge::Unsupported:return L"Not available";case Knowledge::Stale:return L"Out of date";default:return L"Could not read";}}
  static std::wstring plain(Knowledge k,DWORD error){if(k==Knowledge::Failed&&error&&error!=ERROR_UNHANDLED_EXCEPTION)return knowledge(k)+L" (Windows error "+std::to_wstring(error)+L")";return knowledge(k);}
@@ -59,9 +59,10 @@ class Controller {
  template<class T> static std::wstring uptime(const Value<T>& v){if(v.state!=Knowledge::Known||!v.value)return knowledge(v.state);const auto m=(unsigned long long)(*v.value)/60000ull;wchar_t t[48];swprintf_s(t,L"%llu d %llu h %llu min",m/1440ull,m/60ull%24ull,m%60ull);return t;}
  static std::wstring string(const Value<std::wstring>& v){return v.state==Knowledge::Known&&v.value?*v.value:knowledge(v.state);}
  const Display* chosen()const{if(selected_){const auto found=rows_.find(*selected_);return found==rows_.end()?nullptr:&found->second;}return unknownSelected_&&*unknownSelected_<unknown_.size()?&unknown_[*unknownSelected_]:nullptr;}
- void rebuild(){std::vector<const Display*> next;const auto add=[&](const Display& d){if((d.exited&&!showExited_)||(type_!=Type::Unknown&&d.meta.type!=type_)||(include_&&!include_(d)))return;const auto text=d.entry.snapshotName+L" "+std::to_wstring(d.entry.pid)+L" "+string(d.entry.image)+L" "+string(d.meta.user)+L" "+string(d.meta.signer);if(filter_.empty()||searchMatch(text,filter_))next.push_back(&d);};for(const auto& pair:rows_)add(pair.second);for(const auto& d:unknown_)add(d);
+ void rebuild(){std::vector<const Display*> next;const auto add=[&](const Display& d){if((d.exited&&!showExited_)||(type_!=Type::Unknown&&d.meta.type!=type_)||(include_&&!include_(d)))return;const auto text=d.entry.snapshotName+L" "+(title_?title_(d)+L" ":std::wstring())+std::to_wstring(d.entry.pid)+L" "+string(d.entry.image)+L" "+string(d.meta.user)+L" "+string(d.meta.signer);if(filter_.empty()||searchMatch(text,filter_))next.push_back(&d);};for(const auto& pair:rows_)add(pair.second);for(const auto& d:unknown_)add(d);
   std::unordered_map<const Display*,double> ranks;if(rank_){ranks.reserve(next.size());for(const auto* d:next)ranks.emplace(d,rank_(*d));} // one rank per row per sort
-  const auto before=[&](const Display* a,const Display* b){if(rank_){const double x=ranks.at(a),y=ranks.at(b);if(x!=y)return x>y;}int cmp=0;if(sort_==Sort::Pid)cmp=a->entry.pid<b->entry.pid?-1:a->entry.pid>b->entry.pid?1:0;else if(sort_==Sort::Cpu){if(bool(a->cpu)!=bool(b->cpu))return bool(a->cpu);if(a->cpu)cmp=*a->cpu<*b->cpu?-1:*a->cpu>*b->cpu?1:0;}else if(sort_==Sort::Memory){const bool x=a->entry.memory.state==Knowledge::Known&&a->entry.memory.value,y=b->entry.memory.state==Knowledge::Known&&b->entry.memory.value;if(x!=y)return x;if(x)cmp=a->entry.memory.value->workingSet<b->entry.memory.value->workingSet?-1:a->entry.memory.value->workingSet>b->entry.memory.value->workingSet?1:0;}else{cmp=_wcsicmp(a->entry.snapshotName.c_str(),b->entry.snapshotName.c_str());if(!cmp)cmp=a->entry.snapshotName.compare(b->entry.snapshotName);}if(cmp)return ascending_?cmp<0:cmp>0;if(a->entry.pid!=b->entry.pid)return a->entry.pid<b->entry.pid;return a->entry.identity.value&&b->entry.identity.value?*a->entry.identity.value<*b->entry.identity.value:bool(a->entry.identity.value);};
+  std::unordered_map<const Display*,std::wstring> names;if(title_&&sort_==Sort::Name)for(const auto* d:next)names.emplace(d,title_(*d)); /* the list is in the order of the names it shows */
+  const auto before=[&](const Display* a,const Display* b){if(rank_){const double x=ranks.at(a),y=ranks.at(b);if(x!=y)return x>y;}int cmp=0;if(sort_==Sort::Pid)cmp=a->entry.pid<b->entry.pid?-1:a->entry.pid>b->entry.pid?1:0;else if(sort_==Sort::Cpu){if(bool(a->cpu)!=bool(b->cpu))return bool(a->cpu);if(a->cpu)cmp=*a->cpu<*b->cpu?-1:*a->cpu>*b->cpu?1:0;}else if(sort_==Sort::Memory){const bool x=a->entry.memory.state==Knowledge::Known&&a->entry.memory.value,y=b->entry.memory.state==Knowledge::Known&&b->entry.memory.value;if(x!=y)return x;if(x)cmp=a->entry.memory.value->workingSet<b->entry.memory.value->workingSet?-1:a->entry.memory.value->workingSet>b->entry.memory.value->workingSet?1:0;}else{if(!names.empty())cmp=_wcsicmp(names.at(a).c_str(),names.at(b).c_str());if(!cmp)cmp=_wcsicmp(a->entry.snapshotName.c_str(),b->entry.snapshotName.c_str());if(!cmp)cmp=a->entry.snapshotName.compare(b->entry.snapshotName);}if(cmp)return ascending_?cmp<0:cmp>0;if(a->entry.pid!=b->entry.pid)return a->entry.pid<b->entry.pid;return a->entry.identity.value&&b->entry.identity.value?*a->entry.identity.value<*b->entry.identity.value:bool(a->entry.identity.value);};
   std::stable_sort(next.begin(),next.end(),before);visible_.swap(next);
   lines_.clear();if(grouped())lay(before);
  }
@@ -76,17 +77,24 @@ class Controller {
    if(top!=bestTop){if(top)best=d;continue;}if(created(d)<created(best))best=d;}
   return best;
  }
+ // The section and program each process belongs to. A program with a window is an app with all its processes (a browser's helpers have no window of their own).
+ std::vector<std::tuple<const Display*,sections::Group,std::wstring>> placed(const std::vector<const Display*>& from)const{
+  std::vector<std::tuple<const Display*,sections::Group,std::wstring>> out;std::set<std::wstring> apps;
+  for(const auto* d:from){const auto f=facts_(*d);const auto g=sections::classify(f);auto key=sections::foldKey(f);if(g==sections::Group::Apps)apps.insert(key);out.emplace_back(d,g,std::move(key));}
+  for(auto& [d,g,key]:out)if(g!=sections::Group::System&&apps.count(key))g=sections::Group::Apps;
+  return out;
+ }
  // Sections in a fixed order; inside each, programs in the chosen sort (CPU and memory by their sums). A search opens
  // every section and fold so each match shows.
  template<class Before> void lay(const Before& before){
   const bool searching=!filter_.empty();std::array<std::vector<std::pair<const Display*,std::wstring>>,sections::count> bins;
-  // A program with a window is an app with all its processes (a browser's helpers have no window of their own).
-  std::vector<std::tuple<const Display*,sections::Group,std::wstring>> sorted;std::set<std::wstring> apps;
-  for(const auto* d:visible_){const auto f=facts_(*d);const auto g=sections::classify(f);auto key=sections::foldKey(f);if(g==sections::Group::Apps)apps.insert(key);sorted.emplace_back(d,g,std::move(key));}
-  for(auto& [d,g,key]:sorted){const auto at=g!=sections::Group::System&&apps.count(key)?sections::Group::Apps:g;bins[static_cast<std::size_t>(at)].push_back({d,std::move(key)});}
+  auto sorted=placed(visible_);if(only_)visible_.clear();
+  for(auto& [d,g,key]:sorted){
+   if(only_){if(!(only_&(1u<<static_cast<unsigned>(g))))continue;visible_.push_back(d);} /* chosen sections make one list without headers */
+   bins[only_?0:static_cast<std::size_t>(g)].push_back({d,std::move(key)});}
   for(int g=0;g<sections::count;++g){const auto& bin=bins[static_cast<std::size_t>(g)];if(bin.empty())continue;
-   Line header;header.group=g;for(const auto& item:bin)add(header,*item.first);header.open=searching||!closedGroups_.count(g);lines_.push_back(std::move(header));
-   if(!lines_.back().open)continue;
+   if(!only_){Line header;header.group=g;for(const auto& item:bin)add(header,*item.first);header.open=searching||!closedGroups_.count(g);lines_.push_back(std::move(header));
+    if(!lines_.back().open)continue;}
    std::vector<Line> programs;std::map<std::wstring,std::size_t> index;
    for(const auto& [d,key]:bin){const auto found=index.find(key);if(found==index.end()){index.emplace(key,programs.size());Line l;l.group=g;l.key=std::to_wstring(g)+L"|"+key;programs.push_back(std::move(l));}add(programs[index[key]],*d);}
    for(auto& l:programs){l.d=l.members.size()>1?root(l.members):l.members.front();l.open=searching||openFolds_.count(l.key);}
@@ -128,7 +136,7 @@ class Controller {
  }
 public:
  explicit Controller(Hooks h={}):hooks_(std::move(h)){}~Controller(){if(busy())std::terminate();}
- bool busy()const{return work_.valid();}bool issued()const{return operation_&&operation_->phase.load()==startup_ui::Phase::Committing;}bool canCancel()const{return busy()&&(!issued()||(kind_==Kind::End&&!operation_->stopWaiting.load()));}bool closing()const{return closing_;}
+ bool busy()const{return work_.valid();}bool waiting()const{return busy()&&(kind_==Kind::Search||kind_==Kind::End);}bool issued()const{return operation_&&operation_->phase.load()==startup_ui::Phase::Committing;}bool canCancel()const{return busy()&&(!issued()||(kind_==Kind::End&&!operation_->stopWaiting.load()));}bool closing()const{return closing_;}
  bool refresh(bool manual=true)noexcept{if(closing_)return false;if(busy()){queuedSample_=true;if(manual&&kind_==Kind::Sample)operation_->cancel();return true;}return startSample();}
  void rate(Rate r){if(rate_==Rate::Paused&&r!=Rate::Paused)baselines_.clear();rate_=r;countdown_=static_cast<unsigned>(r);if(r==Rate::Paused){baselines_.clear();last_.system.network={};}else cadence_=countdown_;}Rate rate()const{return rate_;}std::uint64_t cadence()const{return cadence_;}
  void tick(std::uint64_t elapsed){if(rate_==Rate::Paused||closing_)return;if(elapsed>=countdown_){countdown_=static_cast<unsigned>(rate_);refresh(false);}else countdown_-=elapsed;}
@@ -138,8 +146,9 @@ public:
  bool cancel()noexcept{queuedPane_.reset();queuedFind_.reset();queuedSample_=false;if(!busy())return false;if(kind_==Kind::Details)++detailGeneration_;if(operation_->cancel())return true;return kind_==Kind::End&&issued()&&!operation_->stopWaiting.exchange(true);}
  bool requestClose()noexcept{if(!busy())return true;if(closing_)return false;try{if(!hooks_.confirmClose||!hooks_.confirmClose(issued()?L"Stop waiting and close? The End request is already in progress.":L"Cancel the read/pre-request work and close after it drains?"))return false;closing_=true;cancel();}catch(...){sampleMessage_=L"Close confirmation failed; work retained.";}return false;}
  bool readyToDestroy()const{return !busy();}
- void filter(const std::wstring& text){filter_=text;rebuild();}void type(Type t){type_=t;rebuild();}void sort(Sort s){rank_=nullptr;ascending_=sort_==s?!ascending_:true;sort_=s;rebuild();}void view(std::function<double(const Display&)> by,std::function<bool(const Display&)> include={}){
-  rank_=std::move(by);include_=std::move(include);updateView();
+ void filter(const std::wstring& text){filter_=text;rebuild();}void type(Type t){type_=t;rebuild();}void sort(Sort s){rank_=nullptr;ascending_=sort_==s?!ascending_:true;sort_=s;rebuild();}/* only: a bit for each section to show, as one list; 0 shows all sections with their headers */
+ void view(std::function<double(const Display&)> by,std::function<bool(const Display&)> include={},unsigned only=0){
+  rank_=std::move(by);include_=std::move(include);only_=only;updateView();
  }
  void updateView(){
   rebuild();
@@ -153,7 +162,15 @@ public:
  // Number of list lines: processes, plus section headers and folded programs when grouped. count() stays the number of processes.
  std::size_t lines()const{return grouped()?lines_.size():visible_.size();}const Line* line(std::size_t n)const{return grouped()&&n<lines_.size()?&lines_[n]:nullptr;}
  // Sections and folding for All processes: facts says what Fixmere Monitor knows of a process (window, service, path).
+ // The name each row shows, sorts and is found by; the file name keeps working in the search.
+ void title(std::function<std::wstring(const Display&)> name){title_=std::move(name);rebuild();}
  void group(std::function<sections::Facts(const Display&)> facts){if(!facts_&&facts)for(int g=0;g<sections::count;++g)if(sections::startsClosed(static_cast<sections::Group>(g)))closedGroups_.insert(g);facts_=std::move(facts);rebuild();}
+ // Running processes in each section, whatever the list shows now.
+ std::array<std::size_t,sections::count> sectionCounts()const{
+  std::array<std::size_t,sections::count> out{};if(!facts_)return out;std::vector<const Display*> all;eachRow([&](const Display& d){if(!d.exited)all.push_back(&d);});
+  for(const auto& row:placed(all))++out[static_cast<std::size_t>(std::get<1>(row))];
+  return out;
+ }
  // Opens or closes a section header or a folded program; false for a plain process line.
  bool toggle(std::size_t n){const auto* l=line(n);if(!l)return false;if(!l->d){if(!closedGroups_.erase(l->group))closedGroups_.insert(l->group);}else if(l->members.size()>1&&l->depth==0){if(!openFolds_.erase(l->key))openFolds_.insert(l->key);}else return false;rebuild();return true;}
  bool open(std::size_t n)const{const auto* l=line(n);return l&&l->open;}const Display* current()const{return chosen();}const System& system()const{return last_.system;}
@@ -188,7 +205,7 @@ public:
  std::optional<std::size_t> selectedRow()const{const auto total=lines();for(std::size_t n=0;n<total;++n){if(grouped()&&header_&&!selected_&&!lines_[n].d&&lines_[n].group==*header_)return n;const auto* d=at(n);if(selected_&&d&&d->entry.identity.value&&*d->entry.identity.value==*selected_)return n;}return {};}
  void requestPane(Pane p){if(static_cast<unsigned>(p)>7)return;pane_=p;reveal_=false;searchResult_.reset();++detailGeneration_;if(!selected_){auto& data=panes_[static_cast<unsigned>(p)];data.state=Knowledge::Unsupported;data.limit=L"Windows did not identify this process clearly, so its details cannot be shown.";return;}if(busy()){queuedPane_={{*selected_,p}};if(kind_==Kind::Details||kind_==Kind::Search)operation_->cancel();}else requestDetails(*selected_,p);}
  Pane pane()const{return pane_;}const PaneData& paneData()const{return panes_[static_cast<unsigned>(pane_)];}void reveal(bool b){reveal_=b;}bool revealed()const{return reveal_;}
- std::wstring cell(std::size_t row,unsigned col)const{const auto* found=at(row);if(!found)return {};const auto& d=*found;switch(col){case 0:return startup_ui::safeText(d.entry.snapshotName+(d.exited?L" (exited)":d.stale?L" (out of date)":difference_&&now_-d.firstSeen<difference_?L" (new)":L""));case 1:return std::to_wstring(d.entry.pid);case 2:{if(!d.cpu)return L"Unknown";wchar_t value[32]{};swprintf_s(value,L"%.1f",*d.cpu);return value;}case 3:return d.entry.memory.value&&d.entry.memory.state==Knowledge::Known?std::to_wstring(d.entry.memory.value->workingSet/1024):L"Unknown";case 4:return startup_ui::safeText(string(d.entry.image));case 5:return startup_ui::safeText(string(d.meta.signer));default:return startup_ui::safeText(string(d.meta.user));}}
+ std::wstring cell(std::size_t row,unsigned col)const{const auto* found=at(row);if(!found)return {};const auto& d=*found;switch(col){case 0:return startup_ui::safeText((title_?title_(d):d.entry.snapshotName)+(d.exited?L" (exited)":d.stale?L" (old reading)":difference_&&now_-d.firstSeen<difference_?L" (new)":L""));case 1:return std::to_wstring(d.entry.pid);case 2:{if(!d.cpu)return L"Unknown";wchar_t value[32]{};swprintf_s(value,L"%.1f",*d.cpu);return value;}case 3:return d.entry.memory.value&&d.entry.memory.state==Knowledge::Known?std::to_wstring(d.entry.memory.value->workingSet/1024):L"Unknown";case 4:return startup_ui::safeText(string(d.entry.image));case 5:return startup_ui::safeText(string(d.meta.signer));default:return startup_ui::safeText(string(d.meta.user));}}
  std::wstring paneCell(std::size_t row,std::size_t col,bool full=false)const{const auto& p=paneData();if(row>=p.rows.size()||col>=p.rows[row].cells.size())return {};const auto& c=p.rows[row].cells[col];if(c.sensitive&&!reveal_&&!full)return L"Hidden — choose Reveal to show";if(c.state==Knowledge::Known)return startup_ui::safeText(c.text);return startup_ui::safeText(c.text.empty()||c.text==knowledge(c.state)?plain(c.state,c.error):c.text+L" — "+plain(c.state,c.error));}
  std::wstring details(bool full=false)const{
   if(searchResult_){

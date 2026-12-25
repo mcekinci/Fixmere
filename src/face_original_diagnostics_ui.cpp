@@ -22,7 +22,7 @@ static BOOL fixtureShellExecute(SHELLEXECUTEINFOW*){++restartRequests;return FAL
 #define ShellExecuteExW fixtureShellExecute
 #endif
 #include "native_ui.hpp"
-#include "ui_radio.hpp"
+#include "ui_choice.hpp"
 #include "grouped_list.hpp"
 #include "wdiag_estimate.hpp"
 #include "wdiag_live_view.hpp"
@@ -535,7 +535,7 @@ bool askHeat(bool& install,bool& keep){install=keep=false;
  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=L"WDIAG";c.pszMainIcon=TD_INFORMATION_ICON;
  c.pszMainInstruction=L"Show the processor temperature?";c.pszContent=L"Windows does not report it without a driver. PawnIO is the free, signed driver that LibreHardwareMonitor also uses; WDIAG reads processor temperatures and available package power through it.";
  c.pszVerificationText=L"Keep PawnIO installed on this PC";c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=401;
- int pressed=IDCANCEL;BOOL kept=FALSE;if(FAILED(ui::taskDialog(&c,&pressed,nullptr,&kept)))pressed=402;
+ BOOL kept=FALSE;const int pressed=ui::askChoice(c,{{{401,0xE896},{402,0xE72A}}},&kept,402);
  if(pressed==IDCANCEL)return false;
  if(pressed==402){app.heatChoice=0;temps::note(L"you chose to continue without PawnIO");return true;}
  install=true;keep=kept!=FALSE;
@@ -582,7 +582,7 @@ bool askThermalRole(){
  TASKDIALOG_BUTTON buttons[]={{1001,after.c_str()},{1002,L"A new job\nThis run becomes the Before run. The old one stays in the saved runs."}};
  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS;c.pszWindowTitle=L"WDIAG";c.pszMainIcon=TD_INFORMATION_ICON;
  c.pszMainInstruction=L"Which Thermal check is this?";c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=1001;c.dwCommonButtons=TDCBF_CANCEL_BUTTON;
- const int pressed=ui::askConfig(c);if(pressed!=1001&&pressed!=1002)return false;
+ const int pressed=ui::askChoice(c,{{{1001,0xE73E},{1002,0xE710}}});if(pressed!=1001&&pressed!=1002)return false;
  if(pressed==1002){const auto kept=burnin::archivePath(folder,before.when);burnin::Summary saved;
   if(!burnin::readRun(kept,saved)&&!burnin::saveText(kept.wstring(),burnin::encode(before))){SetWindowTextW(app.stage,L"The old Before run could not be kept, so it was not replaced.");return false;}
   std::error_code e;std::filesystem::remove(first,e);if(e){SetWindowTextW(app.stage,L"The old Before run could not be replaced.");return false;}}

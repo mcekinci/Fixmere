@@ -174,14 +174,15 @@ static void searchCatalog(HWND w){
  }
  startCatalog(w,{},device);
 }
-static void pickCatalogDriver(HWND w,const std::vector<network_catalog::Row>& entries){
- if(entries.empty()){
-  tell(w,TD_INFORMATION_ICON,L"No Catalog driver was found",L"The current Catalog inventory has no exact match. Use Add drivers with a signed package from the device maker.");
-  return;
- }
- std::vector<std::wstring> labels;
+// Asks for one or more packages; empty when nothing was chosen. forPack: any package, for the driver pack, instead of the matches of one adapter.
+static std::set<std::string> pickPackages(HWND w,const std::vector<network_catalog::Row>& entries,bool forPack){
+ std::vector<std::wstring> labels;std::vector<std::uint64_t> needed; // what each one still has to download
+ ui::ChoiceLook look;look.foot=L"From Microsoft's Update Catalog";
  for(const auto& row:entries){
-  if(labels.size()==30)break;
+  look.cards.push_back({int(1000+labels.size()),0xE896,L"",L"Version "+catalogLabel(row.version)+L" · "+catalogLabel(row.date),L"",L"",mb(row.bytes),L"to download"});
+  if(std::any_of(inventory.pack.begin(),inventory.pack.end(),[&](const auto& p){return p.row.id==row.id&&p.state==network_catalog::PackState::Verified;})){
+   look.cards.back().state=L"Already on the drive";look.cards.back().note=L"no download";needed.push_back(0);
+  }else needed.push_back(row.bytes);
   labels.push_back(catalogLabel(row.name+"\n"+row.version+"  |  "+row.date+"  |  "+std::to_string(row.bytes)+" bytes"));
  }
  std::vector<TASKDIALOG_BUTTON> buttons;
@@ -189,11 +190,31 @@ static void pickCatalogDriver(HWND w,const std::vector<network_catalog::Row>& en
  TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
  dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;
  dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.nDefaultButton=IDCANCEL;
- dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=L"Choose a driver to download";
- dialog.pszContent=L"After it downloads, choose Install selected driver to review and confirm installation.";
+ dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=entries.size()>1?L"Choose drivers to download":L"Choose a driver to download";
+ dialog.pszContent=forPack?L"Tick what you want in the offline driver pack. Drivers already on the drive are not downloaded again.":
+  L"After the download, choose Install selected driver to review and confirm installation.";
  dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
- const int pick=ui::askConfig(dialog)-1000;
- if(pick>=0&&size_t(pick)<labels.size())startCatalog(w,{entries[size_t(pick)].id});
+ std::vector<int> picked;
+ if(entries.size()>1){
+  dialog.pszVerificationText=L"Select all";dialog.nDefaultButton=1000;look.picked=&picked;
+  look.action=[&needed](const std::vector<int>& ids){
+   std::uint64_t bytes=0;for(int id:ids)bytes+=needed[size_t(id-1000)];
+   return ids.empty()?std::wstring(L"Download"):!bytes?L"Add "+std::to_wstring(ids.size())+L" (no download)":L"Download "+std::to_wstring(ids.size())+L" ("+mb(bytes)+L")";
+  };
+ }
+ const int answer=ui::askChoice(dialog,look);
+ if(answer>=1000)picked={answer}; // one entry, or Windows' own dialog, which can only take one
+ std::set<std::string> ids;
+ for(int id:picked)if(size_t(id-1000)<entries.size())ids.insert(entries[size_t(id-1000)].id);
+ return ids;
+}
+static void pickCatalogDriver(HWND w,const std::vector<network_catalog::Row>& entries){
+ if(entries.empty()){
+  tell(w,TD_INFORMATION_ICON,L"No Catalog driver was found",L"The current Catalog inventory has no exact match. Use Add drivers with a signed package from the device maker.");
+  return;
+ }
+ // An empty set would mean the full pack.
+ if(const auto ids=pickPackages(w,entries,false);!ids.empty())startCatalog(w,ids);
 }
 static void pollCatalog(HWND w){
  if(!catalogRun)return;
@@ -334,6 +355,25 @@ static PlaceText placeText(const std::vector<PackPlace>& places){
  }
  return text;
 }
+// What the choice window shows for the same places: sizes on the right, and whether the pack fits.
+static ui::ChoiceLook placeLook(const std::vector<PackPlace>& places,int preferred){
+ ui::ChoiceLook look;look.foot=L"From Microsoft's Update Catalog";
+ const auto toGet=[](const PackPlace& p){return p.space.download?mb(p.space.download)+L" to download":std::wstring(L"Nothing to download");};
+ const bool same=std::all_of(places.begin(),places.end(),[&](const auto& p){return p.space.download==places.front().space.download;});
+ look.about=same&&!places.empty()?toGet(places.front()):L"The download depends on what each place already has.";
+ for(const auto& p:places){
+  const bool shared=p.where==network_catalog::Where::Shared,known=p.free!=UINT64_MAX;
+  ui::ChoiceCard card{p.id,p.where==network_catalog::Where::Usb?wchar_t(0xE8B7):shared?wchar_t(0xE716):wchar_t(0xE77B)};
+  card.tag=p.id==preferred?L"Recommended":shared?L"Administrator":L"";
+  card.about=p.detail;card.path=p.path.wstring();card.enabled=p.fits();
+  if(!p.readOnly){card.value=mb(p.space.required);card.note=same?L"space needed":L"space needed\n"+toGet(p);}
+  const auto free=mb(p.free)+L" free on "+p.path.root_name().wstring();
+  card.level=!p.fits()?3:known?1:0;
+  card.state=p.readOnly?L"Read-only or inaccessible":!known?L"Free space unknown":(p.fits()?L"Fits: ":L"Not enough space: ")+free;
+  look.cards.push_back(std::move(card));
+ }
+ return look;
+}
 static bool confirmShared(HWND w,const fs::path& path,size_t count,bool remove=false){
  TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
  dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
@@ -353,10 +393,10 @@ static bool choosePackPlace(HWND w,const CatalogRun& run,network_catalog::Where&
  TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
  dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;
  dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.nDefaultButton=text.preferred;
- dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=L"Where should Fixmere Network save the driver pack?";
+ dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=L"Where should the driver pack be saved?";
  dialog.pszContent=text.heading.empty()?nullptr:text.heading.c_str();
  dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
- const int pick=ui::askConfig(dialog);
+ const int pick=ui::askChoice(dialog,placeLook(run.places,text.preferred));
  for(const auto& p:run.places)if(p.id==pick){
   if(!p.fits()){tell(w,TD_WARNING_ICON,L"Choose another location",p.readOnly?L"This location is read-only or inaccessible.":L"There is not enough free space.");return false;}
   if(p.where==network_catalog::Where::Shared&&IsUserAnAdmin()&&!confirmShared(w,p.path,run.selected.size()))return false;
@@ -365,6 +405,7 @@ static bool choosePackPlace(HWND w,const CatalogRun& run,network_catalog::Where&
  return false;
 }
 static void confirmPack(HWND w,bool refresh){
+ using network_catalog::PackState;
  const auto entries=network_catalog::loadInventory(runtimeRoot());
  if(entries.empty()){tell(w,TD_WARNING_ICON,L"Driver pack inventory is unavailable",L"Open Fixmere Network from a complete Fixmere runtime.");return;}
  std::uint64_t all=0,mine=0;
@@ -375,16 +416,30 @@ static void confirmPack(HWND w,bool refresh){
  std::vector<TASKDIALOG_BUTTON> buttons;
  if(!pc.empty())buttons.push_back({1001,mineLabel.c_str()});
  buttons.push_back({1002,allLabel.c_str()});
+ buttons.push_back({1003,L"Choose drivers\nPick one or more packages yourself"});
  TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=w;
  dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;
  dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.nDefaultButton=buttons.front().nButtonID;
- dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=refresh?L"Update the offline driver pack?":L"Build the offline driver pack?";
+ dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=refresh?L"Update the offline driver pack":L"Build the offline driver pack";
  dialog.pszContent=L"Downloads from Microsoft's Update Catalog. Verified packages already on the drive are reused, so an update fetches only what is missing.";
  dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
- const int pick=ui::askConfig(dialog);
- if(pick!=1001&&pick!=1002)return;
- using namespace network_catalog;
- const auto only=pick==1001?pc:std::set<std::string>{};
- startCatalog(w,only,nullptr,Where::Auto,true);
+ ui::ChoiceLook look;look.foot=L"From Microsoft's Update Catalog";
+ look.about=refresh?L"Only missing drivers are downloaded.":L"Drivers to use when a PC has no internet.";
+ const auto packages=[](size_t n){return std::to_wstring(n)+(n==1?L" package":L" packages");};
+ look.cards={{1001,0xE7F8,L"Recommended",L"Only for the network adapters in this PC.",L"",L"",packages(pc.size()),L"up to "+mb(mine)},
+             {1002,0xE7B8,L"",L"For any PC you repair.",L"",L"",packages(entries.size()),L"up to "+mb(all)},
+             {1003,0xE762,L"",L"Pick one or more yourself, for example for one PC at the bench."}};
+ if(refresh){
+  size_t ready=0,missing=0;
+  for(const auto& p:inventory.pack){ready+=p.state==PackState::Verified;missing+=p.state==PackState::Missing;}
+  const auto total=inventory.pack.size(),left=total-ready;
+  look.share=double(ready)/double(total);look.done=std::to_wstring(ready)+L" of "+std::to_wstring(total)+L" ready";
+  look.left=!left?L"Nothing missing":std::to_wstring(left)+(left==missing?L" not downloaded":L" missing or to replace");
+ }
+ const int pick=ui::askChoice(dialog,look);
+ if(pick<1001||pick>1003)return;
+ const auto only=pick==1001?pc:pick==1003?pickPackages(w,entries,true):std::set<std::string>{};
+ if(pick==1003&&only.empty())return; // an empty set would mean the full pack
+ startCatalog(w,only,nullptr,network_catalog::Where::Auto,true);
 }
 

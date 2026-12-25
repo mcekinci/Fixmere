@@ -16,11 +16,13 @@ inline PaneData syntheticDetails(Identity target,Pane pane,const std::shared_ptr
  else if(pane==Pane::Environment){data.columns={L"Name",L"Value"};data.rows.push_back({{value(L"Working directory"),{L"C:\\Synthetic\\",Knowledge::Known,0,true}}, {}});data.rows.push_back({{value(L"EXAMPLE"),{L"Synthetic value",Knowledge::Known,0,true}}, {}});}
  else{data.state=Knowledge::Unsupported;data.error=ERROR_NOT_SUPPORTED;data.limit=L"This view is not available in the preview.";}return data;
 }
-inline extras::Reading syntheticExtras(unsigned n){extras::Reading r;r.gpuRead=r.netRead=true;r.gpu[104].engine3d=20.0+10.0*std::sin(n*0.3);r.gpu[106].video=35.0;r.net[101].established=12;r.net[101].listening=1;r.net[101].ports={8080};r.net[105].established=3;
+inline extras::Reading syntheticExtras(unsigned n){extras::Reading r;r.gpuRead=r.netRead=true;r.adapters={{1,L"Intel(R) Iris(R) Xe Graphics",false},{2,L"NVIDIA GeForce RTX 4060",false},{3,L"Microsoft Basic Render Driver",true}};r.gpu[104][2].engine3d=20.0+10.0*std::sin(n*0.3);r.gpu[106][1].video=35.0;r.net[101].established=12;r.net[101].listening=1;r.net[101].ports={8080};r.net[105].established=3;
  // Leak counters with a handle leak (104, a finding after about 9 minutes), a window that stops responding for 8 samples every 5 minutes from the 200th (101), and calm pressure.
  for(DWORD pid=100;pid<108;++pid)r.counts[pid]={400.0+pid,60.0,40.0,80.0+pid};r.counts[104].handles=3000.0+12.0*n;
  r.windowsRead=true;r.windows[100]=false;r.windows[101]=n%300>=200&&n%300<208;r.pressure={40.0,25.0+10.0*std::sin(n*0.2),4.0};
  // Crash history: the updater (already flagged) crashed three times; a program that is not running shows only in the report.
  r.servicesRead=true;r.services[103]=L"ExampleService";r.crashesRead=true;r.crashes[L"updater.exe"]={3,0,L"updcore.dll"};r.crashes[L"photoeditor.exe"]={1,2,L""};return r;}
+// 106 has a friendly name; the unsigned look-alike 102 claims one too and must not get it.
+inline extras::AppLook syntheticLook(const std::wstring&,DWORD pid){extras::AppLook look;if(pid==106)look.name=L"Sample  Browser ";if(pid==102)look.name=L"Host Process for Windows Services";return look;}
 inline verdicts::Trust syntheticTrust(const std::wstring& path){if(path.find(L"\\AppData\\")!=std::wstring::npos)return {verdicts::Signed::Unsigned,L""};return {verdicts::Signed::Signed,L"Example Publisher"};}
 }

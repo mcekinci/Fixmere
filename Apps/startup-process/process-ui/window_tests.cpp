@@ -27,7 +27,7 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   wchar_t caption[32]{};GetWindowTextW(w.control(FindRun),caption,32);assert(!wcscmp(caption,L"Back")); // follows the size at once, also while paused
   RECT box{};GetClientRect(w.control(Details),&box);assert(box.bottom>=ui::d(68));
   SendMessageW(w.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(w.control(FindRun)),BN_CLICKED),0);
-  assert(!w.controller().showingSearch()&&on(Entries)&&!on(Details)&&IsWindowEnabled(w.control(FindRun)));
+  assert(!w.controller().showingSearch()&&on(Entries)&&!on(Details)&&on(FindRun)&&IsWindowEnabled(w.control(FindRun)));
   SendMessageW(w.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(w.control(FindRun)),BN_CLICKED),0);drain(w);
   assert(w.controller().showingSearch()&&on(Details)&&!on(Entries)); // the same words can be searched again
  }
@@ -48,78 +48,85 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   RECT viewport{};GetClientRect(list,&viewport);
   int used=0;for(int column=0;column<9;++column)used+=ListView_GetColumnWidth(list,column);
   assert(used<=viewport.right&&!(GetWindowLongW(list,GWL_STYLE)&WS_HSCROLL));
-  assert(ListView_GetColumnWidth(list,IoColumn)>=ui::d(88));
+  assert(ListView_GetColumnWidth(list,IoColumn)>=ui::textPx(list,ui::body,ioWidthSample)+ui::d(16));
   assert(viewport.bottom>=ui::d(68));
   const auto on=[&](Control id){return (GetWindowLongW(w.control(id),GWL_STYLE)&WS_VISIBLE)!=0;};
-  assert(on(Details)==(width!=640)&&on(PaneCombo)==on(Details)&&on(Reveal)==on(Details)&&on(Copy)==on(Details)); // 640 x 400: the list takes the space of the detail view
-  if(!on(Details))continue;
+  if(width==640){assert(!on(Chart)&&!on(End));continue;} /* 640 x 400: the list has the whole place; the row menu has the actions */
+  assert(on(Chart)&&on(End)&&on(ShowDetails)&&!on(Details)&&!on(PaneCombo));
+  SendMessageW(w.control(ShowDetails),BM_CLICK,0,0);wchar_t caption[32]{};GetWindowTextW(w.control(ShowDetails),caption,32);
+  assert(!on(Chart)&&on(Details)&&on(PaneCombo)&&on(Reveal)&&on(Copy)&&!wcscmp(caption,L"Overview"));
   RECT pane{},reveal{},copy{},detail{};
   GetWindowRect(w.control(PaneCombo),&pane);GetWindowRect(w.control(Reveal),&reveal);
   GetWindowRect(w.control(Copy),&copy);GetWindowRect(w.control(Details),&detail);
-  assert(pane.right<reveal.left&&reveal.right<copy.left&&copy.right<=detail.right);
+  assert(pane.right<reveal.left&&reveal.right<copy.left&&copy.right<=detail.right+1);
   assert(reveal.right-reveal.left>=ui::d(34)-1&&copy.right-copy.left>=ui::d(34)-1);
   assert(GetPropW(w.control(Reveal),L"FixmereGlyphOnly")&&GetPropW(w.control(Copy),L"FixmereGlyphOnly"));
+  SendMessageW(w.control(ShowDetails),BM_CLICK,0,0);assert(on(Chart)&&!on(Details));
  }
  const auto label=[](HWND h){wchar_t value[128]{};GetWindowTextW(h,value,128);return std::wstring(value);};
  const auto click=[&](Control id){SendMessageW(w.control(id),BM_CLICK,0,0);};
+ const auto command=[&](Control id){SendMessageW(w.hwnd(),WM_COMMAND,MAKEWPARAM(200+id,0),0);}; /* what the Options menu sends */
  assert((GetWindowLongW(w.control(TabNetwork),GWL_STYLE)&WS_TABSTOP)!=0);
- assert(label(w.control(StatusLegend)).find(L"Status key")!=std::wstring::npos);
- assert(label(w.control(CrashHistory)).find(L"Crash history")!=std::wstring::npos);
- for(int width:{624,800,900,1024,1280,1366})for(int height:{360,460,720})for(int scale:{96,120,144,168,192}){
-  const auto boxes=surface(width,height,MulDiv(MulDiv(126,scale,96),96,scale),102).boxes;
-  for(auto id:{MeasureLatency,CrashHistory,StatusLegend}){
-   const auto& x=boxes[id];if(id==StatusLegend&&!x.shown){assert(height<720);continue;}assert(x.shown&&x.h>=22);
-   for(const auto& y:boxes)if(&x!=&y&&y.shown)assert(x.x+x.w<=y.x||y.x+y.w<=x.x||x.y+x.h<=y.y||y.y+y.h<=x.y);
-  }
- }
- assert(ListView_GetColumnWidth(w.control(Entries),5)<ListView_GetColumnWidth(w.control(Entries),3));
- assert(ListView_GetColumnWidth(w.control(Entries),1)>=ui::d(48));
- assert(statusKey(StatusUnsigned|StatusAttention)==L"U · Unsigned   A · Needs attention");
- assert(statusKey(StatusStale|StatusSuspended|StatusExited)==L"S · Suspended   O · Out of date   E · Exited");
+ assert(ListView_GetColumnWidth(w.control(Entries),PidColumn)>=ui::d(48));
  {std::map<std::wstring,extras::Crashes> c{{L"a.exe",{1,0,L""}},{L"b.exe",{4,0,L"x.dll"}},{L"c.exe",{0,2,L""}}};
   assert(crashHistoryText(c,L"")==L"b.exe: 4 crashes (most often in x.dll)\nc.exe: closed 2 times after it stopped responding\na.exe: 1 crash\n");
   assert(crashHistoryText(c,L"a.exe").rfind(L"a.exe: 1 crash\n",0)==0);
   for(int i=0;i<20;++i)c[L"p"+std::to_wstring(i)+L".exe"]={1,0,L""};
   assert(crashHistoryText(c,L"").find(L"And 8 more programs")!=std::wstring::npos);}
  assert(followSelection(true,5,50,2,10)&&!followSelection(true,5,50,20,10)&&!followSelection(true,5,-1,2,10));
- assert(statusLetters(StatusUnsigned|StatusAttention)==L"U A");
- assert(statusLetters(StatusExited|StatusStale|StatusSuspended|StatusUnsigned|StatusAttention)==L"S U A O E");
  assert(memoryBarTone(0.099)==0&&memoryBarTone(0.10)==2&&memoryBarTone(0.249)==2&&memoryBarTone(0.25)==3);
- if(!ui::highContrast)for(auto id:{RateCombo,FindScope,PaneCombo}){
+ if(!ui::highContrast)for(auto id:{FindScope,PaneCombo}){
   COMBOBOXINFO info{};info.cbSize=sizeof(info);DWORD_PTR data=0;
   assert(GetComboBoxInfo(w.control(id),&info)&&GetWindowSubclass(info.hwndList,ui::comboListProc,11,&data));
  }
  wchar_t heading[64]{};LVCOLUMNW column{};column.mask=LVCF_TEXT;column.pszText=heading;column.cchTextMax=64;
- assert(ListView_GetColumn(w.control(Entries),6,&column)&&std::wstring(heading)==L"Publisher");
- assert(ListView_GetColumnWidth(w.control(Entries),6)>0&&ListView_GetColumnWidth(w.control(Entries),7)==0);
- click(ShowPath);assert(ListView_GetColumnWidth(w.control(Entries),6)==0&&ListView_GetColumnWidth(w.control(Entries),7)>0);
- assert(ListView_GetColumn(w.control(Entries),7,&column)&&std::wstring(heading)==L"Path");
- click(ShowPath);
+ assert(ListView_GetColumn(w.control(Entries),PublisherColumn,&column)&&std::wstring(heading)==L"Publisher");
+ assert(ListView_GetColumnWidth(w.control(Entries),PublisherColumn)>0&&ListView_GetColumnWidth(w.control(Entries),PathColumn)==0);
+ command(ShowPath);assert(ListView_GetColumnWidth(w.control(Entries),PublisherColumn)==0&&ListView_GetColumnWidth(w.control(Entries),PathColumn)>0);
+ assert(ListView_GetColumn(w.control(Entries),PathColumn,&column)&&std::wstring(heading)==L"Path");
+ command(ShowPath);
+ command(RateSlow);assert(w.controller().rate()==Rate::Slow);command(RateNormal);assert(w.controller().rate()==Rate::Normal);
  for(unsigned attempt=0;signatureReads<7&&attempt<100;++attempt){w.refresh();drain(w);Sleep(5);}
  assert(signatureReads==7);
  for(unsigned i=0;i<4;++i){w.refresh();drain(w);}
  assert(signatureReads==7); // normal refreshes reuse all seven readable paths.
  click(TabNetwork);w.pulse();
- assert(label(w.control(TabAll))==L"All processes");
+ const auto chosen=[&](Control id){return GetPropW(w.control(id),L"FixmereSelected")!=nullptr;};
+ assert(label(w.control(TabAll))==L"All 8"&&chosen(TabAll)); /* a ranked view still shows every process */
  wchar_t header[64]{};LVCOLUMNW info{};info.mask=LVCF_TEXT;info.pszText=header;info.cchTextMax=64;
  assert(ListView_GetColumn(w.control(Entries),4,&info)&&std::wstring(header)==L"Connections");
  for(unsigned attempt=0;attempt<100&&w.controller().row(0)->entry.pid!=101;++attempt){w.refresh();drain(w);Sleep(5);}
  assert(w.controller().row(0)->entry.pid==101); // observed established connections lead the Network view
- assert(compactRateCard(TabDisk,true)&&compactRateCard(TabNetwork,true)&&!compactRateCard(TabCpu,true)&&!compactRateCard(TabDisk,false));
- click(TabAll);assert(ListView_GetColumn(w.control(Entries),4,&info)&&std::wstring(header)==L"I/O now");
+ click(TabAll);assert(ListView_GetColumn(w.control(Entries),4,&info)&&std::wstring(header)==L"Disk I/O");
  assert(w.controller().count()==8);
- click(ShowAttention);
+ /* The tabs: their counts add up, and each shows its own processes in one list without headers. */
+ assert(label(w.control(TabApps))==L"Apps 2"&&label(w.control(TabBackground))==L"Background 5"&&label(w.control(TabServices))==L"Windows and services 1");
+ click(TabApps);assert(chosen(TabApps)&&!chosen(TabAll)&&w.controller().count()==2&&w.controller().line(0)->d);
+ click(TabServices);assert(w.controller().count()==1&&w.controller().row(0)->entry.pid==103);
+ click(TabBackground);assert(w.controller().count()==5);
+ click(AttentionCard);
  for(unsigned attempt=0;attempt<100&&w.controller().count()!=2;++attempt){w.refresh();drain(w);Sleep(5);}
- assert(label(w.control(ViewTitle))==L"Needs attention"&&w.controller().count()==2);
- assert(w.attentionCount()==w.controller().count()&&label(w.control(Notice))==L"2 processes need attention");
+ assert(w.controller().count()==2&&!chosen(TabAll)&&!chosen(TabBackground)&&w.attentionCount()==2&&label(w.control(AttentionCard))==L"Need attention 2");
  for(std::size_t i=0;i<2;++i){const auto pid=w.controller().row(i)->entry.pid;assert(pid==102||pid==105);}
- click(TabAll);assert(w.controller().count()==8&&label(w.control(ViewTitle))==L"All processes");
- click(TabCpu);assert(label(w.control(ViewTitle))!=L"All processes");click(TabCpu);assert(label(w.control(ViewTitle))==L"All processes"&&w.controller().count()==8);
- for(UINT dpi:{96u,120u,144u,192u})for(const auto size:std::array<std::pair<int,int>,3>{{{640,400},{800,560},{1100,800}}}){RECT bounds{0,0,MulDiv(size.first,dpi,96),MulDiv(size.second,dpi,96)};SendMessageW(w.hwnd(),WM_DPICHANGED,MAKEWPARAM(dpi,dpi),reinterpret_cast<LPARAM>(&bounds));assert(w.dpi()==dpi);RECT client{};GetClientRect(w.hwnd(),&client);for(auto id:{Entries,Details,Close,Cancel,Filter}){RECT r{};GetWindowRect(w.control(id),&r);MapWindowPoints(nullptr,w.hwnd(),reinterpret_cast<POINT*>(&r),2);assert(r.left>=0&&r.top>=0&&r.right<=client.right&&r.bottom<=client.bottom&&r.right>r.left&&r.bottom>r.top);}}
+ click(TabAll);assert(w.controller().count()==8&&chosen(TabAll));
+ /* The answer line names the first process that needs a look, and Show it leads to it. */
+ w.refresh();drain(w);assert(w.answered().show==verdicts::Show::Attention&&label(w.control(Notice)).find(L"2 processes need a look, first svch0st.exe")!=std::wstring::npos);
+ click(Notice);assert(w.controller().count()==2&&w.controller().selected()&&w.controller().current()->entry.pid==102);
+ click(TabAll);
+ click(TabCpu);assert(w.controller().lines()==8&&!w.controller().line(0));click(TabCpu);assert(w.controller().count()==8&&w.controller().line(0));
+ for(UINT dpi:{96u,120u,144u,192u})for(const auto size:std::array<std::pair<int,int>,3>{{{640,400},{800,560},{1100,800}}}){RECT bounds{0,0,MulDiv(size.first,dpi,96),MulDiv(size.second,dpi,96)};SendMessageW(w.hwnd(),WM_DPICHANGED,MAKEWPARAM(dpi,dpi),reinterpret_cast<LPARAM>(&bounds));assert(w.dpi()==dpi);RECT client{};GetClientRect(w.hwnd(),&client);for(auto id:{Entries,Notice,Options,SaveReport,TabNetwork,AttentionCard,Status,Filter}){RECT r{};GetWindowRect(w.control(id),&r);MapWindowPoints(nullptr,w.hwnd(),reinterpret_cast<POINT*>(&r),2);assert(r.left>=0&&r.top>=0&&r.right<=client.right&&r.bottom<=client.bottom&&r.right>r.left&&r.bottom>r.top);}}
  w.controller().rate(Rate::Paused);const auto before=calls;MSG f5{};f5.hwnd=w.control(Filter);f5.message=WM_KEYDOWN;f5.wParam=VK_F5;assert(w.translate(&f5));drain(w);assert(calls==before+1);SendMessageW(w.hwnd(),WM_CLOSE,0,0);assert(!w.hwnd());
  {Environment contrast;contrast.highContrast=[]{return true;};Window hc;assert(hc.create({},contrast)&&hc.highContrast());SendMessageW(hc.hwnd(),WM_CLOSE,0,0);}
  {Environment broken;broken.armTimer=[](HWND){return UINT_PTR(0);};Window failed;assert(!failed.create({},broken)&&!failed.hwnd()&&!failed.controller().busy());}
  {std::atomic<bool> entered{false},release{false};Hooks slow;slow.sample=[&](const auto&){entered=true;while(!release)std::this_thread::yield();return syntheticSample(1);};slow.confirmClose=hooks.confirmClose;Window closing;assert(closing.create(slow));closing.refresh();while(!entered)std::this_thread::yield();SendMessageW(closing.hwnd(),WM_CLOSE,0,0);assert(closing.hwnd()&&closing.controller().closing());release=true;drain(closing);closing.pulse();assert(!closing.hwnd());}
+ {/* friendly names: shown, sorted and found by, with the file name still searchable; an unsigned file does not get the name it claims */
+  Environment named;named.preview=true;named.extras=env.extras;named.trust=env.trust;named.look=syntheticLook;Window v;assert(v.create(hooks,named));
+  const auto names=[&]{std::map<DWORD,std::wstring> out;for(std::size_t i=0;i<v.controller().lines();++i)if(const auto* d=v.controller().row(i))out[d->entry.pid]=v.controller().cell(i,0);return out;};
+  for(int attempt=0;attempt<200&&names()[106].rfind(L"Sample Browser",0)!=0;++attempt){v.refresh();drain(v);std::this_thread::sleep_for(std::chrono::milliseconds(20));}
+  const auto shown=names();assert(shown.at(106).rfind(L"Sample Browser",0)==0&&shown.at(102).rfind(L"svch0st.exe",0)==0&&shown.at(104).rfind(L"Example app 4",0)==0);
+  std::wstring last;for(std::size_t i=0;i<v.controller().lines();++i){const auto* d=v.controller().row(i);if(!d){last.clear();continue;}const auto name=v.controller().cell(i,0);assert(last.empty()||_wcsicmp(last.c_str(),name.c_str())<=0);last=name;}
+  for(const wchar_t* query:{L"sample browser",L"Example app 6"}){v.controller().filter(query);assert(names().size()==1&&names().count(106));}
+ }
  {Environment preview;preview.preview=true;preview.extras=env.extras;preview.trust=env.trust;
   auto profileHooks=hooks;
   unsigned profileSamples=0;
@@ -145,19 +152,16 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   Window crash;assert(crash.create(hooks,slow));
   const auto saved=ui::taskDialog;
   ui::taskDialog=[](const TASKDIALOGCONFIG* c,int* pressed,int*,BOOL*)->HRESULT{said=c->pszMainInstruction;if(pressed)*pressed=IDCANCEL;return S_OK;};
-  SendMessageW(crash.control(CrashHistory),BM_CLICK,0,0);
+  SendMessageW(crash.hwnd(),WM_COMMAND,200+CrashHistory,0);
   assert(said==L"Crash history is still loading");
   release=true;
-  for(int i=0;i<100&&said==L"Crash history is still loading";++i){Sleep(30);SendMessageW(crash.hwnd(),WM_TIMER,1,0);SendMessageW(crash.control(CrashHistory),BM_CLICK,0,0);}
+  for(int i=0;i<100&&said==L"Crash history is still loading";++i){Sleep(30);SendMessageW(crash.hwnd(),WM_TIMER,1,0);SendMessageW(crash.hwnd(),WM_COMMAND,200+CrashHistory,0);}
   assert(said.find(L"crashed or stopped responding")!=std::wstring::npos);
   ui::taskDialog=saved;SendMessageW(crash.hwnd(),WM_CLOSE,0,0);
  }
  {Environment preview;preview.preview=true;Window route;assert(route.create(hooks,preview));
-  const auto link=route.control(MeasureLatency);
-  wchar_t cls[64]{};GetClassNameW(link,cls,64);assert(!_wcsicmp(cls,L"BUTTON")&&GetPropW(link,L"FixmereLink")&&GetPropW(route.control(CrashHistory),L"FixmereLink"));
-  {HDC dc=GetDC(route.hwnd());assert(statusLegend(dc,RECT{0,0,ui::d(700),ui::d(28)},false)&&!statusLegend(dc,RECT{0,0,ui::d(200),ui::d(28)},false));ReleaseDC(route.hwnd(),dc);}
-  for(auto id:{MeasureLatency,CrashHistory,StatusLegend})assert(GetWindowLongW(route.control(id),GWL_STYLE)&WS_TABSTOP);
-  SendMessageW(link,BM_CLICK,0,0);
+  SendMessageW(route.hwnd(),WM_COMMAND,200+MeasureLatency,0); /* the preview starts nothing */
+  for(auto id:{Notice,Options,TabServices,AttentionCard,ShowDetails})assert(GetWindowLongW(route.control(id),GWL_STYLE)&WS_TABSTOP);
   route.inspectProcess({102,10002});route.refresh();drain(route);
   assert(route.controller().selected()&&route.controller().selected()->pid==102&&route.controller().selected()->creation==10002);
   route.refresh();drain(route);

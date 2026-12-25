@@ -336,36 +336,53 @@ class Image:
                     and all(self.map(v)[1].code() for v in values))
         return False
 
-    def action_table(self, addr, starts, handlers):
-        # MSVC compressed exception data. Follow a language handler's FuncInfo
-        # to a short unwind map of funclet RVAs (one-byte counts and links).
-        for tail in handlers:
-            handler, record = struct.unpack_from('<II', self.raw, tail)
-            if not record or record >= addr:
-                continue
-            try:
-                if not self.map(handler)[1].code():
-                    continue
-                info = self.data(record, 9)
-                if self.raw[info] != 0x28:
-                    continue
-                table = self.word(info+1)
-                if not table < addr < table+636 or (addr-table-2) % 5:
-                    continue
-                count = self.raw[self.data(table, 1)]
-                if count & 1 or count < 4:
-                    continue
-                size = 1 + 5*(count >> 1)
-                pos = self.data(table, size)
-                if addr+4 > table+size or self.word(info+5) != table+size:
-                    continue
-                self.data(table+size, 1)
-                if all(self.raw[pos+i] == (14 if i == 1 else 46)
-                       and self.word(pos+i+1) in starts for i in range(1, size, 5)):
-                    return True
-            except (ValueError, struct.error):
-                continue
-        return False
+    def packed(self, addr):
+        # One number of MSVC's compressed exception data and the address behind it; the low bits give its length.
+        first = self.raw[self.data(addr, 1)]
+        length = next((n for n, bits in ((1, 1), (2, 3), (3, 7), (4, 15)) if first & bits == bits >> 1), 5)
+        value = int.from_bytes(self.raw[(pos := self.data(addr, length)):pos+length], 'little')
+        return value >> (length if length < 5 else 8), addr+length
+
+    def func_info(self, tail, span):
+        # MSVC compressed FuncInfo (flags 0x28: an unwind map and an address-to-state map, nothing else). Returns the
+        # places of its 4-byte RVAs, or nothing unless both maps parse to the end and fit the function of this length.
+        handler, record = struct.unpack_from('<II', self.raw, tail)
+        try:
+            if not record or not self.map(handler)[1].code():
+                return ()
+            info = self.data(record, 9)
+            if self.raw[info] != 0x28:
+                return ()
+            fields = [record+1, record+5]
+            states, at = self.packed(self.word(info+1))
+            require(0 < states <= 4096)
+            for _ in range(states):
+                kind, at = self.packed(at)
+                if kind & 3:
+                    # A clean-up is a function, or a leaf thunk that has no exception-directory entry of its own.
+                    value = self.word(self.data(at, 4))
+                    require(self.map(value)[1].code())
+                    require(not any(begin < value < end for _, begin, end, _, _ in self.records))
+                    fields.append(at)
+                    at += 4
+                    if kind & 3 != 3:
+                        _, at = self.packed(at)
+            count, at = self.packed(self.word(info+5))
+            require(0 < count <= 65536)
+            place = 0
+            for _ in range(count):
+                step, at = self.packed(at)
+                state, at = self.packed(at)
+                place += step
+                require(place <= span and state <= states)
+            return fields
+        except (ValueError, struct.error):
+            return ()
+
+    def action_table(self, addr, length):
+        return any(field <= addr and addr+length <= field+4
+                   for _, begin, end, tail, flags in self.records if flags in (1, 2, 3)
+                   for field in self.func_info(tail, end-begin))
 
     def instruction(self, pos, addr, begin, end):
         raw = self.raw
@@ -491,20 +508,16 @@ class Image:
                     return 'exception-handler stub address'
                 return
             reason = None
-            starts, handlers = set(), set()
             if self.records is None:
                 self.records = tuple(self.functions())
-            for record, begin, end, tail, flags in self.records:
+            for record, begin, end, _, _ in self.records:
                 if pos in (record, record+4):
                     reason = 'exception-table function RVA'
                 elif begin <= addr < end:
                     reason = self.instruction(pos, addr, begin, end)
-                starts.add(begin)
-                if flags == 3:
-                    handlers.add(tail)
             if reason:
                 return reason
-            if s.readonly() and self.action_table(addr, starts, handlers):
+            if s.readonly() and self.action_table(addr, stop-pos):
                 return 'exception action RVA'
             if s.readonly() and addr % 4 + stop-pos <= 4 and self.volatile_entry(addr - addr % 4):
                 return 'volatile metadata RVA'

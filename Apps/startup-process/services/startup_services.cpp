@@ -33,6 +33,10 @@ bool dependencies(const Bytes& buffer,const wchar_t* pointer,std::vector<std::u1
  while(offset<count&&out.size()<maxDependencies){const auto begin=offset;while(offset<count&&unit(offset))++offset;if(offset==count||offset-begin>maxTextChars)return false;out.emplace_back(reinterpret_cast<const char16_t*>(pointer)+begin,offset-begin);++offset;if(offset<count&&!unit(offset))return true;}return false;
 }
 bool ordinary(DWORD type){const auto base=type&SERVICE_WIN32;return (base==SERVICE_WIN32_OWN_PROCESS||base==SERVICE_WIN32_SHARE_PROCESS)&&!(type&SERVICE_DRIVER)&&!(type&~(SERVICE_WIN32|SERVICE_INTERACTIVE_PROCESS|0x40u|0x80u));}
+// Readable is wider than ordinary: a running shared service that Windows gave its own process reports own|share, and a Store app's service has the package flag.
+constexpr DWORD packageService=0x200;
+bool readable(DWORD type){return (type&SERVICE_WIN32)&&!(type&SERVICE_DRIVER)&&!(type&~(SERVICE_WIN32|SERVICE_INTERACTIVE_PROCESS|0x40u|0x80u|packageService));}
+bool sameType(DWORD running,DWORD configured){return running==configured||((configured&SERVICE_WIN32_SHARE_PROCESS)&&running==(configured|SERVICE_WIN32_OWN_PROCESS));}
 std::optional<startup_core::Start> startType(DWORD n){switch(n){case SERVICE_AUTO_START:return startup_core::Start::Automatic;case SERVICE_DEMAND_START:return startup_core::Start::Manual;case SERVICE_DISABLED:return startup_core::Start::Disabled;case SERVICE_BOOT_START:return startup_core::Start::Boot;case SERVICE_SYSTEM_START:return startup_core::Start::System;default:return {};}}
 template<class Query> DWORD queryBuffer(Query query,std::size_t minimum,Bytes& bytes,const Cancel& cancel){
  for(unsigned attempt=0;attempt<3;++attempt){if(stopped(cancel))return ERROR_CANCELLED;DWORD needed=0;const BOOL probe=query(nullptr,0,&needed);if(!probe){const auto e=last();if(e!=ERROR_INSUFFICIENT_BUFFER)return e;}if(needed<minimum)return ERROR_INVALID_DATA;if(needed>maxConfigBytes)return ERROR_FILE_TOO_LARGE;
@@ -48,9 +52,13 @@ void optionalConfig(SC_HANDLE handle,DWORD level,Field<std::uint32_t>& field,con
 void description(SC_HANDLE handle,Entry& entry,const Cancel& cancel){Bytes bytes;const auto e=queryBuffer([&](LPBYTE p,DWORD size,LPDWORD needed){return QueryServiceConfig2W(handle,SERVICE_CONFIG_DESCRIPTION,p,size,needed);},sizeof(SERVICE_DESCRIPTIONW),bytes,cancel);if(e){failed(entry.description,e);return;}SERVICE_DESCRIPTIONW value{};std::memcpy(&value,bytes.data(),sizeof(value));std::u16string text;if(!boundedText(bytes,value.lpDescription,text)){failed(entry.description,ERROR_INVALID_DATA);return;}entry.description={State::Known,std::move(text),0};}
 Status statusValue(const SERVICE_STATUS_PROCESS& value){return {value.dwServiceType,value.dwCurrentState,value.dwControlsAccepted,value.dwProcessId,value.dwCheckPoint,value.dwWaitHint,value.dwWin32ExitCode,value.dwServiceSpecificExitCode,value.dwServiceFlags};}
 void status(SC_HANDLE handle,Entry& entry,const Cancel& cancel){if(stopped(cancel)){failed(entry.status,ERROR_CANCELLED);return;}SERVICE_STATUS_PROCESS value{};DWORD needed=0;if(!QueryServiceStatusEx(handle,SC_STATUS_PROCESS_INFO,reinterpret_cast<LPBYTE>(&value),sizeof(value),&needed)){const bool had=entry.status.state==State::Known;failed(entry.status,last());if(had)entry.status.state=State::Stale;return;}if(value.dwCurrentState<SERVICE_STOPPED||value.dwCurrentState>SERVICE_PAUSED){failed(entry.status,ERROR_INVALID_DATA);return;}entry.status={State::Known,statusValue(value),0};}
+// Where svchost finds the DLL: under Parameters, else in the service's own key. A per-user copy (CDPUserSvc_1a2b3c) keeps it only in the service it was made from.
 void serviceDll(const std::u16string& name,Entry& entry,const Cancel& cancel){DWORD e=0;RawValue value;
- {Key key(entry.cleanupError);if(stopped(cancel))e=ERROR_CANCELLED;else e=static_cast<DWORD>(RegOpenKeyExW(HKEY_LOCAL_MACHINE,(L"SYSTEM\\CurrentControlSet\\Services\\"+wide(name)+L"\\Parameters").c_str(),0,KEY_QUERY_VALUE,&key.value));
+ const auto own=L"SYSTEM\\CurrentControlSet\\Services\\"+wide(name);std::vector<std::wstring> places{own+L"\\Parameters",own};
+ if(entry.serviceType.value&SERVICE_USERSERVICE_INSTANCE){const auto made=own.substr(0,own.rfind(L'_'));places.push_back(made+L"\\Parameters");places.push_back(made);}
+ for(const auto& place:places){Key key(entry.cleanupError);if(stopped(cancel))e=ERROR_CANCELLED;else e=static_cast<DWORD>(RegOpenKeyExW(HKEY_LOCAL_MACHINE,place.c_str(),0,KEY_QUERY_VALUE,&key.value));
   if(!e){for(unsigned attempt=0;attempt<3;++attempt){if(stopped(cancel)){e=ERROR_CANCELLED;break;}DWORD type=0,needed=0;e=static_cast<DWORD>(RegQueryValueExW(key.value,L"ServiceDll",nullptr,&type,nullptr,&needed));if(e)break;if(needed>maxDllBytes){e=ERROR_FILE_TOO_LARGE;break;}Bytes bytes(std::max<DWORD>(needed,1));DWORD actual=needed,actualType=0;e=static_cast<DWORD>(RegQueryValueExW(key.value,L"ServiceDll",nullptr,&actualType,bytes.data(),&actual));if(e==ERROR_MORE_DATA){e=ERROR_RETRY;continue;}if(e)break;if(actual>needed||actualType!=type){e=ERROR_RETRY;continue;}bytes.resize(actual);value={type,std::move(bytes)};e=0;break;}}
+  if(e!=ERROR_FILE_NOT_FOUND&&e!=ERROR_PATH_NOT_FOUND)break;
  }
  if(e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND){entry.serviceDll.state=State::Empty;entry.serviceDllText.state=State::Empty;return;}if(e){failed(entry.serviceDll,e);failed(entry.serviceDllText,e);return;}entry.serviceDll={State::Known,value,0};
  if(value.type!=REG_SZ&&value.type!=REG_EXPAND_SZ){failed(entry.serviceDllText,ERROR_DATATYPE_MISMATCH);entry.serviceDllText.state=State::Unsupported;return;}
@@ -63,10 +71,10 @@ void canonical(Entry& entry){auto& raw=std::get<startup_core::ServiceState>(entr
 }
 void assess(Entry& entry){
  if(!entry.configComplete)return;entry.snapshot.state=State::Known;const auto consider=[&](State state,std::uint32_t e){if(state!=State::Known&&state!=State::Empty){entry.snapshot.state=State::Partial;if(!entry.error)entry.error=e?e:ERROR_INVALID_DATA;}};
- consider(entry.description.state,entry.description.error);consider(entry.delayedAuto.state,entry.delayedAuto.error);consider(entry.launchProtection.state,entry.launchProtection.error);consider(entry.status.state,entry.status.error);consider(entry.serviceDllText.state,entry.serviceDllText.error);
+ /* the description is only text: Windows' own services can lack it (15100, 2), and it is no part of the snapshot */consider(entry.delayedAuto.state,entry.delayedAuto.error);consider(entry.launchProtection.state,entry.launchProtection.error);consider(entry.status.state,entry.status.error);consider(entry.serviceDllText.state,entry.serviceDllText.error);
  entry.safety.ordinaryService=ordinary(entry.serviceType.value);entry.safety.protectedTarget=entry.launchProtection.state==State::Known&&entry.launchProtection.value!=SERVICE_LAUNCH_PROTECTED_NONE;
- if(!entry.safety.ordinaryService||!startType(entry.startType.value)||entry.startType.value==SERVICE_BOOT_START||entry.startType.value==SERVICE_SYSTEM_START){entry.snapshot.state=State::Unsupported;if(!entry.error)entry.error=ERROR_NOT_SUPPORTED;}
- if(entry.status.state==State::Known&&entry.status.value.type!=entry.serviceType.value){entry.snapshot.state=State::Stale;entry.error=ERROR_RETRY;}
+ if(!readable(entry.serviceType.value)||!startType(entry.startType.value)||entry.startType.value==SERVICE_BOOT_START||entry.startType.value==SERVICE_SYSTEM_START){entry.snapshot.state=State::Unsupported;if(!entry.error)entry.error=ERROR_NOT_SUPPORTED;}
+ if(entry.status.state==State::Known&&!sameType(entry.status.value.type,entry.serviceType.value)){entry.snapshot.state=State::Stale;entry.error=ERROR_RETRY;}
  // This provider makes no publisher/criticality claim. Even complete config
  // and an unprotected state cannot make an ordinary service action-eligible.
  entry.safety.assessment=State::Pending;entry.safety.verifiedNonMicrosoft=false;entry.ownership=Ownership::Unknown;canonical(entry);
@@ -78,7 +86,7 @@ void readConfiguration(SC_HANDLE handle,const std::u16string& name,Entry& entry,
  optionalConfig(handle,SERVICE_CONFIG_LAUNCH_PROTECTED,entry.launchProtection,cancel);
  description(handle,entry,cancel);
  status(handle,entry,cancel);
- if(entry.serviceType.value&SERVICE_WIN32_SHARE_PROCESS)serviceDll(name,entry,cancel);
+ if(entry.serviceType.value&SERVICE_WIN32_SHARE_PROCESS||entry.binaryPath.value.find(u"\\svchost.exe")!=std::u16string::npos)serviceDll(name,entry,cancel);
  else{entry.serviceDll.state=State::Empty;entry.serviceDllText.state=State::Empty;}
 }
 Entry observeConfiguration(SC_HANDLE handle,const std::u16string& name,const Cancel& cancel){
@@ -91,7 +99,7 @@ Entry observeConfiguration(SC_HANDLE handle,const std::u16string& name,const Can
 }
 Entry readOne(SC_HANDLE manager,const std::u16string& name,const std::u16string& display,const SERVICE_STATUS_PROCESS* initial,const Cancel& cancel){Entry entry;entry.snapshot.id=startup_core::ServiceId{u"",name};startup_core::ServiceState empty;empty.start=static_cast<startup_core::Start>(255);entry.snapshot.raw=std::move(empty);entry.displayName={State::Known,display,0};if(initial)entry.status={State::Known,statusValue(*initial),0};
  {Handle handle(entry.cleanupError);
-  if(initial&&!ordinary(initial->dwServiceType)){entry.snapshot.state=State::Unsupported;entry.error=ERROR_NOT_SUPPORTED;}
+  if(initial&&!readable(initial->dwServiceType)){entry.snapshot.state=State::Unsupported;entry.error=ERROR_NOT_SUPPORTED;}
   else if(stopped(cancel)){entry.snapshot.state=State::Partial;entry.error=ERROR_CANCELLED;}
   else if(!(handle.value=OpenServiceW(manager,wide(name).c_str(),SERVICE_QUERY_CONFIG|SERVICE_QUERY_STATUS))){entry.error=last();entry.snapshot.state=failureState(entry.error);}
   else readConfiguration(handle.value,name,entry,cancel);

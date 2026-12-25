@@ -71,5 +71,12 @@ int main(){
  // Ranked views and Needs attention stay flat.
  c.view([](const Display& d){return static_cast<double>(d.entry.pid);});assert(c.lines()==c.count()&&!c.line(0)&&pid(c,0)==50);
  c.view(nullptr);assert(c.lines()==10&&header(c,Group::Apps)==0u);
+ /* The tabs: chosen sections make one list without headers; the counts do not depend on what the list shows. */
+ const auto bit=[](Group x){return 1u<<static_cast<unsigned>(x);};
+ c.view(nullptr,{},bit(Group::Background));assert(c.lines()==1&&c.count()==1&&pid(c,0)==50);
+ c.view(nullptr,{},bit(Group::Windows)|bit(Group::Services)|bit(Group::System));assert(c.count()==4&&c.lines()==3&&c.line(0)->d);
+ {const auto n=c.sectionCounts();assert(n[0]==4&&n[1]==1&&n[2]==1&&n[3]==2&&n[4]==1);}
+ assert(c.selectIdentity({31,1031})&&c.selected()->pid==31); /* opens the folded program */
+ c.view(nullptr);assert(header(c,Group::Apps)==0u);
  std::cout<<"PASS Fixmere Monitor sections: rules, apps with their helpers, folds with sums, open/close, header selection, sort inside sections, search opens all, ranked views flat\n";
 }

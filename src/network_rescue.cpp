@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cwctype>
 #include "native_ui.hpp"
+#include "ui_choice.hpp"
 #include "hive_chooser.hpp"
 #include "tool_links.hpp"
 #include "grouped_list.hpp"
@@ -783,18 +784,22 @@ static void networkLayout(HWND w){
  const int width=MulDiv(r.right,96,int(ui::dpi)),height=MulDiv(r.bottom,96,int(ui::dpi));
  const int span=width-48;
  ui::place(ui::brandControl,24,16,40,40);ui::place(networkTitle,80,12,span-56,34);ui::place(networkSubtitle,80,48,span-56,23);
+ const int cardHeight=showDownload?progress_card::height(downloadCard(downloadState,GetTickCount64()),span-32)+4:0;
+ const int locationHeight=downloadState.catalogUnreachable?44:26;
+ // A short window (1080p at 200%) has no room for the notice, the download card and the list: the card says more, so the notice makes way.
+ const bool crowded=showDownload&&182+cardHeight+locationHeight+20+42+54+8>height-48;
+ const int up=crowded?52:0;
+ ShowWindow(noticeLabel,crowded?SW_HIDE:SW_SHOWNA);
  ui::place(noticeLabel,24,82,span,40);
- const int commandY=134;
+ const int commandY=134-up;
  ui::place(scanButton,24,commandY,140,36);
  ui::place(importButton,174,commandY,142,36);
  ui::place(packButton,326,commandY,162,36);
  ui::place(onlineButton,498,commandY,130,36);
  ui::place(folderButton,peSession()?326:638,commandY,96,36);
- int paneY=182;
+ int paneY=182-up;
  if(showDownload){
-  const int cardHeight=progress_card::height(downloadCard(downloadState,GetTickCount64()),span-32)+4;
   ui::place(catalogProgress,40,paneY+4,span-32,cardHeight);
-  const int locationHeight=downloadState.catalogUnreachable?44:26;
   ui::place(downloadLocation,40,paneY+cardHeight+7,span-208,locationHeight);
   ui::place(cancelButton,width-180,paneY+cardHeight+5,140,30);
   paneY+=cardHeight+locationHeight+20;
@@ -805,14 +810,17 @@ static void networkLayout(HWND w){
  if(workVisible){ui::place(progressCard,40,paneY,span-32,74);paneY+=80;}
  const int actionY=height-44;
  const int tableTop=paneY+42;
- const int detailHeight=156;
- int tableHeight=std::max(54,actionY-detailHeight-tableTop-28);
+ constexpr int fullDetail=156;
+ // With a progress card on a short window the details have no room above the bottom bar: the list keeps it until the card is gone.
+ const bool detailRoom=actionY-4>=tableTop+54+12+112;
+ int tableHeight=std::max(54,detailRoom?actionY-fullDetail-tableTop-28:actionY-tableTop-22);
+ for(auto control:{installedTitle,installedBox,hardwareButton,copyButton,detailsLabel,statusBox})ShowWindow(control,detailRoom&&!showPack?SW_SHOWNA:SW_HIDE);
  const int count=ListView_GetItemCount(listBox);
  RECT lastItem{};
  if(!showPack&&count&&ListView_GetItemRect(listBox,count-1,&lastItem,LVIR_BOUNDS)&&ListView_GetTopIndex(listBox)==0)
   tableHeight=(std::min)(tableHeight,(std::max)(54,MulDiv(lastItem.bottom+2,96,int(ui::dpi))));
  ui::clearCards(w);
- if(showDownload)ui::card(w,24,182,span,paneY-190);
+ if(showDownload)ui::card(w,24,182-up,span,paneY-190+up);
  ui::actionBar(w,actionY-4);
  ui::place(closeButton,width-112,actionY,88,34);
  ui::place(summaryLabel,40,paneY+5,span-452,32);
@@ -826,30 +834,34 @@ static void networkLayout(HWND w){
  const int columns[]={viewWidth-driverWidth-stateWidth-actionWidth-originWidth,stateWidth,driverWidth,actionWidth,originWidth};
  for(int i=0;i<5;++i)ListView_SetColumnWidth(listBox,i,columns[i]);
  const int detailsY=tableTop+tableHeight+12;
+ const int detailHeight=std::clamp(actionY-12-detailsY,112,fullDetail); // a short screen (1080p at 200%) leaves less room
  const int installedWidth=(span-12)*42/100;
  const int offerX=24+installedWidth+12,offerWidth=span-installedWidth-12;
  if(showPack){
   ui::card(w,24,paneY,span,actionY-paneY-12);
   ui::place(summaryLabel,40,paneY+4,span-220,34);
   ui::place(packFilter,width-232,paneY+6,188,28);
-  ui::place(packList,32,tableTop,span-16,std::max(60,actionY-tableTop-18));
+  ui::place(packList,32,tableTop,span-16,std::max(54,actionY-tableTop-18));
   const int fixed[]={ui::d(128),ui::d(104),ui::d(88),ui::d(240)};
   ListView_SetColumnWidth(packList,0,viewWidth-fixed[0]-fixed[1]-fixed[2]-fixed[3]);
   for(int i=0;i<4;++i)ListView_SetColumnWidth(packList,i+1,fixed[i]);
   ui::place(packUpdate,24,actionY,144,34);
   ui::place(packFolder,178,actionY,144,34);
+ }else if(!detailRoom){
+  ui::card(w,24,paneY,span,tableTop+tableHeight+6-paneY);
+  ui::place(installButton,0,0,0,0);ui::place(rollbackButton,0,0,0,0);
  }else{
   ui::card(w,24,paneY,span,tableTop+tableHeight+6-paneY);
   ui::card(w,24,detailsY,installedWidth,detailHeight);
   ui::card(w,offerX,detailsY,offerWidth,detailHeight);
   ui::place(installedTitle,40,detailsY+8,installedWidth-30,22);
-  ui::place(installedBox,40,detailsY+35,installedWidth-30,80);
-  ui::place(hardwareButton,40,detailsY+116,126,30);
-  ui::place(copyButton,174,detailsY+116,88,30);
+  ui::place(installedBox,40,detailsY+35,installedWidth-30,detailHeight-76);
+  ui::place(hardwareButton,40,detailsY+detailHeight-40,126,30);
+  ui::place(copyButton,174,detailsY+detailHeight-40,88,30);
   ui::place(detailsLabel,offerX+16,detailsY+8,offerWidth-32,22);
-  ui::place(statusBox,offerX+16,detailsY+34,offerWidth-32,78);
-  ui::place(installButton,offerX+16,detailsY+116,184,30);
-  ui::place(rollbackButton,offerX+208,detailsY+116,118,30);
+  ui::place(statusBox,offerX+16,detailsY+34,offerWidth-32,detailHeight-78);
+  ui::place(installButton,offerX+16,detailsY+detailHeight-40,184,30);
+  ui::place(rollbackButton,offerX+208,detailsY+detailHeight-40,118,30);
  }
  ui::laidOut(w);
 }
@@ -1188,8 +1200,11 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
     fixtureRun.places={{2001,Where::Usb,L"Next to Fixmere",L"Travels with the toolkit and works with PE Builder.",LR"(C:\Fixmere-Data\Drivers\Network)",{246920470,1283487916},204050000000},
      {2002,Where::ThisPc,L"This Windows account",L"Available to your account on this PC.",LR"(C:\)" LR"(Users\Tech\AppData\Local\Fixmere\Drivers\Network)",{246920470,1283487916},204050000000},
      {2003,Where::Shared,L"Shared on this PC",L"Requires administrator permission. Remains after Fixmere cleanup.",LR"(C:\Fixmere\Fixmere Network\Drivers\Network)",{246920470,1283487916},204050000000}};
+    if(wcsstr(GetCommandLineW(),L"--fixture-place-mixed")){fixtureRun.places[1].readOnly=true;fixtureRun.places[2].free=900000000;}
     Where ignored{};choosePackPlace(w,fixtureRun,ignored);
    }
+   if(wcsstr(GetCommandLineW(),L"--fixture-choose")){inventory.complete=true;confirmPack(w,true);}
+   if(wcsstr(GetCommandLineW(),L"--fixture-drivers"))pickCatalogDriver(w,network_catalog::loadInventory(fs::current_path()));
    if(wcsstr(GetCommandLineW(),L"--fixture-rescan")){
     showVirtual=true;SendMessageW(virtualButton,BM_SETCHECK,BST_CHECKED,0);renderRows(0);
     showDownload=true;scanning=true;checkingUpdates=true;

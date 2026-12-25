@@ -127,6 +127,42 @@ class UnwindPointer(unittest.TestCase):
             self.assertFalse(self.check(**change), change)
 
 
+class CompressedFuncInfo(unittest.TestCase):
+    """The addresses of an x64 compressed FuncInfo are fields only when the whole record proves right."""
+    def check(self, flags=0x28, kind=0x0e, funclet=0x1010, states=0x2060, step=0x20, state=2, handler=0x1100,
+              label=0x645, length=2):
+        text = scan.Section('.text', 0x1000, 0x400, 0x600, 0x200, 0x60000020)
+        rdata = scan.Section('.rdata', 0x2000, 0x600, 0x800, 0x200, 0x40000040)
+        raw = bytearray(0x800)
+        struct.pack_into('<II', raw, 0x600, handler, 0x2040)
+        struct.pack_into('<BII', raw, 0x640, flags, 0x2049, states)
+        struct.pack_into('<BBIB', raw, 0x649, 2, kind, funclet, 0x40)
+        raw[0x660:0x663] = bytes((2, step, state))
+        image = FakeImage(bytes(raw), [text, rdata])
+        for name in ('packed', 'func_info'):
+            setattr(image, name, getattr(scan.Image, name).__get__(image))
+        image.records = ((0, 0x1010, 0x1020, 0, 0), (0, 0x1100, 0x1120, 0x600, 2))
+        return scan.Image.action_table(image, 0x2000 + label - 0x600, length)
+
+    def test_every_place_inside_an_address_is_a_field(self):
+        for label in (0x641, 0x642, 0x643, 0x645, 0x646, 0x647, 0x64b, 0x64d):
+            self.assertTrue(self.check(label=label), label)
+        self.assertTrue(self.check(kind=0x0a))      # a clean-up that also names its object
+        self.assertTrue(self.check(funclet=0x1031))  # a leaf thunk without an exception-directory entry
+
+    def test_anything_else_is_refused(self):
+        for change in ({'flags': 0x38}, {'funclet': 0x1011}, {'funclet': 0x2010}, {'states': 0x2070}, {'states': 0x9000},
+                       {'step': 0x42}, {'state': 4}, {'handler': 0x2040}, {'label': 0x640}, {'label': 0x644},
+                       {'label': 0x648}, {'label': 0x64e}, {'length': 5}):
+            self.assertFalse(self.check(**change), change)
+
+    def test_packed_numbers(self):
+        for data, value in ((b'\x0e', 7), (b'\x01\x01', 64), (b'\x03\x00\x01', 0x2000), (b'\x07\x00\x00\x01', 0x100000),
+                            (b'\x0f\x04\x03\x02\x01', 0x01020304)):
+            image = FakeImage(data + bytes(8), [scan.Section('.rdata', 0x2000, 0, 8, 8, 0x40000040)])
+            self.assertEqual(scan.Image.packed(image, 0x2000), (value, 0x2000 + len(data)))
+
+
 class PrivacyScan(unittest.TestCase):
     """Only the linker's own addresses are blanked before the privacy scan; text next to them stays."""
     def test_addresses_are_blanked_and_text_stays(self):

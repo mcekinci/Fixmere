@@ -1,4 +1,5 @@
 #pragma once
+#include <memory>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -16,6 +17,9 @@
 // Every reading says whether it was read; nothing unread is ever shown as zero.
 namespace processes_ui::extras {
 struct Gpu {double engine3d=0.0,video=0.0,copy=0.0,other=0.0;double busiest()const{double v=engine3d;for(double e:{video,copy,other})v=v>e?v:e;return v;}};
+// A graphics adapter by the number Windows gives it (LUID). Software: Windows' own renderer, not a real GPU.
+struct Adapter {std::uint64_t id=0;std::wstring name;bool software=false;};
+using GpuMap=std::map<std::uint64_t,Gpu>;
 struct Net {int established=0,listening=0;std::vector<unsigned short> ports;};
 // Per process, -1 when it could not be read (protected processes).
 struct Counts {double handles=-1.0,gdi=-1.0,user=-1.0,privateMB=-1.0;};
@@ -27,7 +31,38 @@ struct Crashes {int crashes=0,hangs=0;std::wstring module;};
 // windows: processes with a visible top-level window, true when one of them is marked not responding.
 // crashes: by lower-case program file name ("chrome.exe"), including programs that are not running.
 // services: running services by the process that hosts them, as their short names ("Dhcp, EventLog").
-struct Reading {bool gpuRead=false,netRead=false,windowsRead=false,crashesRead=false,servicesRead=false;std::map<DWORD,std::wstring> services;std::map<DWORD,Gpu> gpu;std::map<DWORD,Net> net;std::map<DWORD,Counts> counts;std::map<DWORD,bool> windows;std::set<DWORD> suspended;Pressure pressure;std::map<std::wstring,Crashes> crashes;};
+struct Reading {bool gpuRead=false,netRead=false,windowsRead=false,crashesRead=false,servicesRead=false;std::map<DWORD,std::wstring> services;std::map<DWORD,GpuMap> gpu;std::vector<Adapter> adapters;std::map<DWORD,Net> net;std::map<DWORD,Counts> counts;std::map<DWORD,bool> windows;std::set<DWORD> suspended;Pressure pressure;std::map<std::wstring,Crashes> crashes;};
+// Software renderers count only on a PC without a real GPU (a virtual machine).
+inline bool countedGpu(const std::vector<Adapter>& adapters,std::uint64_t id){
+ bool real=false;for(const auto& a:adapters)if(!a.software){if(a.id==id)return true;real=true;}
+ return !real;
+}
+// How busy each GPU is: programs share an engine, so one GPU's engine is their sum, and the GPU is as busy as its busiest engine. GPUs are never added together.
+inline std::map<std::uint64_t,double> gpuLoads(const Reading& r){
+ GpuMap sums;for(const auto& a:r.adapters)if(countedGpu(r.adapters,a.id))sums[a.id];
+ for(const auto& process:r.gpu)for(const auto& [id,g]:process.second)if(countedGpu(r.adapters,id)){auto& s=sums[id];s.engine3d+=g.engine3d;s.video+=g.video;s.copy+=g.copy;s.other+=g.other;}
+ std::map<std::uint64_t,double> out;for(const auto& [id,s]:sums)out[id]=(std::min)(100.0,s.busiest());return out;
+}
+inline std::pair<std::uint64_t,double> busiestGpu(const std::map<std::uint64_t,double>& loads){std::pair<std::uint64_t,double> out{0,0.0};bool any=false;for(const auto& l:loads)if(!any||l.second>out.second){out=l;any=true;}return out;}
+// The GPU one program uses most.
+inline std::pair<std::uint64_t,double> programGpu(const Reading& r,DWORD pid){
+ std::map<std::uint64_t,double> loads;const auto found=r.gpu.find(pid);if(found!=r.gpu.end())for(const auto& [id,g]:found->second)if(countedGpu(r.adapters,id))loads[id]=(std::min)(100.0,g.busiest());
+ return busiestGpu(loads);
+}
+// "Intel(R) Iris(R) Xe Graphics" -> "Intel Iris Xe Graphics". Two of the same card get a number.
+inline std::wstring gpuName(const std::vector<Adapter>& adapters,std::uint64_t id){
+ const auto plain=[](std::wstring s){for(const wchar_t* mark:{L"(R)",L"(TM)",L"(r)",L"(tm)"})for(std::size_t at;(at=s.find(mark))!=std::wstring::npos;)s.erase(at,wcslen(mark));return s;};
+ std::wstring name;int same=0,which=0;for(const auto& a:adapters)if(a.id==id)name=plain(a.name);
+ if(name.empty())return L"GPU";
+ for(const auto& a:adapters)if(plain(a.name)==name){++same;if(a.id==id)which=same;}
+ return same>1?name+L" "+std::to_wstring(which):name;
+}
+// The maker alone when that tells the GPUs apart, for places with little room.
+inline std::wstring gpuShortName(const std::vector<Adapter>& adapters,std::uint64_t id){
+ const auto name=gpuName(adapters,id),maker=name.substr(0,name.find(L' '));
+ for(const auto& a:adapters)if(a.id!=id&&countedGpu(adapters,a.id)&&gpuName(adapters,a.id).rfind(maker,0)==0)return name;
+ return maker;
+}
 enum class NetworkSource {Unavailable,Sampler,PhysicalAdapters};
 struct Octets {std::uint64_t rx=0,tx=0;};
 struct NetworkCounters {
@@ -49,6 +84,8 @@ inline std::optional<std::pair<double,double>> networkRate(const NetworkCounters
 NetworkCounters readAdapters();
 // "pid_1234_luid_0x0_0x1_phys_0_eng_3_engtype_VideoDecode" -> pid 1234, engine type "VideoDecode".
 bool parseInstance(const std::wstring& instance,DWORD& pid,std::wstring& engine);
+// The GPU in such a name, 0 when it has none.
+std::uint64_t instanceGpu(const std::wstring& instance);
 void addEngine(Gpu& gpu,const std::wstring& engine,double percent);
 void readCounts(Reading& out);
 void readWindows(Reading& out);
@@ -60,4 +97,10 @@ class Reader {struct State;State* state_=nullptr;public:Reader();~Reader();Reade
 std::wstring runtimeDigest(const std::wstring& path);
 bool matchesRuntimeFile(const std::wstring& root,const std::wstring& path,const std::wstring& relative,const std::wstring& digest);
 verdicts::Trust trust(const std::wstring& path);
+// How a program presents itself: the name in its version data, or for a Store app the name and logo Windows shows in Start.
+struct AppLook {std::wstring name;bool store=false;std::shared_ptr<HICON__> icon;};
+// Would this logo (32-bit pixels, plain colours) be lost on the white list? True for the white, see-through logos made for dark taskbars.
+bool lostOnWhite(const std::vector<DWORD>& pixels);
+std::wstring storeOrOwn(const std::wstring& file,const std::wstring& store,const std::wstring& own);
+AppLook appLook(const std::wstring& path,DWORD pid);
 }

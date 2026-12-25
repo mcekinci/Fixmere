@@ -8,6 +8,7 @@
 #define NOMINMAX
 #include "fixmere_sensors_sources.hpp"
 #include "native_ui.hpp"
+#include "ui_choice.hpp"
 #include "grouped_list.hpp"
 #include "portable_settings.hpp"
 #include "fixmere_local.hpp"
@@ -633,7 +634,7 @@ void askPawn(){
  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS|TDF_SIZE_TO_CONTENT;c.pszWindowTitle=L"Fixmere Sensors";c.pszMainIcon=TD_INFORMATION_ICON;
  c.pszMainInstruction=L"Show the processor temperature, power and throttling?";c.pszContent=L"Windows does not report them without a driver. PawnIO is the free, signed driver that LibreHardwareMonitor also uses; Fixmere Sensors only reads the processor's sensors through it.";
  c.pszVerificationText=L"Keep PawnIO installed on this PC";c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=401;
- int pressed=IDCANCEL;BOOL keep=FALSE;if(FAILED(ui::taskDialog(&c,&pressed,nullptr,&keep))||pressed!=401)return;
+ BOOL keep=FALSE;if(ui::askChoice(c,{{{401,0xE896},{402,0xE72A}}},&keep)!=401)return;
  app.installing=true;refresh();const HWND target=app.window;const auto folder=app.pawnFolder;const bool kept=keep!=FALSE;
  try{
   app.installer=std::thread([target,folder,kept]{

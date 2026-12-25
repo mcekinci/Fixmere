@@ -1,5 +1,8 @@
 #include "startup_sources.hpp"
+#include "service_eligibility.hpp"
 #include <winsvc.h>
+#include <shobjidl.h>
+#include <shlguid.h>
 #include <cassert>
 #include <iostream>
 int main(){using namespace startup_sources;using startup_core::State;auto operation=std::make_shared<startup_ui::Operation>();
@@ -78,5 +81,33 @@ int main(){using namespace startup_sources;using startup_core::State;auto operat
  hooks.history=[](const startup_registry::Cancel&)->History{throw 42;};data=read(hooks,operation);assert(data.sources.back().state==State::Failed&&data.sources.back().error&&data.entries.size()==4);
  hooks.machineHistory=[](const startup_registry::Cancel& cancel){assert(!cancel());History h;h.state=State::Denied;h.error=ERROR_ACCESS_DENIED;return h;};data=read(hooks,operation);assert(data.sources.size()==14&&data.sources.back().id==17&&data.sources.back().state==State::Denied&&data.sources[12].state==State::Failed);assert(startup_ui::prepare(data)->data.entries.size()==4);
  hooks.machineHistory={};operation->cancel();registry=folders=0;data=read(hooks,operation);assert(!registry&&!folders&&data.entries.empty()&&data.sources.back().state==State::Pending);
+ {
+  // A shortcut in a startup folder shows the program and arguments it names, even when that program is gone.
+  wchar_t folder[MAX_PATH]{};assert(GetTempPathW(MAX_PATH,folder));
+  const std::wstring file=std::wstring(folder)+L"fixmere-startup-"+std::to_wstring(GetCurrentProcessId())+L".lnk";
+  assert(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)));
+  IShellLinkW* link=nullptr;IPersistFile* stored=nullptr;
+  assert(SUCCEEDED(CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_IShellLinkW,reinterpret_cast<void**>(&link))));
+  assert(SUCCEEDED(link->SetPath(L"C:\\Missing folder\\vendor.exe"))&&SUCCEEDED(link->SetArguments(L"--tray")));
+  assert(SUCCEEDED(link->QueryInterface(IID_IPersistFile,reinterpret_cast<void**>(&stored)))&&SUCCEEDED(stored->Save(file.c_str(),TRUE)));
+  stored->Release();link->Release();
+  const auto found=shortcut(file);assert(found.path==L"C:\\Missing folder\\vendor.exe"&&found.arguments==L"--tray");
+  Readers only;only.folders=[&](startup_folders::Scope scope,const startup_folders::Cancel&){
+   startup_folders::Result result;result.scope=scope;result.state=State::Known;if(scope!=startup_folders::Scope::User)return result;
+   startup_folders::Entry row;row.snapshot.state=State::Known;row.snapshot.raw=startup_core::FolderState{};
+   row.snapshot.id=startup_core::FolderId{u"",std::u16string(file.begin(),file.end()),false};result.entries.push_back(row);return result;};
+  auto rows=read(only,std::make_shared<startup_ui::Operation>());
+  assert(rows.entries.size()==1&&rows.entries[0].command==L"\"C:\\Missing folder\\vendor.exe\" --tray");
+  assert(rows.entries[0].publisherImages==std::vector<std::wstring>{L"C:\\Missing folder\\vendor.exe"});
+  DeleteFileW(file.c_str());assert(shortcut(file).path.empty());CoUninitialize();
+ }
+ {
+  // A Windows class names its DLL; an unknown one, a bad one and one this account overrides stay without.
+  const std::wstring shell=L"{00021401-0000-0000-C000-000000000046}"; // ShellLink, on every Windows
+  assert(startup_ui::fold(classImage(shell)).find(L"\\system32\\")!=std::wstring::npos);
+  assert(classImage(L"{00000000-1111-2222-3333-444444444444}").empty()&&classImage(L"").empty()&&classImage(L"..\\..\\x").empty());
+  startup_services::Entry shared;shared.configComplete=true;shared.serviceType={State::Known,SERVICE_WIN32_SHARE_PROCESS,0};shared.binaryPath={State::Known,u"C:\\Windows\\system32\\lsass.exe",0};
+  assert(startup_owner::serviceImages(shared,L"C:\\Windows",false).executable==L"C:\\Windows\\system32\\lsass.exe"&&startup_owner::serviceImages(shared,L"C:\\Windows").executable.empty());
+ }
  std::cout<<"PASS native Startup inventory joins exact eight registry and two folder sources; pending/denied preserved, no unproved mutation authority\n";
 }

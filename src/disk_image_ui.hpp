@@ -1,10 +1,12 @@
 #include "native_ui.hpp"
-#include "ui_radio.hpp"
+#include "ui_choice.hpp"
 #include "grouped_list.hpp"
 #include "hive_chooser.hpp"
 #include "fixmere_local.hpp"
 #include "drive_health_ui.hpp"
 #include "disk_inventory_native.hpp"
+#include "disk_map_style.hpp"
+#include "partition_ui.hpp"
 #include "fixmere_disk_snapshot_record.hpp"
 #include "network_catalog_paths.hpp"
 #include "image_naming.hpp"
@@ -113,6 +115,11 @@ static const wchar_t*restoreAction(){return inPlace()?L"Restore the ticked parti
 constexpr int Operations=5; // copy, capture, verify, clone, restore
 static HICON operationIcons[Operations]{};
 static bool ownedOperationIcon[Operations]{};
+// Partitions is a page of its own over the whole area beside the side bar; the image pages' controls hide while it shows. Drive Health opens its own window.
+constexpr int PartitionsButton=125,HealthButton=126;
+constexpr bool partitionsReady=false; /* held back until the engine has changed a real disk, not only virtual ones; true brings the page back, with its Home link */
+static partition_ui::Page partitions;static bool partitionsShown=false;static std::vector<HWND> partitionsHid;
+static void showPartitions(HWND w,bool on);
 static physical::Disk captureDisk;
 static std::vector<live::Volume> captureVolumes;
 static std::wstring captureDescription;
@@ -472,7 +479,7 @@ static std::wstring progressLine(unsigned phase,ULONGLONG done,ULONGLONG total,U
  if(ms>=2000&&done){auto rate=done*1000/ms;line+=L" | "+std::to_wstring(rate/1000000)+L" MB/s";if(total>done&&rate)line+=L" | "+duration((total-done)/rate)+L" left";}
  return line+L" | elapsed "+duration(ms/1000);}
 static bool closeAfterJob=false;
-static void busy(HWND w,bool running){for(int id:{100,101,102,104,108,112,114,115,116,117,118,130,131,132,133,134,136,138,167,168,211,111,120,121,122,123,124,201,202,204,205})EnableWindow(GetDlgItem(w,id),!running);EnableWindow(GetDlgItem(w,106),running);if(running)EnableWindow(GetDlgItem(w,105),FALSE);if(!running)modeChanged(w);}
+static void busy(HWND w,bool running){for(int id:{100,101,102,104,108,112,114,115,116,117,118,130,131,132,133,134,136,138,167,168,211,111,120,121,122,123,124,PartitionsButton,HealthButton,201,202,204,205})EnableWindow(GetDlgItem(w,id),!running);EnableWindow(GetDlgItem(w,106),running);if(running)EnableWindow(GetDlgItem(w,105),FALSE);if(!running)modeChanged(w);}
 static bool discardCapture(const CaptureDiscard& pending){
  const auto journal=journalPath(pending.image);
  Journal current;
@@ -628,7 +635,7 @@ static bool offerResume(HWND w,CaptureStart& capture,CaptureDiscard& discard){
   :L"Resume the capture\nIf the EFI partition was already copied, Fixmere Disk keeps that copy. It checks the other saved data against the source. If that data has changed, the capture starts over.";
  TASKDIALOG_BUTTON choices[]={{IDYES,resumeText},{IDNO,L"Start a new capture\nFixmere Disk discards the interrupted capture and any snapshots it can verify after you confirm Start."}};
  c.pButtons=legacy?choices+1:choices;c.cButtons=legacy?1:2;c.nDefaultButton=IDCANCEL;c.dwCommonButtons=TDCBF_CANCEL_BUTTON;
- const int answer=ui::askConfig(c);if(answer!=IDNO&&(legacy||answer!=IDYES))return false;
+ const int answer=ui::askChoice(c,{{{IDYES,0xE768},{IDNO,0xE72C}}});if(answer!=IDNO&&(legacy||answer!=IDYES))return false;
  if(answer==IDYES){
   capture.resuming=true;capture.destination=std::move(image);
   capture.level=j.compression;capture.freeSpace=capture.live&&j.free;capture.journal=std::move(j);
@@ -857,7 +864,7 @@ static void addLayoutTip(HWND w,HWND control){if(!layoutTip){layoutTip=CreateWin
 // Small icons of the image list at the current DPI; the previous list is destroyed, so call again after a DPI change.
 static void loadImageIcons(){HIMAGELIST icons=ImageList_Create(ui::d(16),ui::d(16),ILC_COLOR32|ILC_MASK,2,0);SHSTOCKICONINFO folder{sizeof(folder)};if(SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER,SHGSI_ICON|SHGSI_SMALLICON,&folder))){ImageList_AddIcon(icons,folder.hIcon);DestroyIcon(folder.hIcon);}
  HICON image=ui::icon(107,16);if(!image){SHSTOCKICONINFO disk{sizeof(disk)};if(SUCCEEDED(SHGetStockIconInfo(SIID_DRIVEFIXED,SHGSI_ICON|SHGSI_SMALLICON,&disk)))image=disk.hIcon;}ImageList_AddIcon(icons,image);if(auto old=ListView_SetImageList(imagesList,icons,LVSIL_SMALL))ImageList_Destroy(old);}
-static COLORREF kindColor(const std::wstring&k){if(ui::highContrast)return ui::accent;return k==L"EFI"?RGB(214,140,40):k==L"MSR"?RGB(140,150,160):k==L"Recovery"?RGB(40,140,120):k==L"Other"||k==L"Linux"?RGB(120,90,170):ui::accent;}
+using disk_map::kindColor;
 // Left: disk icon, "Disk 0" / "Image" and its size and type. Right: the model or image name, then one box per
 // partition (coloured stripe by type, number - label (letter), type, used bar, used / size).
 static void drawDisk(HWND owner,HDC dc,RECT r,const MapRow&row,bool compact,const wchar_t*empty,double progress=-1){
@@ -887,17 +894,14 @@ static void drawDisk(HWND owner,HDC dc,RECT r,const MapRow&row,bool compact,cons
   for(int i=0;i<n;++i)if(!pinned[size_t(i)]){widths[size_t(i)]=int(double(std::max(free,0))*double(segs[size_t(i)].length)/double(std::max<uint64_t>(rest,1)));if(widths[size_t(i)]<least){pinned[size_t(i)]=1;widths[size_t(i)]=least;again=true;}}
   if(!again)break;}
  struct Named {std::wstring text;COLORREF color;};std::vector<Named> names; // parts too narrow for their own label
- const auto mix=[](COLORREF c,double keep){return RGB(int(GetRValue(c)*keep+255*(1-keep)),int(GetGValue(c)*keep+255*(1-keep)),int(GetBValue(c)*keep+255*(1-keep)));};
  int x=strip.left;
  for(int i=0;i<n;++i){auto&g=segs[size_t(i)];const int width=i==n-1?int(strip.right)-x:widths[size_t(i)];RECT b{x,strip.top,x+width,strip.bottom};x+=width+gap;
   // One block per part: a light tint of its type colour, the used space filled from the left in a stronger shade.
   const COLORREF hue=g.part?kindColor(g.part->kind):ui::ruleStrong();COLORREF good,ignored;ui::tone(1,good,ignored);
-  const COLORREF back=ui::highContrast?GetSysColor(COLOR_WINDOW):g.part?mix(hue,0.10):g.kind==2?good:ui::tintSoft();
   const bool replaced=g.part&&std::find(row.replaced.begin(),row.replaced.end(),std::make_pair(g.start,g.length))!=row.replaced.end();
-  ui::roundRect(dc,b,ui::d(5),back,ui::highContrast?ui::ink:g.part?mix(hue,0.35):ui::hairline());
+  if(g.part)disk_map::part(dc,b,hue);else disk_map::space(dc,b,g.kind==2?good:ui::tintSoft());
   if(replaced){RECT mark=b;InflateRect(&mark,-ui::d(3),-ui::d(3));mark.bottom=mark.top+ui::d(3);if(mark.right>mark.left)ui::roundRect(dc,mark,ui::d(1),ui::accent,CLR_NONE);}
-  if(g.part&&g.part->used&&progress<0&&width>=ui::d(44)){RECT used=b;InflateRect(&used,-1,-1);used.right=used.left+LONG(double(used.right-used.left)*std::min(1.0,double(g.part->used)/double(std::max<uint64_t>(g.part->length,1))));
-   if(used.right-used.left>=ui::d(4))ui::roundRect(dc,used,ui::d(4),ui::highContrast?GetSysColor(COLOR_BTNFACE):mix(hue,0.28),CLR_NONE);}
+  if(g.part&&g.part->used&&progress<0&&width>=ui::d(44))disk_map::used(dc,b,hue,double(g.part->used)/double(std::max<uint64_t>(g.part->length,1)));
   if(progress>=0){double reached=double(limit)*progress,start=double(g.start); /* bytes of this disk already copied */
    if(!row.replaced.empty()){double ticked=0,before=0;for(const auto& range:row.replaced){ticked+=double(range.second);if(range.first<g.start)before+=double(range.second);} /* in-place restore: progress runs over the ticked partitions only */
     reached=replaced?ticked*progress:-1.0;start=before;}
@@ -1195,7 +1199,7 @@ static bool droppable(const std::wstring&path){WIN32_FILE_ATTRIBUTE_DATA a{};if(
 static void addImageFolder(const std::wstring&folder){auto hidden=savedFolders(L"Hidden");const auto before=hidden.size();dropFolder(hidden,folder);hidden.erase(std::remove_if(hidden.begin(),hidden.end(),[&](const std::wstring&h){return !_wcsicmp(fs::path(h).parent_path().wstring().c_str(),folder.c_str());}),hidden.end());if(hidden.size()!=before)saveFolders(hidden,L"Hidden");auto list=savedFolders();if(hasFolder(list,folder))return;list.push_back(folder);saveFolders(list);}
 // A card arrived or left: the lists refresh; a newly arrived card is selected in Capture (or as the restore
 // destination). Nothing starts by itself.
-static void devicesChanged(HWND w){if(!job&&!resultShown&&hardwareMode())listOffline(w,true);}
+static void devicesChanged(HWND w){if(partitions.window())partitions.refresh();if(!job&&!resultShown&&hardwareMode())listOffline(w,true);}
 static void finishHardwareScan(HWND w){
  if(!hardwareScan||!hardwareScan->done)return;
  hardwareScan->worker.join();auto completed=std::move(hardwareScan);KillTimer(w,4);
@@ -1255,7 +1259,14 @@ static void imageLayout(HWND w){if(imageLayingOut)return;imageLayingOut=true;REC
  place(ui::brandControl,24,16,40,40);
  int y=84;place(groupImages,26,y,rail-48,18);y+=24;
  for(int i:{1,4,2}){place(GetDlgItem(w,120+i),12,y,rail-24,40);y+=44;}
- y+=14;place(groupDisks,26,y,rail-48,18);y+=24;place(GetDlgItem(w,123),12,y,rail-24,40);
+ y+=14;place(groupDisks,26,y,rail-48,18);y+=24;for(int id:{PartitionsButton,123,HealthButton}){if(id==PartitionsButton&&!partitionsReady)continue;place(GetDlgItem(w,id),12,y,rail-24,40);y+=44;}
+ if(partitionsShown){
+  std::vector<HWND> rest;for(HWND c=GetWindow(w,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT))if(c!=partitions.window()&&(GetWindowLongPtrW(c,GWL_STYLE)&WS_VISIBLE)&&std::none_of(positions.begin(),positions.end(),[c](const auto& p){return p.first==c;}))rest.push_back(c);
+  for(HWND c:rest){ShowWindow(c,SW_HIDE);partitionsHid.push_back(c);}
+  for(const auto& p:positions)SetWindowPos(p.first,nullptr,p.second.left,p.second.top,p.second.right-p.second.left,p.second.bottom-p.second.top,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOCOPYBITS);
+  ShowScrollBar(w,SB_VERT,FALSE);GetClientRect(w,&rc);SetWindowPos(partitions.window(),HWND_BOTTOM,ui::d(rail),0,std::max(1,int(rc.right)-ui::d(rail)),rc.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+  ui::composite(w,false);imageLayingOut=false;RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);return;
+ }
  place(heading,80,12,m==4&&!jobView?240:width-104,34);
  place(subtitle,80,48,width-104,23);place(stepper,x+span-430,14,430,32);
  auto show=[](HWND c,bool v){if(bool(GetWindowLongPtrW(c,GWL_STYLE)&WS_VISIBLE)!=v)ShowWindow(c,v?SW_SHOWNA:SW_HIDE);};
@@ -1352,6 +1363,28 @@ static void imageLayout(HWND w){if(imageLayingOut)return;imageLayingOut=true;REC
  SetWindowPos(actionFooter,HWND_TOP,ui::d(x),ui::d(actionFooterTop),ui::d(x+span)-ui::d(x),rc.bottom-ui::d(actionFooterTop),SWP_NOACTIVATE|SWP_NOCOPYBITS);for(int id:actionIds)SetWindowPos(GetDlgItem(w,id),HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
  // Not ui::laidOut: WS_CLIPCHILDREN keeps InvalidateRect off the children, and this layout flips button props (FixmereGlyphOnly) that need a repaint. Paint now, before WM_SIZE returns.
  ui::composite(w,!IsWindowVisible(imagesList)&&!IsWindowVisible(partsList));imageLayingOut=false;RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);}
+// Writes down the old layout, then carries out the plan. Runs on the page's worker.
+[[maybe_unused]] static partition::Outcome applyPartitions(const partition::Drive& d,const std::vector<partition::Step>& steps,std::function<bool(std::size_t)> before){
+ SYSTEMTIME t{};GetLocalTime(&t);wchar_t name[64]{};swprintf_s(name,L"\\%04u-%02u-%02u %02u%02u%02u disk %u.txt",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,d.number);
+ auto folder=fixmere_local::folder();if(!folder.empty()){folder+=L"\\Partition layouts";CreateDirectoryW(folder.c_str(),nullptr);}
+ partition::Outcome out;if(folder.empty()||!atomic_text_save::save(folder+name,partition::record(d,steps),atomic_text_save::Mode::CreateOnly)){out.error=L"Fixmere could not write down the old layout first, so nothing was changed. Check that this PC's disk has free space.";return out;}
+ return partition::run(d,steps,{partition::readDrives,partition::windows,std::move(before)});
+}
+static void showPartitions(HWND w,bool on){
+ if(on==partitionsShown)return;
+ if(on){
+  partition_ui::Hooks hooks;
+#ifdef IMAGE_UI_START_TEST
+  hooks.read=[]{return std::vector<partition::Drive>{};};
+#else
+  hooks.reclaimable=partition::reclaimable;hooks.apply=applyPartitions;
+#endif
+  hooks.working=[w](bool on){for(int id:{121,122,123,124,PartitionsButton,HealthButton})EnableWindow(GetDlgItem(w,id),!on);keepAwake(on?ES_CONTINUOUS|ES_SYSTEM_REQUIRED:ES_CONTINUOUS);};
+  if(!partitions.window()&&!partitions.create(w,std::move(hooks)))return;
+  imageStop(w);imageScroll=0;partitionsShown=true;SetPropW(GetDlgItem(w,PartitionsButton),L"FixmerePrimary",(HANDLE)1);RemovePropW(GetDlgItem(w,120+operation),L"FixmerePrimary");imageLayout(w);return;
+ }
+ partitionsShown=false;RemovePropW(GetDlgItem(w,PartitionsButton),L"FixmerePrimary");ShowWindow(partitions.window(),SW_HIDE);for(HWND c:partitionsHid)ShowWindow(c,SW_SHOWNA);partitionsHid.clear();ShowScrollBar(w,SB_VERT,TRUE);
+}
 // Wheel, scrollbar and focus move the page with ui::scrollBy (no relayout per step); imageLayout still places at y-scroll on size and content changes. The action footer stays put.
 static void scrollImage(HWND w,int requested){
  RECT client{};GetClientRect(w,&client);const int next=std::clamp(requested,0,std::max(0,imageContentHeight-MulDiv(client.bottom,96,ui::dpi))),shift=imageScroll-next,delta=ui::d(imageScroll)-ui::d(next);if(!shift)return;
@@ -1360,6 +1393,7 @@ static void scrollImage(HWND w,int requested){
 }
 static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLORSTATIC&&bannerBody&&HWND(b)==statusBox)return statusTint(HDC(a));if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;switch(m){case WM_CREATE:{ui::init(w);ui::surface(w);actionFooter=ui::canvasText(w,L"",214,nullptr,SS_OWNERDRAW|SS_NOTIFY|WS_CLIPSIBLINGS);heading=ui::canvasText(w,L"Fixmere Disk",1,ui::title);subtitle=ui::canvasText(w,L"",2);ui::secondary(subtitle);groupImages=ui::canvasText(w,L"Images",6,ui::captionFont);groupDisks=ui::canvasText(w,L"Disks",7,ui::captionFont);ui::secondary(groupImages);ui::secondary(groupDisks);
  for(int i=1;i<Operations;++i){const wchar_t* labels[]={L"",L"Capture disk",L"Verify image",L"Clone disks",L"Restore image"};SetPropW(ui::button(w,labels[i],120+i,i==operation),L"FixmereNav",(HANDLE)1);const int resources[]={102,107,133,134,109};operationIcons[i]=ui::icon(resources[i],20);if(!operationIcons[i]){const SHSTOCKICONID stock[]={SIID_DOCASSOC,SIID_DRIVEFIXED,SIID_SHIELD,SIID_DRIVENET,SIID_DRIVEREMOVE};SHSTOCKICONINFO icon{sizeof(icon)};if(SUCCEEDED(SHGetStockIconInfo(stock[i],SHGSI_ICON|SHGSI_SMALLICON,&icon))){operationIcons[i]=icon.hIcon;ownedOperationIcon[i]=true;}}}
+ for(const auto& [id,label]:{std::pair<int,const wchar_t*>{PartitionsButton,L"Partitions"},{HealthButton,L"Drive Health"}})if(partitionsReady||id!=PartitionsButton)SetPropW(ui::button(w,label,id),L"FixmereNav",(HANDLE)1);
  sourceLabel=ui::text(w,L"",3,ui::section);sourceBox=edit(w,201);destinationLabel=ui::text(w,L"",4,ui::section);destinationBox=edit(w,202);nameLabel=ui::text(w,L"Name",206);nameBox=edit(w,204);patternLabel=ui::text(w,L"Pattern",207);patternBox=edit(w,205);namingHelp=ui::text(w,L"",208,ui::captionFont);ui::secondary(namingHelp);
  ui::button(w,L"Other image...",100);ui::button(w,L"Choose...",101);ui::button(w,L"Refresh disks",102);ui::button(w,L"Test speed",161);liveBox=CreateWindowW(L"BUTTON",L"Live clone (copy a mounted or running disk)",WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,w,(HMENU)112,nullptr,nullptr);SendMessageW(liveBox,WM_SETFONT,(WPARAM)ui::body,FALSE);
  compressionLabel=ui::text(w,L"Compression",210);
@@ -1389,25 +1423,27 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
  fixButton=ui::button(w,L"Restart as administrator",146);{DEV_BROADCAST_DEVICEINTERFACE_W filter{sizeof(filter),DBT_DEVTYP_DEVICEINTERFACE};filter.dbcc_classguid=diskInterface;RegisterDeviceNotificationW(w,&filter,DEVICE_NOTIFY_WINDOW_HANDLE);}ShowWindow(fixButton,SW_HIDE);DragAcceptFiles(w,TRUE);for(UINT message:{UINT(WM_DROPFILES),UINT(WM_COPYDATA),UINT(0x0049)})ChangeWindowMessageFilterEx(w,message,MSGFLT_ALLOW,nullptr); /* drops from a non-elevated Explorer */namingEdit=true;SetWindowTextW(nameBox,L"");SendMessageW(nameBox,EM_SETCUEBANNER,TRUE,(LPARAM)L"Optional");SetWindowTextW(patternBox,image_naming::defaultPattern);try{imageRunId=image_naming::randomId();}catch(const std::exception&){}namingEdit=false;for(HWND c=GetWindow(w,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT))SetWindowSubclass(c,imageFocusProc,22,0);modeChanged(w);return 0;}
  case WM_SIZE:imageLayout(w);return 0;
  case WM_VSCROLL:{SCROLLINFO info{sizeof(info),SIF_ALL};GetScrollInfo(w,SB_VERT,&info);int position=imageScroll;switch(LOWORD(a)){case SB_TOP:position=0;break;case SB_BOTTOM:position=imageContentHeight;break;case SB_LINEUP:position-=28;break;case SB_LINEDOWN:position+=28;break;case SB_PAGEUP:position-=int(info.nPage);break;case SB_PAGEDOWN:position+=int(info.nPage);break;case SB_THUMBTRACK:position=info.nTrackPos;break;}imageStop(w);scrollImage(w,position);return 0;}
- case WM_MOUSEWHEEL:{UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);RECT client{};GetClientRect(w,&client);imageGlide=std::clamp((imageGliding?imageGlide:imageScroll)-imageWheel.distance(GET_WHEEL_DELTA_WPARAM(a),lines,MulDiv(client.bottom,96,int(ui::dpi))),0,std::max(0,imageContentHeight-MulDiv(client.bottom,96,int(ui::dpi))));if(GET_WHEEL_DELTA_WPARAM(a)%WHEEL_DELTA==0&&ui::glideOn()){imageGliding=true;SetTimer(w,23,15,nullptr);}else scrollImage(w,imageGlide);return 0;}
+ case WM_MOUSEWHEEL:if(partitionsShown){SendMessageW(partitions.view(),m,a,b);return 0;}{UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);RECT client{};GetClientRect(w,&client);imageGlide=std::clamp((imageGliding?imageGlide:imageScroll)-imageWheel.distance(GET_WHEEL_DELTA_WPARAM(a),lines,MulDiv(client.bottom,96,int(ui::dpi))),0,std::max(0,imageContentHeight-MulDiv(client.bottom,96,int(ui::dpi))));if(GET_WHEEL_DELTA_WPARAM(a)%WHEEL_DELTA==0&&ui::glideOn()){imageGliding=true;SetTimer(w,23,15,nullptr);}else scrollImage(w,imageGlide);return 0;}
  case WM_APP+9:ui::notify(w,L"Fixmere Disk",L"Image folder settings could not be saved",
   a?L"Fixmere Disk is using the settings from the portable drive.":L"The local settings could not be written.",TD_WARNING_ICON);return 0;
  case WM_APP+8:if(IsWindow(HWND(b))&&GetParent(HWND(b))==w&&!pinnedAction(HWND(b))){RECT r{},view{};GetWindowRect(HWND(b),&r);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&r),2);GetClientRect(w,&view);view.bottom=ui::d(actionFooterTop);int position=imageScroll;if(r.top<0)position+=MulDiv(r.top-8,96,ui::dpi);else if(r.bottom>view.bottom)position+=MulDiv(r.bottom-view.bottom+8,96,ui::dpi);imageStop(w);scrollImage(w,position);}return 0;
  case WM_NOTIFY:{if(LRESULT drawn=0;ui::customDraw(b,drawn))return drawn;auto n=reinterpret_cast<NMHDR*>(b);if(n->hwndFrom==partsList&&n->code==LVN_ITEMCHANGED&&!job){resetReview(w);InvalidateRect(mapBox,nullptr,FALSE);return 0;}if(n->code==TTN_GETDISPINFOW&&n->hwndFrom==layoutTip){static std::wstring tipText;tipText=hoverBox>=0&&size_t(hoverBox)<hitBoxes.size()?hitBoxes[size_t(hoverBox)].tip:L"";reinterpret_cast<NMTTDISPINFOW*>(b)->lpszText=tipText.data();return 0;}if(n->idFrom==130&&!job)return imagesNotify(n);break;}
  case WM_DEVICECHANGE:if(a==DBT_DEVICEARRIVAL||a==DBT_DEVICEREMOVECOMPLETE)SetTimer(w,2,500,nullptr);return TRUE; // settle, then refresh once
  case WM_MEASUREITEM:{auto item=reinterpret_cast<MEASUREITEMSTRUCT*>(b);if(item->CtlID==104||item->CtlID==111){item->itemHeight=item->itemID==UINT(-1)?ui::d(40):ui::d(60);return TRUE;}break;}
- case WM_DROPFILES:{wchar_t path[32768]{};auto drop=reinterpret_cast<HDROP>(a);const bool got=DragQueryFileW(drop,0,path,32768)>0;DragFinish(drop);if(!got||job)return 0;
+ case WM_DROPFILES:{if(partitions.working()){DragFinish(HDROP(a));return 0;}showPartitions(w,false);wchar_t path[32768]{};auto drop=reinterpret_cast<HDROP>(a);const bool got=DragQueryFileW(drop,0,path,32768)>0;DragFinish(drop);if(!got||job)return 0;
   const DWORD at=GetFileAttributesW(path);if(!(at!=INVALID_FILE_ATTRIBUTES&&(at&FILE_ATTRIBUTE_DIRECTORY))&&!droppable(path)){status(toneWarn,L"Not a disk image: "+fs::path(path).filename().wstring(),L"Drop a Fixmere image (.wimg), a raw disk image (.img, .raw, .dd, .bin) or a folder that holds images.");return 0;}resultShown=false;
   if(at!=INVALID_FILE_ATTRIBUTES&&(at&FILE_ATTRIBUTE_DIRECTORY)){addImageFolder(path);if(mode()!=2&&mode()!=4)operation=4;modeChanged(w);return 0;}
   if(mode()!=2&&mode()!=4)operation=4;modeChanged(w);addImageFolder(fs::path(path).parent_path().wstring());refreshImages();SetWindowTextW(sourceBox,path);fillImagesList();return 0;}
  case WM_DRAWITEM:{auto item=reinterpret_cast<DRAWITEMSTRUCT*>(b);if(item->CtlID==104||item->CtlID==111){ui::buffered(item,drawDiskItem);return TRUE;}if(item->CtlID==140){ui::buffered(item,drawBanner);return TRUE;}if(item->CtlID==141){ui::buffered(item,drawProgress);return TRUE;}if(item->CtlID==145){ui::buffered(item,drawStepper);return TRUE;}}
-  if(reinterpret_cast<DRAWITEMSTRUCT*>(b)->hwndItem==actionFooter){ui::buffered(reinterpret_cast<DRAWITEMSTRUCT*>(b),[](DRAWITEMSTRUCT*d){RECT r=d->rcItem;FillRect(d->hDC,&r,ui::highContrast?GetSysColorBrush(COLOR_WINDOW):ui::canvas);RECT line{r.left,r.top,r.right,r.top+1};HBRUSH h=CreateSolidBrush(ui::hairline());FillRect(d->hDC,&line,h);DeleteObject(h);});return TRUE;}if(reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlID==113||reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlID==119){ui::buffered(reinterpret_cast<DRAWITEMSTRUCT*>(b),drawMap);return TRUE;}if(ui::drawButton(b)){auto p=reinterpret_cast<DRAWITEMSTRUCT*>(b);if(p->CtlID>=120&&p->CtlID<120+Operations){int i=int(p->CtlID)-120;if(operationIcons[i])DrawIconEx(p->hDC,p->rcItem.left+ui::d(14),p->rcItem.top+(p->rcItem.bottom-p->rcItem.top-ui::d(20))/2,operationIcons[i],ui::d(20),ui::d(20),0,nullptr,DI_NORMAL);}return TRUE;}break;case WM_CTLCOLORSTATIC:if(HWND(b)==actionFooter)return (LRESULT)ui::canvas;return ui::color((HDC)a,(HWND)b);
+  if(reinterpret_cast<DRAWITEMSTRUCT*>(b)->hwndItem==actionFooter){ui::buffered(reinterpret_cast<DRAWITEMSTRUCT*>(b),[](DRAWITEMSTRUCT*d){RECT r=d->rcItem;FillRect(d->hDC,&r,ui::highContrast?GetSysColorBrush(COLOR_WINDOW):ui::canvas);RECT line{r.left,r.top,r.right,r.top+1};HBRUSH h=CreateSolidBrush(ui::hairline());FillRect(d->hDC,&line,h);DeleteObject(h);});return TRUE;}if(reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlID==113||reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlID==119){ui::buffered(reinterpret_cast<DRAWITEMSTRUCT*>(b),drawMap);return TRUE;}if(ui::drawButton(b)){auto p=reinterpret_cast<DRAWITEMSTRUCT*>(b);if(p->CtlID>=120&&p->CtlID<120+Operations){int i=int(p->CtlID)-120;if(operationIcons[i])DrawIconEx(p->hDC,p->rcItem.left+ui::d(14),p->rcItem.top+(p->rcItem.bottom-p->rcItem.top-ui::d(20))/2,operationIcons[i],ui::d(20),ui::d(20),0,nullptr,DI_NORMAL);}else if(p->CtlID==PartitionsButton||p->CtlID==HealthButton)DrawIconEx(p->hDC,p->rcItem.left+ui::d(14),p->rcItem.top+(p->rcItem.bottom-p->rcItem.top-ui::d(20))/2,ui::icon(p->CtlID==PartitionsButton?131:124,20),ui::d(20),ui::d(20),0,nullptr,DI_NORMAL);return TRUE;}break;case WM_CTLCOLORSTATIC:if(HWND(b)==actionFooter)return (LRESULT)ui::canvas;return ui::color((HDC)a,(HWND)b);
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))break;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE: // High Contrast on or off: new colours, and the stock drop-down in High Contrast
   SendMessageW(w,WM_DPICHANGED,MAKEWPARAM(ui::dpi,ui::dpi),0);RedrawWindow(w,nullptr,nullptr,RDW_INVALIDATE|RDW_ERASE|RDW_ALLCHILDREN);return 0;
  case WM_MOVE:hideMapTip();break;
- case WM_DPICHANGED:ui::changeDpi(w,a,b);loadImageIcons();for(auto c:{diskCombo,targetCombo}){SendMessageW(c,CB_SETITEMHEIGHT,(WPARAM)-1,ui::d(40));SendMessageW(c,CB_SETITEMHEIGHT,0,ui::d(60));}imageLayout(w);return 0;
+ case WM_DPICHANGED:ui::changeDpi(w,a,b);loadImageIcons();for(auto c:{diskCombo,targetCombo}){SendMessageW(c,CB_SETITEMHEIGHT,(WPARAM)-1,ui::d(40));SendMessageW(c,CB_SETITEMHEIGHT,0,ui::d(60));}partitions.restyle();imageLayout(w);return 0;
  case WM_GETMINMAXINFO:((MINMAXINFO*)b)->ptMinTrackSize={ui::d(900),ui::d(440)};return 0;
- case WM_COMMAND:{int id=LOWORD(a),event=HIWORD(a);if(id>120&&id<120+Operations&&event==BN_CLICKED&&!job){operation=id-120;resultShown=false;modeChanged(w);return 0;}if((id==104||id==111)&&event==CBN_SELCHANGE&&!job){if(id==104)followDisk(w);else showHardwareSelection(w);return 0;}if((id==204||id==205)&&event==EN_CHANGE&&!job&&!namingEdit&&namingMode()){applyImageNaming(w,true);return 0;}if(id==138&&event==EN_CHANGE){imageFilter=text(searchBox);fillImagesList(false);return 0;}if((id==201||id==202)&&event==EN_CHANGE&&!job){static std::wstring seenSource;if(id==201){const auto now=text(sourceBox);if(resultShown&&now==seenSource)return 0; /* an image list refresh rewrote the same path: keep the result */ seenSource=now;}if(id==201||!namingEdit)resetReview(w);if(id==201&&(mode()==2||mode()==4)){loadImageLayout(text(sourceBox));if(mode()==4&&restoreStep==0)showHardwareSelection(w);if(mode()==2)verifyStatus();InvalidateRect(mapBox,nullptr,FALSE);InvalidateRect(layoutTop,nullptr,FALSE);}if(id==202&&!namingEdit&&namingMode()){savedImageDestination=text(destinationBox);manualSaveFolder=true;try{auto path=fullPath(savedImageDestination);if(normalFilePath(path))namingFolder=fs::path(path).parent_path().wstring();}catch(const std::exception&){}showHardwareSelection(w);}return 0;}if(event!=BN_CLICKED)return 0;
+ case WM_COMMAND:{int id=LOWORD(a),event=HIWORD(a);if(id==PartitionsButton&&event==BN_CLICKED&&!job){showPartitions(w,true);return 0;}
+  if(id==HealthButton&&event==BN_CLICKED){wchar_t self[32768]{};GetModuleFileNameW(nullptr,self,32768);tool_links::open(w,self,L"--drive-health",L"Drive Health");return 0;}
+  if(id>120&&id<120+Operations&&event==BN_CLICKED&&!job){showPartitions(w,false);operation=id-120;resultShown=false;modeChanged(w);return 0;}if((id==104||id==111)&&event==CBN_SELCHANGE&&!job){if(id==104)followDisk(w);else showHardwareSelection(w);return 0;}if((id==204||id==205)&&event==EN_CHANGE&&!job&&!namingEdit&&namingMode()){applyImageNaming(w,true);return 0;}if(id==138&&event==EN_CHANGE){imageFilter=text(searchBox);fillImagesList(false);return 0;}if((id==201||id==202)&&event==EN_CHANGE&&!job){static std::wstring seenSource;if(id==201){const auto now=text(sourceBox);if(resultShown&&now==seenSource)return 0; /* an image list refresh rewrote the same path: keep the result */ seenSource=now;}if(id==201||!namingEdit)resetReview(w);if(id==201&&(mode()==2||mode()==4)){loadImageLayout(text(sourceBox));if(mode()==4&&restoreStep==0)showHardwareSelection(w);if(mode()==2)verifyStatus();InvalidateRect(mapBox,nullptr,FALSE);InvalidateRect(layoutTop,nullptr,FALSE);}if(id==202&&!namingEdit&&namingMode()){savedImageDestination=text(destinationBox);manualSaveFolder=true;try{auto path=fullPath(savedImageDestination);if(normalFilePath(path))namingFolder=fs::path(path).parent_path().wstring();}catch(const std::exception&){}showHardwareSelection(w);}return 0;}if(event!=BN_CLICKED)return 0;
   if(id==106&&job){if(!job->cancel&&!confirmStop(w))return 0;if(!job)return 0; /* it finished while the dialog was open */job->cancel=true;status(toneWarn,L"Cancelling...",L"Waiting for the current read or write to finish. A disk being written is left incomplete; there is no rollback.");return 0;}if(job)return 0;
   switch(id){
    case 131:{std::wstring folder;if(hive_chooser::pickFolder(w,L"Add a folder that holds Fixmere images",folder,true)){addImageFolder(folder);addedImageFolder=folder;refreshImages();}break;}case 132:refreshImages();break;
@@ -1489,11 +1525,11 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
    headline=std::to_wstring(batchOk)+L" intact"+(batchHashed?L", "+std::to_wstring(batchHashed)+L" hashed only (no reference)":std::wstring())+L", "+std::to_wstring(batchBad)+L" failed"+(batchNotRun?L", "+std::to_wstring(batchNotRun)+L" not run":std::wstring());report+=L"\r\n\r\nFolder verification\r\n"+headline+L"\r\n"+report_privacy::redact(batchLines);message=batchLines+L"\r\nLast image:\r\n"+message;if(batchBad){result.success=false;shown.state=2;}batch.clear();lastSha.clear();}
   keepAwake(ES_CONTINUOUS);progress_card::taskbarProgress(w,0,0,result.success?TBPF_NOPROGRESS:TBPF_ERROR);progress_card::flashIfAway(w);
   resultShown=true;busy(w,false);status(result.success?toneGood:result.cancelled?toneWarn:toneBad,headline,message);EnableWindow(GetDlgItem(w,109),TRUE);imageLayout(w);if(closeAfterJob)SendMessageW(w,WM_CLOSE,0,0);}return 0;
- case WM_CLOSE:if(job&&!job->cancel&&!confirmStop(w))return 0;if(hardwareScan){hardwareClosing=true;ShowWindow(w,SW_HIDE);if(job)job->cancel=true;return 0;}if(imageScan){imageScanClose=true;imageScanAgain=false;ShowWindow(w,SW_HIDE);if(job)job->cancel=true;return 0;}if(job){job->cancel=true;closeAfterJob=true;status(toneWarn,L"Cancelling before closing",L"The window closes once the current read or write and cleanup finish.");return 0;}DestroyWindow(w);return 0;case WM_DESTROY:if(hardwareScan){hardwareScan->worker.join();hardwareScan.reset();}hardwareAgain=hardwareHotplug=hardwareClosing=false;speedStop=true;if(speedWorker.joinable())speedWorker.join();if(imageScan){if(imageScan->worker.joinable())imageScan->worker.join();imageScan.reset();}imageScanClose=imageScanAgain=false;progress_card::releaseTaskbar();for(int i=0;i<Operations;++i)if(ownedOperationIcon[i]&&operationIcons[i]){DestroyIcon(operationIcons[i]);operationIcons[i]=nullptr;ownedOperationIcon[i]=false;}ui::cleanup();PostQuitMessage(0);return 0;}
+ case WM_CLOSE:if(partitions.working()){ui::notify(w,L"Fixmere Disk",L"A disk is being changed",L"Wait until the plan is finished, or press Stop after this step.",TD_WARNING_ICON);return 0;}if(job&&!job->cancel&&!confirmStop(w))return 0;if(hardwareScan){hardwareClosing=true;ShowWindow(w,SW_HIDE);if(job)job->cancel=true;return 0;}if(imageScan){imageScanClose=true;imageScanAgain=false;ShowWindow(w,SW_HIDE);if(job)job->cancel=true;return 0;}if(job){job->cancel=true;closeAfterJob=true;status(toneWarn,L"Cancelling before closing",L"The window closes once the current read or write and cleanup finish.");return 0;}DestroyWindow(w);return 0;case WM_DESTROY:if(hardwareScan){hardwareScan->worker.join();hardwareScan.reset();}hardwareAgain=hardwareHotplug=hardwareClosing=false;speedStop=true;if(speedWorker.joinable())speedWorker.join();if(imageScan){if(imageScan->worker.joinable())imageScan->worker.join();imageScan.reset();}imageScanClose=imageScanAgain=false;progress_card::releaseTaskbar();for(int i=0;i<Operations;++i)if(ownedOperationIcon[i]&&operationIcons[i]){DestroyIcon(operationIcons[i]);operationIcons[i]=nullptr;ownedOperationIcon[i]=false;}ui::cleanup();PostQuitMessage(0);return 0;}
  return DefWindowProcW(w,m,a,b);}
 }
-int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){{const auto volume=tool_links::route(tool_links::Kind::Volume);int n=0;auto args=CommandLineToArgvW(GetCommandLineW(),&n);const bool health=volume||(args&&n==2&&!wcscmp(args[1],L"--drive-health"));
- if(args&&n==3&&!wcscmp(args[1],L"--mode"))operation=modeFromName(args[2],operation); // Home's Capture, Verify, Clone and Restore links
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){bool partitionsAtStart=false;{const auto volume=tool_links::route(tool_links::Kind::Volume);int n=0;auto args=CommandLineToArgvW(GetCommandLineW(),&n);const bool health=volume||(args&&n==2&&!wcscmp(args[1],L"--drive-health"));
+ if(args&&n==3&&!wcscmp(args[1],L"--mode"))partitionsAtStart=partitionsReady&&!_wcsicmp(args[2],L"partitions"),operation=modeFromName(args[2],operation); // Home's Capture, Verify, Clone and Restore links
  if(args)LocalFree(args);
  if(health){drive_health_ui::collect=[]{std::vector<drive_health::Drive> out;for(auto&d:physical::inventory())out.push_back({L"Disk "+(d.state.number==MAXDWORD?std::wstring(L"?"):std::to_wstring(d.state.number)),d.model,d.serial,d.bus,physical::capacityLabel(d.state.bytes),d.mounts,d.health});return out;};SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);ui::awareness();return drive_health_ui::run(instance,show,static_cast<unsigned>(volume));}} // --drive-health: the read-only Drive Health window
- ui::awareness();CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE); /* folder picker */SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&controls);WNDCLASSW c{};c.hInstance=instance;c.lpfnWndProc=window;c.lpszClassName=L"FixmereDisk";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);if(!RegisterClassW(&c))return 1;auto w=CreateWindowExW(WS_EX_COMPOSITED,c.lpszClassName,toolTitle,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN|WS_VSCROLL,CW_USEDEFAULT,CW_USEDEFAULT,1080,900,nullptr,nullptr,instance,nullptr);if(!w)return 1;ui::initialSize(w,1080,900);ShowWindow(w,show);MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(m.message==WM_KEYDOWN&&m.wParam==VK_F5){const int id=mode()==2||(mode()==4&&IsWindowVisible(GetDlgItem(w,131)))?132:102;if(IsWindowEnabled(GetDlgItem(w,id)))SendMessageW(w,WM_COMMAND,MAKEWPARAM(id,BN_CLICKED),LPARAM(GetDlgItem(w,id)));continue;}if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}return (int)m.wParam;}
+ ui::awareness();CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE); /* folder picker */CoInitializeSecurity(nullptr,-1,nullptr,nullptr,RPC_C_AUTHN_LEVEL_PKT_PRIVACY,RPC_C_IMP_LEVEL_IMPERSONATE,nullptr,0,nullptr); /* the Virtual Disk Service acts as the user */SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32|LOAD_LIBRARY_SEARCH_USER_DIRS);INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES|ICC_BAR_CLASSES};InitCommonControlsEx(&controls);WNDCLASSW c{};c.hInstance=instance;c.lpfnWndProc=window;c.lpszClassName=L"FixmereDisk";c.hCursor=LoadCursor(nullptr,IDC_ARROW);c.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);if(!RegisterClassW(&c))return 1;auto w=CreateWindowExW(WS_EX_COMPOSITED,c.lpszClassName,toolTitle,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN|WS_VSCROLL,CW_USEDEFAULT,CW_USEDEFAULT,1080,900,nullptr,nullptr,instance,nullptr);if(!w)return 1;ui::initialSize(w,1080,900);if(partitionsAtStart)showPartitions(w,true);ShowWindow(w,show);MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(m.message==WM_KEYDOWN&&m.wParam==VK_F5&&partitionsShown){partitions.refresh();continue;}if(m.message==WM_KEYDOWN&&m.wParam==VK_F5){const int id=mode()==2||(mode()==4&&IsWindowVisible(GetDlgItem(w,131)))?132:102;if(IsWindowEnabled(GetDlgItem(w,id)))SendMessageW(w,WM_COMMAND,MAKEWPARAM(id,BN_CLICKED),LPARAM(GetDlgItem(w,id)));continue;}if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}return (int)m.wParam;}

@@ -2,103 +2,80 @@
 #include <array>
 #include <algorithm>
 namespace processes_ui {
-enum Control {Heading,Subtitle,SearchLabel,Filter,RateLabel,RateCombo,Refresh,ShowExited,Entries,PaneLabel,PaneCombo,Reveal,Copy,End,EndTree,Reset,ClearHistory,FindScope,FindRun,Details,Chart,Status,Close,Cancel,Summary,Selected,Notice,
- TabAll,TabCpu,TabMemory,TabDisk,TabNetwork,TabGpu,OpenFolder,Properties,SaveReport,AttentionCard,ViewTitle,ViewHint,ShowPath,ShowAttention,MeasureLatency,CrashHistory,StatusLegend,ControlCount};
-enum Column {NameColumn,PidColumn,CpuColumn,MemoryColumn,IoColumn,StatusColumn,PublisherColumn,PathColumn,UserColumn,ColumnCount};
-inline constexpr int cpuTrendWidth=48,cpuValueWidth=45,cpuGap=5,columnPadding=8;
+/* The controls, then the commands that live only in the Options menu and the row menu (they have no window). */
+enum Control {Heading,Status,Filter,FindScope,FindRun,SaveReport,Options,Cancel,Notice,
+ TabCpu,TabMemory,TabDisk,TabGpu,TabNetwork,TabAll,TabApps,TabBackground,TabServices,AttentionCard,
+ Entries,Selected,Chart,Findings,PaneCombo,Reveal,Copy,Details,OpenFolder,ShowDetails,End,EndTree,ControlCount,
+ Refresh=ControlCount,RateFast,RateNormal,RateSlow,RatePaused,ShowExited,ShowPath,Reset,ClearHistory,MeasureLatency,CrashHistory,Properties};
+enum Column {NameColumn,PidColumn,CpuColumn,MemoryColumn,IoColumn,PublisherColumn,PathColumn,UserColumn,ColumnCount};
+inline constexpr int columnPadding=8,barWidth=40,rowHeight=44;
 inline constexpr wchar_t ioWidthSample[]=L"999.9 KB/s";
-inline std::array<int,ColumnCount> processColumns(int room,int dpi,int statusWidth,int ioWidth,bool path){
+/* valueWidth: the widest reading in pixels ("999.9 KB/s"). The publisher (or path) gives up its place first, so names stay readable. */
+inline std::array<int,ColumnCount> processColumns(int room,int dpi,int valueWidth,bool path){
  const auto px=[dpi](int dip){return (dip*dpi+48)/96;};
  std::array<int,ColumnCount> widths{};
- widths[PidColumn]=px(48);
- widths[CpuColumn]=px(cpuTrendWidth)+px(cpuValueWidth)+px(cpuGap)+2*px(columnPadding);
- widths[MemoryColumn]=px(92);
- widths[IoColumn]=std::max(px(88),ioWidth+2*px(columnPadding));
- widths[StatusColumn]=std::max(px(62),statusWidth);
+ const bool roomy=room>=px(640);const int bar=roomy?px(barWidth+6):0,edge=2*px(columnPadding);
+ widths[PidColumn]=px(66); /* six digits */
+ widths[CpuColumn]=bar+px(48)+edge;
+ widths[MemoryColumn]=bar+px(56)+edge;
+ widths[IoColumn]=bar+valueWidth+edge;
  widths[UserColumn]=room>=px(1250)?px(126):0;
  int remaining=room;for(int width:widths)remaining-=width;
  remaining=std::max(0,remaining);
- if(!path&&remaining<px(230)){widths[NameColumn]=remaining;return widths;} // a narrow list keeps the names readable; the details show the publisher
+ if(!path&&remaining<px(330)){widths[NameColumn]=remaining;return widths;} /* the status then stands under the name, and the details show the publisher */
  widths[NameColumn]=std::min(px(340),remaining*11/20);
  widths[path?PathColumn:PublisherColumn]=remaining-widths[NameColumn];
  return widths;
 }
 struct Box {int x=0,y=0,w=0,h=0;bool shown=false;};
 using Layout=std::array<Box,ControlCount>;
-// Compact house layout in DIPs: one toolbar row, the gauge strip, the list card (attention line, active view, list settings,
-// rows, or the search results when there is no room for a detail view) and the selected-process rail (identity, history graphs, detail view), right of the list when wide and under it when narrow.
-struct Surface {Layout boxes;Box listCard,railCard;int bar=0;bool header=false,wide=false;};
-inline constexpr Control resourceCards[]={TabAll,TabCpu,TabMemory,TabDisk,TabGpu,TabNetwork,AttentionCard};
-inline Surface surface(int w,int h,int latency=120,int history=98,int title=100,bool results=false){Surface s;auto& g=s.boxes;const int pad=16,gap=8,row=30;
+/* What the texts and the state ask of the layout, in DIPs. */
+struct Fit {int title=130;std::array<int,5> tabs{56,64,116,178,136};bool find=false,details=false,chosen=true,findings=false;};
+struct Surface {Layout boxes;Box listCard,railCard;bool wide=false,tight=false;};
+inline constexpr Control resourceCards[]={TabCpu,TabMemory,TabDisk,TabGpu,TabNetwork};
+inline constexpr Control listTabs[]={TabAll,TabApps,TabBackground,TabServices,AttentionCard};
+/* One toolbar row, the answer line, five resource cards, the list card with its tabs, and the panel of the chosen process: right of
+   the list when wide, under it when narrow. A narrow and low window has no panel; there the details stand where the list was. */
+inline Surface surface(int w,int h,const Fit& fit={}){
+ Surface s;auto& g=s.boxes;const int pad=16,gap=8,row=30;
  const auto at=[&](Control id,int x,int top,int cw,int ch){g[id]={x,top,std::max(1,cw),std::max(1,ch),true};};
- s.wide=w>=900;s.header=h>=560;
- const bool shortWindow=h<500,tight=!s.wide&&h<430;
- const int filterX=s.wide?60+title:52;if(s.wide)at(Heading,52,10,title,row);
- at(Refresh,w-pad-84,10,84,row);at(FindRun,g[Refresh].x-gap-90,10,90,row);at(FindScope,g[FindRun].x-gap-116,10,116,row);at(Filter,filterX,10,g[FindScope].x-gap-filterX,row);
- // All processes leads the card row at a fixed width; the six resource and attention cards share the rest.
- const int cardHeight=s.header?50:tight?34:40,allWidth=w>=900?120:88,cardWidth=(w-2*pad-allWidth-6*gap)/6;
- int cx=pad;for(auto id:resourceCards){const int cw=id==TabAll?allWidth:cardWidth;at(id,cx,48,id==AttentionCard?w-pad-cx:cw,cardHeight);cx+=cw+gap;}
- const int y=48+cardHeight+(tight?6:10);
- s.bar=h-52;const int buttons=h-42,bottom=s.bar-10;
- at(End,pad,buttons,120,32);at(EndTree,pad+128,buttons,104,32);int next=pad+240;
- if(s.wide){at(OpenFolder,next,buttons,112,32);at(Properties,next+120,buttons,100,32);next+=228;}
- at(SaveReport,next,buttons,112,32);next+=124;
- at(Close,w-pad-90,buttons,90,32);at(Cancel,g[Close].x-gap-90,buttons,90,32);if(g[Cancel].x-12-next>=160)at(Status,next,buttons+2,g[Cancel].x-12-next,28);
- const int rail=s.wide?std::clamp(w/4,240,350):0;
- s.listCard={pad,y,s.wide?w-2*pad-rail-10:w-2*pad,s.wide?bottom-y:tight?bottom-y:std::max(124,(bottom-y-10)*56/100),true};
- const int left=s.listCard.x+8,right=s.listCard.x+s.listCard.w-8;int top=y+(tight?6:8);
- const int noticeHeight=shortWindow?22:28,viewHeight=shortWindow?24:30;
- const int links=latency+gap+history;
- const bool inlineLinks=!tight&&right-left>=links+390;
- if(!tight){
-  const int end=inlineLinks?right-links-gap:right;
-  at(Notice,left,top,end-left-72,noticeHeight);
-  at(ShowAttention,end-64,top,64,noticeHeight);
- }
- const int linkX=inlineLinks?right-links:left+8;
- const int linkY=top+(inlineLinks||tight?0:noticeHeight+4);
- at(MeasureLatency,linkX,linkY,latency,inlineLinks?noticeHeight:viewHeight);
- at(CrashHistory,linkX+latency+gap,linkY,history,inlineLinks?noticeHeight:viewHeight);
- if(!tight)top+=noticeHeight+4;
- if(inlineLinks){
-  at(ViewTitle,left+8,top,110,viewHeight);
-  at(ViewHint,left+122,top,right-256-left,viewHeight);
- }
- at(ShowPath,right-126,top,126,viewHeight);
- if(!g[Status].shown){ // no room beside the buttons: messages take the free place in this row
-  const int from=inlineLinks?left+122:linkX+links+gap;s.boxes[ViewHint].shown=false;at(Status,from,top,right-126-gap-from,viewHeight);
- }
- top+=viewHeight+(tight?3:4);
- const int settings=shortWindow?28:row;
- at(ShowExited,left+4,top,126,settings);at(RateCombo,left+136,top,96,settings);
- at(ClearHistory,right-106,top,106,settings);
- at(Reset,right-234,top,120,settings);
- top+=settings+(tight?3:6);
- // The Status legend sits under the list when the list keeps room for a few rows; otherwise the list gets the space.
- const int listBottom=s.listCard.y+s.listCard.h-8,legend=listBottom-top>=160?24:0;
- at(Entries,left,top,right-left,listBottom-(legend?legend+4:0)-top);
- at(StatusLegend,left+6,listBottom-legend,right-left-12,legend);s.boxes[StatusLegend].shown=legend>0;
- if(tight){ // too short for a readable detail view: the list takes its place, and search results take the list's place until Back
-  if(results){
-   for(auto id:{Entries,StatusLegend,ShowExited,RateCombo})s.boxes[id].shown=false;
-   at(Reveal,left+4,g[ShowExited].y,34,settings);at(Copy,left+44,g[ShowExited].y,34,settings);
-   at(Details,left+4,top,right-left-8,listBottom-top);
-  }
+ s.wide=w>=900;s.tight=!s.wide&&h<600;const bool low=h<560,tall=h>=680&&s.wide;
+ at(Options,w-pad-34,12,34,row);at(SaveReport,g[Options].x-gap-100,12,100,row);
+ int right=g[SaveReport].x-gap;if(fit.find||(s.tight&&fit.details)){at(FindRun,right-84,12,84,row);right-=84+gap;}
+ at(FindScope,right-112,12,112,row);right-=112+gap;
+ if(s.wide){const int find=std::min(240,w-690);at(Filter,right-find,12,find,row);at(Heading,52,7,fit.title,22);
+  at(Cancel,g[Filter].x-gap-72,12,72,row);at(Status,52,29,g[Cancel].x-gap-52,18);
+ }else at(Filter,52,12,right-52,row);
+ int y=50;const int banner=tall?56:38;at(Notice,pad,y,w-2*pad,banner);y+=banner+gap;
+ const int cardHeight=tall?84:low?34:56,cardWidth=(w-2*pad-4*gap)/5;int cx=pad;
+ for(auto id:resourceCards){at(id,cx,y,id==TabNetwork?w-pad-cx:cardWidth,cardHeight);cx+=cardWidth+gap;}
+ y+=cardHeight+(low?gap:10);
+ const int bottom=h-12,rail=s.wide?std::clamp(w/4,260,350):0,room=bottom-y;
+ s.listCard={pad,y,s.wide?w-2*pad-rail-10:w-2*pad,s.wide||s.tight?room:(room-10)*(fit.details?42:58)/100,true};
+ const int left=s.listCard.x+8,edge=s.listCard.x+s.listCard.w-8;int top=y+8;
+ int asked=4*4;for(int width:fit.tabs)asked+=width;const int offered=edge-left;cx=left;
+ for(std::size_t i=0;i<5;++i){const int cw=asked>offered?(fit.tabs[i]*(offered-16))/(asked-16):fit.tabs[i];at(listTabs[i],cx,top,cw,row);cx+=cw+4;}
+ top+=row+6;
+ int listBottom=s.listCard.y+s.listCard.h-8;
+ if(!s.wide){at(Cancel,edge-72,listBottom-24,72,24);at(Status,left+4,listBottom-24,g[Cancel].x-gap-left-4,24);listBottom-=28;}
+ at(Entries,left,top,edge-left,listBottom-top);
+ if(s.tight){
+  if(fit.details){for(auto id:listTabs)g[id].shown=false;g[Entries].shown=false;
+   at(PaneCombo,left,y+8,150,row);at(Reveal,left+158,y+8,34,row);at(Copy,left+200,y+8,34,row);at(Details,left+4,top,edge-left-8,listBottom-top);}
   return s;
  }
- s.railCard=s.wide?Box{w-pad-rail,y,rail,bottom-y,true}:Box{pad,s.listCard.y+s.listCard.h+10,w-2*pad,bottom-(s.listCard.y+s.listCard.h+10),true};
- const int rl=s.railCard.x+10,rr=s.railCard.x+s.railCard.w-10,rb=s.railCard.y+s.railCard.h-10;int ty=s.railCard.y+10;
- if(s.wide||s.header){at(Selected,rl,ty,rr-rl,46);ty+=52;}
- const int avail=std::max(2,rb-ty),view=38;int details=std::max(1,avail-view);
- if(s.wide){const int share=std::max(110,(avail-view)*42/100),chart=avail-view-share-gap;if(chart>=120){at(Chart,rl,ty,rr-rl,chart);ty+=chart+gap;details=share;}}
- else if(avail-view-80-gap>=28){at(Chart,rl,ty,rr-rl,80);ty+=80+gap;details=avail-view-80-gap;}
- const int pane=std::min(130,(rr-rl-2*gap)*40/100);
- const int reveal=std::min(84,(rr-rl-2*gap)*25/100);
- at(PaneCombo,rl,ty,pane,row);at(Reveal,rl+pane+gap,ty,reveal,row);
- at(Copy,rl+pane+reveal+2*gap,ty,std::min(100,rr-rl-pane-reveal-2*gap),row);
- at(Details,rl,ty+view,rr-rl,details);
- s.boxes[Details].shown=details>=22;
+ s.railCard=s.wide?Box{w-pad-rail,y,rail,room,true}:Box{pad,s.listCard.y+s.listCard.h+10,w-2*pad,bottom-(s.listCard.y+s.listCard.h+10),true};
+ const int rl=s.railCard.x+12,rr=s.railCard.x+s.railCard.w-12;int ty=s.railCard.y+10,rb=s.railCard.y+s.railCard.h-12;
+ if(fit.chosen){ /* four actions: one line when the panel is broad, else two by two */
+  const bool line=!s.wide;const int each=(rr-rl-(line?3:1)*gap)/(line?4:2);int n=0;rb-=line?32:72;
+  for(auto id:{OpenFolder,ShowDetails,End,EndTree}){at(id,rl+(line?n:n%2)*(each+gap),rb+(line?0:n/2*40),each,32);++n;}
+  rb-=10;
+ }
+ if(rb-ty>=160||(!fit.details&&rb-ty>=100)){at(Selected,rl,ty,rr-rl,46);ty+=52;}
+ if(fit.details){at(PaneCombo,rl,ty,150,row);at(Copy,rr-34,ty,34,row);at(Reveal,rr-34-6-34,ty,34,row);ty+=36;at(Details,rl,ty,rr-rl,rb-ty);return s;}
+ if(fit.findings&&rb-ty>=130){at(Findings,rl,rb-64,rr-rl,64);rb-=72;}
+ if(rb-ty>=36)at(Chart,rl,ty,rr-rl,rb-ty);
  return s;
 }
-inline Layout geometry(int w,int h,bool results=false){return surface(w,h,120,98,100,results).boxes;}
+inline Layout geometry(int w,int h,const Fit& fit={}){return surface(w,h,fit).boxes;}
 }

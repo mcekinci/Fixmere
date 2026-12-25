@@ -88,7 +88,7 @@ ServiceImages serviceImages(const startup_services::Entry& entry,const std::wstr
  if(parsed.state!=State::Known||parsed.path.find(L'%')!=parsed.path.npos||
     parsed.path.front()==L'\\'||!suffix(parsed.path,L".exe"))return {};
  const bool nativeHost=equal(parsed.path,windows+L"\\System32\\svchost.exe");
- if(kind==SERVICE_WIN32_OWN_PROCESS&&(forChange||!nativeHost))return {parsed.path,{}};
+ if(kind==SERVICE_WIN32_OWN_PROCESS?forChange||!nativeHost:!forChange&&!nativeHost)return {parsed.path,{}};
  if(!nativeHost||entry.serviceDll.state!=State::Known||
     entry.serviceDllText.state!=State::Known||(entry.serviceDll.value.type!=REG_SZ&&entry.serviceDll.value.type!=REG_EXPAND_SZ))
   return {};

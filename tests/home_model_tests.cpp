@@ -17,7 +17,7 @@ int wmain(int argc,wchar_t** argv){
  // Support Tools is folded into Home (0.9.2): Windows Recovery takes its Start here card, the vendor tools have rows that open through FixmereSupport.exe.
  assert(!wcscmp(home::tools[6].name,L"Windows Recovery")&&wcsstr(home::tools[6].x64,L"Support\\X64\\FixmereWindowsRecovery.exe")&&home::tools[6].icon==108&&!home::tools[6].args);
  assert(!wcscmp(home::tools[12].name,L"Fixmere Network")&&wcsstr(home::tools[12].x64,L"FixmereNetwork.exe")); // display rename of Network Rescue; the exe keeps its name
- assert((home::groupCounts==std::array<int,4>{4,4,5,3})&&(home::newTools==std::array<int,1>{18}));
+ assert((home::groupCounts==std::array<int,4>{4,4,5,3})&&home::newTools.empty());
 
  for(size_t i=0;i<home::tools.size();++i)for(size_t j=i+1;j<home::tools.size();++j)assert(home::tools[i].icon!=home::tools[j].icon); // every tool has its own logo
  assert(!wcscmp(home::tools[0].name,L"Fixmere Files")&&!wcscmp(home::tools[10].name,L"Fixmere Disk")&&home::tools[10].icon==107);
@@ -57,7 +57,7 @@ int wmain(int argc,wchar_t** argv){
 #endif
   if(!feature.windows&&relative&&!std::filesystem::is_regular_file(root/relative)){std::wcerr<<L"Missing catalog route: "<<relative<<L"\n";return 1;}
  }std::cout<<"PASS: dashboard and catalog tool routes exist in the preserved runtime; no tool launched\n";}
- assert(home::action(99)==-1&&home::action(121)==-1&&home::action(499)==-1&&home::action(507)==-1);
+ assert(home::action(99)==-1&&home::action(122)==-1&&home::action(499)==-1&&home::action(507)==-1);
  assert(!wcscmp(home::tools[3].name,L"Fixmere Uninstaller")&&!wcscmp(home::tools[3].x64,L"..\\..\\Support\\X64\\FixmereUninstaller.exe")&&!wcscmp(home::tools[3].x86,L"..\\..\\Support\\X86\\FixmereUninstaller.exe")&&home::tools[3].icon==118&&!home::tools[3].args&&!home::tools[3].command&&!home::arm64ToolPath(3));
  for(unsigned command:{3156u,42816u,3363u}){
   const auto* feature=workspace::find(command);
@@ -77,7 +77,7 @@ int wmain(int argc,wchar_t** argv){
   for(size_t i=0;i<g.body.tiles.size();++i){const auto&a=g.body.tiles[i];assert(a.w>0&&a.h>0&&a.x>=24&&a.x+a.w<=width-24);
    for(size_t j=i+1;j<g.body.tiles.size();++j)assert(!overlaps(a,g.body.tiles[j]));}
   assert(g.body.footer>=g.body.tiles.back().y+g.body.tiles.back().h);
-  assert((home::cardOrder==std::array<int,19>{0,10,6,1,2,3,15,4,11,14,17,5,16,13,12,18,7,8,9}));
+  assert((home::cardOrder==std::array<int,19>{0,10,6,1,2,3,15,17,4,11,14,5,16,13,12,18,7,8,9}));
   // Each Start here card holds its open button; links sit inside the card, below the button, apart from each other.
   for(size_t card=0;card<3;++card){const auto& c=g.cards[card];const auto& tile=g.body.tiles[size_t(home::cardOrder[card])];assert(inside(tile,c));
    for(size_t l=0;l<home::links.size();++l)if(home::links[l].tool==home::cardOrder[card]){const auto& link=g.links[l];assert(inside(link,c)&&link.y>=tile.y+tile.h&&link.x>=c.x+16&&link.x+link.w<=c.x+c.w-16);
@@ -89,7 +89,7 @@ int wmain(int argc,wchar_t** argv){
   if(width>=1100)assert(g.links[5].y==g.links[2].y&&g.links[1].y==g.links[0].y); // the four Fixmere Disk links fit on one line at the default width
   // The other fifteen tools are rows under their group headings.
   const auto& all=g.body.tiles[7];const auto& events=g.body.tiles[8];const auto& workspace=g.groups[4];
-  for(int i:{1,2,3,4,5,7,8,9,11,12,13,14,15,16,17}){const auto& row=g.body.tiles[size_t(i)];assert(row.h==home::RowHeight&&row.y>=support.y+support.h+56);}
+  for(int i:{1,2,3,4,5,7,8,9,11,12,13,14,15,16,17,18}){const auto& row=g.body.tiles[size_t(i)];assert(row.h==home::RowHeight&&row.y>=support.y+support.h+56);}
   for(int group=1;group<5;++group)assert(g.groups[size_t(group)].y>=support.y+support.h+24);
   assert(all.y==workspace.y+32);
   if(width<1000)assert(all.y==events.y&&all.x<events.x);
@@ -102,7 +102,7 @@ int wmain(int argc,wchar_t** argv){
    // Wide: System maintenance, Diagnostics, Troubleshoot and repair side by side under the cards (four rows each); Workspace starts the next row.
    assert(g.body.tiles[1].x==file.x&&g.body.tiles[4].x==disk.x&&g.body.tiles[12].x==support.x&&all.x==file.x);
    for(int i:{1,2,3,15})assert(g.body.tiles[size_t(i)].x==file.x);for(int i:{4,11,14,17})assert(g.body.tiles[size_t(i)].x==disk.x);for(int i:{5,16,13,12})assert(g.body.tiles[size_t(i)].x==support.x);
-   assert(g.body.tiles[3].y<g.body.tiles[15].y&&g.body.tiles[14].y<g.body.tiles[17].y&&g.body.tiles[5].y<g.body.tiles[16].y&&g.body.tiles[13].y<g.body.tiles[12].y&&g.body.tiles[1].y==g.body.tiles[4].y&&g.body.tiles[4].y==g.body.tiles[5].y&&g.body.tiles[15].y==g.body.tiles[12].y);
+   assert(g.body.tiles[3].y<g.body.tiles[15].y&&g.body.tiles[17].y<g.body.tiles[4].y&&g.body.tiles[4].y<g.body.tiles[11].y&&g.body.tiles[11].y<g.body.tiles[14].y&&g.body.tiles[5].y<g.body.tiles[16].y&&g.body.tiles[13].y<g.body.tiles[12].y&&g.body.tiles[1].y==g.body.tiles[17].y&&g.body.tiles[17].y==g.body.tiles[5].y&&g.body.tiles[15].y==g.body.tiles[12].y);
    assert(workspace.y>=g.body.tiles[13].y+g.body.tiles[13].h+20&&workspace.y>=g.body.tiles[16].y+g.body.tiles[16].h+20);
   }
  }

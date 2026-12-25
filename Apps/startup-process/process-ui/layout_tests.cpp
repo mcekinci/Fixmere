@@ -1,30 +1,37 @@
 #include "layout.hpp"
 #include <cassert>
 #include <iostream>
-int main(){using namespace processes_ui;for(int w:{640,720,1000,1400})for(int h:{400,500,680,900}){const auto layout=geometry(w,h);assert(layout[Entries].shown&&(layout[Details].shown==(layout[Details].h>=22))&&layout[RateCombo].shown&&layout[Close].shown);for(const auto& r:layout)if(r.shown)assert(r.x>=0&&r.y>=0&&r.w>0&&r.h>0&&r.x+r.w<=w&&r.y+r.h<=h);assert(!layout[Details].shown||layout[Details].y>=layout[Entries].y+layout[Entries].h||layout[Details].x>=layout[Entries].x+layout[Entries].w);assert(layout[Close].y>=layout[Details].y+layout[Details].h);assert(layout[Filter].w>=180);assert(!layout[StatusLegend].shown||(layout[StatusLegend].y>=layout[Entries].y+layout[Entries].h&&layout[StatusLegend].x>=layout[Entries].x));assert(h<900||layout[StatusLegend].shown);for(std::size_t a=0;a<layout.size();++a)for(std::size_t b=a+1;b<layout.size();++b){const auto& x=layout[a];const auto& y=layout[b];if(x.shown&&y.shown)assert(x.x+x.w<=y.x||y.x+y.w<=x.x||x.y+x.h<=y.y||y.y+y.h<=x.y);}}
- {const auto wide=geometry(1180,780),small=geometry(760,520);assert(wide[Chart].shown&&wide[Selected].shown&&wide[Notice].shown&&wide[Chart].x>=wide[Entries].x+wide[Entries].w&&wide[Entries].h>=360);assert(!wide[Summary].shown&&wide[TabDisk].shown&&wide[TabNetwork].shown&&wide[TabGpu].x<wide[TabNetwork].x);
- assert(!geometry(624,361)[Details].shown&&geometry(1000,680)[Details].shown);
- assert(small[TabNetwork].shown&&small[TabNetwork].y<small[Notice].y&&small[TabAll].y<small[Notice].y&&small[Details].y>=small[Entries].y+small[Entries].h);}
- assert(geometry(624,360)[Entries].h>=72);
- for(int w=624;w<1400;w+=13)for(int h:{360,420,470,560,720}){const auto g=geometry(w,h);assert(g[Status].shown&&g[Status].w>=160);
-  for(const auto& y:g)if(&y!=&g[Status]&&y.shown)assert(g[Status].x+g[Status].w<=y.x||y.x+y.w<=g[Status].x||g[Status].y+g[Status].h<=y.y||y.y+y.h<=g[Status].y);}
- for(int w:{624,640,899})for(int h:{360,400,429}){const auto g=geometry(w,h,true);assert(!g[Entries].shown&&g[Details].shown&&g[Details].h>=72&&g[Reveal].shown&&g[Copy].shown);
-  for(const auto& x:g)for(const auto& y:g)if(&x!=&y&&x.shown&&y.shown)assert(x.x+x.w<=y.x||y.x+y.w<=x.x||x.y+x.h<=y.y||y.y+y.h<=x.y);}
- assert(geometry(1180,780,true)[Entries].shown); // room for both
- for(int w:{640,899,900})for(int h=360;h<900;h+=10){const auto g=geometry(w,h);assert(g[PaneCombo].shown==g[Details].shown&&g[Copy].shown==g[Details].shown&&g[Reveal].shown==g[Details].shown&&(g[Details].shown||(w<900&&h<430)));}
- for(int dpi:{96,120,144}){
+using namespace processes_ui;
+static bool apart(const Box& x,const Box& y){return x.x+x.w<=y.x||y.x+y.w<=x.x||x.y+x.h<=y.y||y.y+y.h<=x.y;}
+static bool inside(const Box& a,const Box& b){return a.x>=b.x&&a.y>=b.y&&a.x+a.w<=b.x+b.w&&a.y+a.h<=b.y+b.h;}
+int main(){
+ for(int w=624;w<=1920;w+=17)for(int h=360;h<=1100;h+=20)for(int state=0;state<16;++state){
+  Fit fit;fit.find=state&1;fit.details=(state&2)!=0;fit.chosen=(state&4)!=0;fit.findings=(state&8)!=0;
+  const auto s=surface(w,h,fit);const auto& g=s.boxes;
+  for(std::size_t a=0;a<g.size();++a)if(g[a].shown){
+   assert(g[a].x>=0&&g[a].y>=0&&g[a].x+g[a].w<=w&&g[a].y+g[a].h<=h);
+   for(std::size_t b=a+1;b<g.size();++b)assert(!g[b].shown||apart(g[a],g[b]));
+  }
+  for(auto id:{Filter,FindScope,SaveReport,Options,Notice,Status,TabCpu,TabNetwork})assert(g[id].shown);
+  assert(g[Filter].w>=180&&g[Status].w>=160&&g[FindRun].shown==(fit.find||(s.tight&&fit.details)));
+  /* The list is there unless a low, narrow window shows the details in its place. */
+  assert(g[Entries].shown!=(s.tight&&fit.details)&&(!g[Entries].shown||(g[Entries].h>=64&&inside(g[Entries],s.listCard))));
+  assert(g[Details].shown==fit.details&&(!fit.details||(g[Details].h>=64&&g[PaneCombo].shown&&g[Copy].shown&&g[Reveal].shown)));
+  assert(s.tight||g[End].shown==fit.chosen); /* a low, narrow window has the actions in the row menu */
+  assert(s.tight||fit.details||g[Chart].shown);
+  if(g[Chart].shown)assert(inside(g[Chart],s.railCard));
+ }
+ {const auto g=geometry(1180,780);assert(g[Chart].shown&&g[Chart].h>=200&&g[Selected].shown&&g[Chart].x>=g[Entries].x+g[Entries].w&&g[Entries].h>=360&&g[TabGpu].x<g[TabNetwork].x);}
+ {Fit wide;wide.tabs={120,120,200,300,220};const auto g=geometry(640,700,wide);assert(g[AttentionCard].x+g[AttentionCard].w<=640-24);} /* long tab names shrink */
+ for(int dpi:{96,120,144,192}){
   const auto px=[dpi](int dip){return (dip*dpi+48)/96;};
-  const int previewWidth=1280*96/dpi;
-  for(int window:{640,previewWidth,900,920,1180,1280})for(bool path:{false,true}){
+  for(int window:{640,900,920,1180,1280,1920})for(bool path:{false,true}){
    const int room=px(geometry(window-16,680)[Entries].w)-px(17)-2;
-   const auto widths=processColumns(room,dpi,px(82),px(72),path);
+   const auto widths=processColumns(room,dpi,px(72),path);
    int used=0;for(auto width:widths){assert(width>=0);used+=width;}
-   assert(used==room&&widths[NameColumn]>=px(72)&&(path||widths[NameColumn]>=px(126))); // a narrow list gives the publisher's place to the names
-   assert(!path||widths[PathColumn]>=px(60));
-   assert(widths[path?PublisherColumn:PathColumn]==0);
-   assert(widths[CpuColumn]-2*px(columnPadding)-px(cpuGap)-px(cpuValueWidth)==px(48));
-   assert(widths[PidColumn]==px(48)&&widths[StatusColumn]==px(82));
-   assert(widths[IoColumn]>=px(72)+2*px(columnPadding));
+   assert(used==room&&widths[NameColumn]>=px(72)&&(path||widths[NameColumn]>=px(160)));
+   assert(widths[path?PublisherColumn:PathColumn]==0&&(!path||widths[PathColumn]>=px(60)));
+   assert(widths[IoColumn]>=px(72)+2*px(columnPadding)&&widths[PidColumn]==px(66));
   }
  }
- std::cout<<"PASS Processes layouts at640-1400 wide,400-900 high; all controls bounded and nonoverlapping\n";}
+ std::cout<<"PASS Fixmere Monitor layouts at 624-1920 wide, 360-1100 high, with and without details, choice, findings and search; all controls bounded and apart\n";}

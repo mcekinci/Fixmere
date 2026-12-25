@@ -18,6 +18,9 @@ struct Readers {
 };
 bool sharedView(startup_core::Hive);
 startup_ui::Inventory read(const Readers&,const std::shared_ptr<startup_ui::Operation>&,bool keepRegistryAliases=false);
+struct Shortcut {std::wstring path,arguments;};
+Shortcut shortcut(const std::wstring& file);
+std::wstring classImage(const std::wstring& id);
 void fillPublishers(startup_ui::Inventory&,const startup_registry::Cancel&,
                     const std::function<image_metadata::Facts(const std::wstring&)>& lookup={});
 }

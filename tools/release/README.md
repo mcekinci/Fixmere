@@ -8,6 +8,11 @@ Build a release only when the user asks for one.
 - `resources/version.rc2`: `FILEVERSION` and `PRODUCTVERSION` (0,9,1,0), and the two strings "0.9.1". Setup and the uninstaller read these.
 - `resources/root.manifest` and `FixmereFiles/resources/fixmere.manifest` (and `fixmere.test.manifest`): `version="0.9.1.0"`.
 - `release-notes/0.9.1.txt`: what changed, in plain text for a technician. It ships as `CHANGES.txt`.
+  Write it in detail, from `release-notes/unreleased.txt`, which is updated with every finished change:
+  - `IN SHORT` with the two to four changes that matter most, then one heading per tool, then `KNOWN LIMITS`.
+  - Start each line with New, Changed or Fixed. For a fix say what the technician saw, why it happened and what happens now.
+  - Name the exact fix, button, message or file type, and say when something cannot be undone.
+  - The GitHub release page gets the same text. After the release, reset `unreleased.txt` to its first line.
 
 `check-version.py` stops the release if any of these disagree.
 

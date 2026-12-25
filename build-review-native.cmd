@@ -14,7 +14,7 @@ rem Each program embeds its own icon plus only the gallery icons it draws; Home 
 call :res support "Fixmere Support" "" || exit /b 1
 call :res windows "Fixmere Windows Recovery" "117 130" || exit /b 1
 call :res fixes "Fixmere Repair" "" || exit /b 1
-call :res image "Fixmere Disk" "102 107 109 124 133 134" || exit /b 1
+call :res image "Fixmere Disk" "102 107 109 124 131 133 134" || exit /b 1
 call :res network "Fixmere Network" "" || exit /b 1
 call :res hardware "Fixmere Hardware Diagnostics" "" || exit /b 1
 call :res fixmere "Fixmere" "GALLERY" || exit /b 1
@@ -123,7 +123,7 @@ for %%N in (FAST_SETUP FAST_UNINSTALL) do (
  if errorlevel 1 exit /b 1
 )
 rem The unit tests share one set of flags: one /MP compile uses every core, then each test links on its own.
-set "TESTS=brand_migration imaging_scroll_paint pe_builder pe_hub_dpi imaging_small_screen support_compact_layout recovery_async_ui network_import_ui home_theme shared_theme windows_recovery windows_fixes temp_cleaner disk_image_clone native_layout home_model home_updates home_entry workspace_model home_scroll home_launch report_io image_worker_startup recovery_dpi recovery_metadata native_diagnostics physical_clone physical_clone_ui image_naming progress_card bootstrap_ui distribution fixmere_job network_filter atomic_bytes app_preferences app_preferences_provider workspace_routes home_preferences fixmere_preferences fixmere_session desktop_preferences_schema window_bounds clone_discovery_lock drive_health packed_component"
+set "TESTS=brand_migration imaging_scroll_paint pe_builder pe_hub_dpi imaging_small_screen support_compact_layout recovery_async_ui network_import_ui home_theme shared_theme windows_recovery windows_fixes temp_cleaner disk_image_clone partition_core partition_engine partition_ui native_layout home_model home_updates home_entry workspace_model home_scroll home_launch report_io image_worker_startup recovery_dpi recovery_metadata native_diagnostics physical_clone physical_clone_ui image_naming progress_card bootstrap_ui distribution fixmere_job network_filter atomic_bytes app_preferences app_preferences_provider workspace_routes home_preferences fixmere_preferences fixmere_session desktop_preferences_schema window_bounds clone_discovery_lock drive_health packed_component ui_choice"
 set "SOURCES="
 for %%N in (%TESTS%) do call set "SOURCES=%%SOURCES%% tests\%%N_tests.cpp"
 cl /nologo /MP /c /std:c++17 /utf-8 /O1 /MT /EHsc %FIXMERE_IDENTITY_CL% /I tests\fixtures /Fo"%OUT%\\" %SOURCES%
