@@ -528,6 +528,21 @@ inline std::wstring withoutProductSuffix(const std::wstring& name, const std::ws
     return {};
 }
 
+// The publisher without its legal form: "Foxit Software Inc." is "Foxit Software".
+inline std::wstring companyName(const std::wstring& publisher) {
+    auto company = trim(publisher);
+    for (std::wstring_view suffix : {L" inc.", L" inc", L" ltd.", L" ltd", L" llc", L" corp.", L" corp",
+                                   L" corporation", L" limited", L" gmbh", L" company", L" co.", L" co"}) {
+        if (company.size() > suffix.size() &&
+            lower(company).compare(company.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            company.resize(company.size() - suffix.size());
+            if (company.back() == L',') company.pop_back();
+            break;
+        }
+    }
+    return company;
+}
+
 inline std::vector<std::wstring> productNameVariants(const Program& program) {
     std::vector<std::wstring> names;
     std::set<std::wstring> added;
@@ -542,17 +557,7 @@ inline std::vector<std::wstring> productNameVariants(const Program& program) {
     };
     add(display);
     const auto folded = lower(display);
-    auto company = publisher;
-    for (std::wstring_view suffix : {L" inc.", L" inc", L" ltd.", L" ltd", L" llc", L" corp.", L" corp",
-                                   L" corporation", L" limited", L" company", L" co.", L" co"}) {
-        if (company.size() > suffix.size() &&
-            company.compare(company.size() - suffix.size(), suffix.size(), suffix) == 0) {
-            company.resize(company.size() - suffix.size());
-            if (company.back() == L',') company.pop_back();
-            break;
-        }
-    }
-    for (const auto& prefix : {publisher, company, publisher.substr(0, publisher.find_first_of(L" \t"))}) {
+    for (const auto& prefix : {publisher, companyName(publisher), publisher.substr(0, publisher.find_first_of(L" \t"))}) {
         if (!prefix.empty() && folded.size() > prefix.size() && folded.compare(0, prefix.size(), prefix) == 0 &&
             (folded[prefix.size()] == L' ' || folded[prefix.size()] == L'\t')) {
             add(trim(display.substr(prefix.size())));
@@ -573,6 +578,30 @@ inline bool genericProductName(const std::wstring& name) {
     return std::find(std::begin(generic), std::end(generic), name) != std::end(generic);
 }
 
+// The other names a publisher's own folder goes by: the company without its legal form, its first word, and the
+// folder the program was installed under (GPSoftware for "GPSoftware\Directory Opus"). Names Windows shares are left out.
+inline std::vector<std::wstring> vendorNames(const Program& program) {
+    if (trim(program.name).empty()) return {}; // a nameless second registration must not claim its own program's key
+    const auto company = companyName(program.publisher);
+    auto first = company.substr(0, company.find_first_of(L" \t"));
+    if (!first.empty() && first.back() == L',') first.pop_back();
+    const auto location = filePath(program.location);
+    const auto split = location.find_last_of(L'\\');
+    std::vector<std::wstring> names;
+    for (const auto& name : {company, first, split == std::wstring::npos ? std::wstring() : leaf(location.substr(0, split))})
+        if (namePart(name) && !genericProductName(lower(name)) && lower(name) != lower(trim(program.publisher)) &&
+            std::none_of(names.begin(), names.end(), [&](const auto& known) { return lower(known) == lower(name); }))
+            names.push_back(name);
+    return names;
+}
+
+// Why a name was picked. One found through a shortened company name or a parent folder can belong to another program.
+inline std::wstring nameReason(const std::wstring& relative, const Program& program, const std::wstring& what) {
+    const auto publisher = lower(trim(program.publisher)) + L"\\";
+    const bool exact = relative.find(L'\\') == std::wstring::npos || relative.compare(0, publisher.size(), publisher) == 0;
+    return (exact ? L"Exact product " + what + L" name for " : L"Possible " + what + L", found by a shorter name: check that it belongs to ") + program.name;
+}
+
 struct ProductPaths {
     std::vector<std::wstring> nested, bare;
 };
@@ -580,8 +609,11 @@ struct ProductPaths {
 inline ProductPaths productPaths(const Program& program) {
     ProductPaths paths;
     const auto publisher = trim(program.publisher);
+    const auto vendors = vendorNames(program);
     for (const auto& name : productNameVariants(program)) {
         if (namePart(publisher)) paths.nested.push_back(publisher + L"\\" + name);
+        if (!genericProductName(lower(name)))
+            for (const auto& vendor : vendors) paths.nested.push_back(vendor + L"\\" + name);
         if (name.size() >= 4 && !genericProductName(lower(name))) paths.bare.push_back(name);
     }
     return paths;
@@ -637,6 +669,18 @@ inline bool protectedPath(const std::wstring& path, const std::vector<std::wstri
            leaf(path) == L"windows" || leaf(path) == L"syswow64" ||
            leaf(path) == L"program files" || leaf(path) == L"program files (x86)" ||
            leaf(path) == L"appdata" || leaf(path) == L"programdata" || leaf(path) == L"users";
+}
+
+// Folders among the user's own files are never ticked by themselves, whatever a program registered.
+inline void untickPersonal(std::vector<Match>& matches, const std::vector<std::wstring>& personal) {
+    for (auto& match : matches)
+        if (match.item.kind == Kind::Folder && std::any_of(personal.begin(), personal.end(), [&](const std::wstring& entry) {
+                const auto root = lower(filePath(entry));
+                return !root.empty() && within(lower(filePath(match.item.path)), root);
+            })) {
+            match.reason += L" (among the user's own files: check what is inside)";
+            match.checked = false;
+        }
 }
 
 inline std::vector<Match> matchLeftovers(const std::vector<Program>& targets, const std::vector<Program>& inventory,
@@ -704,7 +748,7 @@ inline std::vector<Match> matchLeftovers(const std::vector<Program>& targets, co
                         const auto relative = path.substr(root.size() + (root.back() == L'\\' ? 0 : 1));
                         const bool allowBare = std::find(foldedDataRoots.begin(), foldedDataRoots.end(), root) != foldedDataRoots.end();
                         if (inferred(relative, targetPaths[index], allowBare)) {
-                            reason = L"Exact product folder name for " + program.name;
+                            reason = nameReason(relative, program, L"folder");
                             break;
                         }
                     }
@@ -717,7 +761,7 @@ inline std::vector<Match> matchLeftovers(const std::vector<Program>& targets, co
                     tick = true;
                 } else if (path.compare(0, 9, L"software\\") == 0 && !protectedSoftwarePath(path.substr(9)) &&
                            inferred(path.substr(9), targetPaths[index], true))
-                    reason = L"Exact product registry key name for " + program.name;
+                    reason = nameReason(path.substr(9), program, L"registry key");
             } else if (!exe.empty() && !location.empty() && !protectedPath(location, roots) &&
                        exe != location && within(exe, location) && !shared(exe, false)) {
                 reason = (program.locationGuessed ? L"Points inside the install folder for " :

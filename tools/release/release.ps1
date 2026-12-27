@@ -36,6 +36,8 @@ if ($Edition -ceq 'Public' -and -not $LocalTest -and (!(Test-Path -LiteralPath $
 $env:FIXMERE_RELEASE_VERSION = $Version
 $env:FIXMERE_RELEASE_PREVIOUS = $Previous
 Set-Location $suite
+# No test may reach the settings, logs or reports of the person who builds.
+$env:LOCALAPPDATA = "$work\LocalAppData"
 $buildClock = [Diagnostics.Stopwatch]::StartNew()
 $passedSteps = [Collections.Generic.List[string]]::new() # recorded in BUILD-RESULT.json
 # Each step prints its minutes, so a slow step shows in the log.
@@ -51,7 +53,7 @@ function CmdStep($script, [string[]]$arguments, $log) { $code = Batch $script $a
 python "$here\check-7zip.py"; if ($LASTEXITCODE -ne 0) { throw '7-Zip version check failed' }
 python "$here\check-version.py"; if ($LASTEXITCODE -ne 0) { throw 'version check failed' }
 foreach ($folder in $work, $published, $publicTree, (Join-Path $suite "build\NativeUnifiedArchiveWorkspace-$Version"), (Join-Path $suite "build\NativeUnifiedArchivePacked-$Version")) { if (Test-Path $folder) { throw "$folder already exists; remove it or choose another version" } }
-New-Item -ItemType Directory -Path $work | Out-Null
+New-Item -ItemType Directory -Path $work, $env:LOCALAPPDATA | Out-Null
 New-Item -ItemType Directory -Path $out, "$out\Tests" | Out-Null
 
 # Fixmere Monitor (Apps\startup-process\process-ui) builds into its own build-<arch> folders, so it runs alongside the native build:
@@ -87,11 +89,13 @@ Step 'Fixmere Monitor build (started with the native build)' {
 }
 # Fixmere Startup (Startup Manager until 0.9.7) is rebuilt from its sources each release (until 0.9.6 the 13 Nov binary was carried forward).
 foreach ($a in 'X64', 'X86') { Step "Fixmere Startup build $a" { CmdStep "$here\build-startup.cmd" @($a, "$work\Startup\$a") "$work\startup-$a.log" } }
+foreach ($a in 'X64', 'X86') { Step "Fixmere Startup tests $a" { Py 'startup-suites.py' @($a, "`"$work\StartupTests\$a`"") "$work\startup-tests-$a.log" } }
 Step 'Fixmere Files self-tests' { Py 'fixmere_files-selftest.py' @() "$work\fixmere_files-selftest.log" }
 foreach ($a in 'X64', 'X86') { Step "review unit tests $a" { CmdStep "$suite\build-review-unit-tests.cmd" @($a, "$work\Unit\$a") "$work\unit-$a.log" } }
 # Public tests the native suites do not cover. test_update_release.py signs and installs with throwaway keys.
 Step 'Python release tests' {
-  foreach ($test in 'network_catalog_test', 'stage_home_workspace_test', 'test_portable_paths', 'test_public_drivers', 'test_public_seed', 'test_pe_payload', 'test_stage_archive_engine', 'test_legacy_scan', 'test_bridge') {
+  foreach ($test in 'network_catalog_test', 'stage_home_workspace_test', 'test_portable_paths', 'test_public_drivers', 'test_public_seed', 'test_pe_payload', 'test_stage_archive_engine', 'test_legacy_scan', 'test_bridge', 'test_source_inputs', 'test_legacy_retirement', 'test_build_evidence', 'test_candidate_restricted', 'test_release_gates') {
+    if (-not (Test-Path -LiteralPath "$suite\tests\$test.py")) { "   not in this source: $test"; continue } # a contributor's clone has no tests for private tools
     Run python @('-B', "`"$suite\tests\$test.py`"") "$work\py-$test.log"
   }
   CmdStep "$here\build-update-sign.cmd" @($work) "$work\update-sign.log"
@@ -123,6 +127,8 @@ Step 'PE Builder build' {
   if ((Get-Item -LiteralPath "$work\FixmerePEBuilder.exe").VersionInfo.ProductVersion -ne $Version) { throw 'PE Builder has another version' }
 }
 Step 'stage' { Py 'stage.py' @() "$work\stage.log" }
+# After staging, because the archive tests need the verified 7z.dll.
+foreach ($a in 'X64', 'X86') { Step "Fixmere Files window and archive tests $a" { Py 'files-tests.py' @($a, "`"$work\Files\$a`"", "`"$work\FilesTests\$a`"", "`"$work\ArchiveEngine\Apps\Files\$a\Archive\7z.dll`"") "$work\files-tests-$a.log" } }
 Step 'plain portable starter' { CmdStep "$here\build-plain.cmd" @($work) "$work\plain-build.log" }
 Step 'staged publisher' {
   $stageRoot = Join-Path $suite "build\NativeUnifiedArchiveWorkspace-$Version\Runtime"

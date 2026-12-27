@@ -15,7 +15,7 @@ Job* NewJob() {
     j->log=INVALID_HANDLE_VALUE; j->destinationPin=INVALID_HANDLE_VALUE;
     j->verify=true;
     j->bufferA=static_cast<BYTE*>(Allocate(BUFFER_SIZE));
-    j->bufferB=static_cast<BYTE*>(Allocate(BUFFER_SIZE));
+    j->bufferB=static_cast<BYTE*>(Allocate(BUFFER_SIZE+DISK_ALIGNMENT));
     if (!j->pauseEvent || !j->reviewEvent || !j->bufferA || !j->bufferB) { FreeJob(j); return nullptr; }
     return j;
 }
@@ -213,29 +213,40 @@ static bool Running(Job* j) {
     while (WaitForSingleObject(j->pauseEvent,100)!=WAIT_OBJECT_0) if (InterlockedCompareExchange(&j->canceled,0,0)) return false;
     return !InterlockedCompareExchange(&j->canceled,0,0);
 }
-static bool SameContent(Job* j,const wchar_t* source,const wchar_t* destination,BYTE* bufferA,BYTE* bufferB,bool worker) {
+// written: the destination was just written, so read it from the drive itself. Windows' own copy in memory would hide a bad write.
+static bool SameContent(Job* j,const wchar_t* source,const wchar_t* destination,BYTE* bufferA,BYTE* bufferB,bool worker,bool written) {
     HANDLE a=CreateFileW(source,GENERIC_READ,FILE_SHARE_READ|(j->moving ? FILE_SHARE_DELETE : 0),nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     if (a==INVALID_HANDLE_VALUE) return false;
-    HANDLE b=CreateFileW(destination,GENERIC_READ,FILE_SHARE_READ|(j->moving ? FILE_SHARE_DELETE : 0),nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    auto open=[&](bool direct) { return CreateFileW(destination,GENERIC_READ,FILE_SHARE_READ|(j->moving ? FILE_SHARE_DELETE : 0),nullptr,OPEN_EXISTING,(direct ? FILE_FLAG_NO_BUFFERING : FILE_FLAG_SEQUENTIAL_SCAN)|FILE_FLAG_OPEN_REPARSE_POINT,nullptr); };
+    HANDLE b=open(written);
+    if (b==INVALID_HANDLE_VALUE && written && GetLastError()==ERROR_INVALID_PARAMETER) { written=false; b=open(false); } // a file system without direct reads
+    if (written) bufferB+=DISK_ALIGNMENT-reinterpret_cast<ULONG_PTR>(bufferB)%DISK_ALIGNMENT;
     if (b==INVALID_HANDLE_VALUE) { DWORD e=GetLastError(); CloseHandle(a); SetLastError(e); return false; }
     bool good=true; DWORD error=ERROR_CRC; LARGE_INTEGER sa={},sb={};
     if (!GetFileSizeEx(a,&sa) || !GetFileSizeEx(b,&sb)) { good=false; error=GetLastError(); }
     else if (sa.QuadPart!=sb.QuadPart) good=false;
-    else for (;;) {
+    else for (LONGLONG left=sa.QuadPart;left;) {
         if (!(worker ? Running(j) : Continue(j))) { good=false; error=ERROR_REQUEST_ABORTED; break; }
         DWORD na=0,nb=0;
-        if (!ReadFile(a,bufferA,BUFFER_SIZE,&na,nullptr) || !ReadFile(b,bufferB,BUFFER_SIZE,&nb,nullptr)) { good=false; error=GetLastError(); break; }
-        if (na!=nb) { good=false; break; }
+        if (!ReadFile(a,bufferA,BUFFER_SIZE,&na,nullptr)) { good=false; error=GetLastError(); break; }
+        BOOL read=ReadFile(b,bufferB,BUFFER_SIZE,&nb,nullptr);
+        if (!read && written && left==sa.QuadPart && GetLastError()==ERROR_INVALID_PARAMETER) {
+            CloseHandle(b); written=false; b=open(false); read=b!=INVALID_HANDLE_VALUE && ReadFile(b,bufferB,BUFFER_SIZE,&nb,nullptr);
+        }
+        if (!read) { good=false; error=GetLastError(); break; }
+        if (na!=nb || !na) { good=false; break; }
         for (DWORD i=0;i<na;++i) if (bufferA[i]!=bufferB[i]) { good=false; break; }
-        if (!good || !na) break;
+        if (!good) break;
+        left-=na;
         if (!worker) Notify(j);
     }
-    CloseHandle(b); CloseHandle(a); if (!good) SetLastError(error); return good;
+    if (b!=INVALID_HANDLE_VALUE) CloseHandle(b);
+    CloseHandle(a); if (!good) SetLastError(error); return good;
 }
-bool CompareFiles(Job* j,const wchar_t* source,const wchar_t* destination) { return SameContent(j,source,destination,j->bufferA,j->bufferB,false); }
+bool CompareFiles(Job* j,const wchar_t* source,const wchar_t* destination) { return SameContent(j,source,destination,j->bufferA,j->bufferB,false,false); }
 static bool VerifyStreams(Job* j,const wchar_t* source,const wchar_t* target,BYTE* bufferA=nullptr,BYTE* bufferB=nullptr) {
     const bool worker=bufferA!=nullptr; if (!worker) { bufferA=j->bufferA; bufferB=j->bufferB; }
-    if (!SameContent(j,source,target,bufferA,bufferB,worker)) return false;
+    if (!SameContent(j,source,target,bufferA,bufferB,worker,true)) return false;
     WIN32_FIND_STREAM_DATA data={};
     HANDLE streams=FindFirstStreamW(source,FindStreamInfoStandard,&data,0);
     if (streams==INVALID_HANDLE_VALUE) {
@@ -259,7 +270,7 @@ static bool VerifyStreams(Job* j,const wchar_t* source,const wchar_t* target,BYT
         if (!s || !t) { Release(s); Release(t); SetLastError(ERROR_NOT_ENOUGH_MEMORY); ok=false; break; }
         CopyText(s,a+n+1,source); lstrcatW(s,data.cStreamName);
         CopyText(t,b+n+1,target); lstrcatW(t,data.cStreamName);
-        ok=SameContent(j,s,t,bufferA,bufferB,worker); DWORD e=GetLastError(); Release(s); Release(t); SetLastError(e);
+        ok=SameContent(j,s,t,bufferA,bufferB,worker,true); DWORD e=GetLastError(); Release(s); Release(t); SetLastError(e);
         if (!ok) break;
     } while (FindNextStreamW(streams,&data));
     DWORD e=GetLastError();
@@ -490,7 +501,7 @@ static void CopySmall(Job* j,SmallItem& it,BYTE* bufferA,BYTE* bufferB) {
 }
 static DWORD WINAPI SmallWorker(void* parameter) {
     auto batch=static_cast<SmallBatch*>(parameter);
-    auto a=static_cast<BYTE*>(Allocate(BUFFER_SIZE)),b=static_cast<BYTE*>(Allocate(BUFFER_SIZE));
+    auto a=static_cast<BYTE*>(Allocate(BUFFER_SIZE)),b=static_cast<BYTE*>(Allocate(BUFFER_SIZE+DISK_ALIGNMENT));
     for (LONG i=InterlockedIncrement(&batch->next)-1;i<static_cast<LONG>(batch->count);i=InterlockedIncrement(&batch->next)-1)
         if (a && b) CopySmall(batch->job,batch->items[i],a,b);
     Release(a); Release(b); return 0;

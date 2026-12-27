@@ -852,7 +852,6 @@ inline std::vector<Match> scan(const std::vector<Program>& chosen, const std::ve
     // Exact product names are also looked for directly under Program Files, in Documents and in the Start Menu;
     // none of these is ticked by default.
     auto bareRoots = folderRoots;
-    const auto documents = lower(filePath(known(FOLDERID_Documents)));
     for (const auto* id : {&FOLDERID_Documents, &FOLDERID_Programs, &FOLDERID_CommonPrograms}) {
         const auto path = filePath(known(*id));
         if (path.empty()) continue;
@@ -912,11 +911,10 @@ inline std::vector<Match> scan(const std::vector<Program>& chosen, const std::ve
     for (const auto& older : inventory)
         if (!selectedProduct(older, targets) && !selectedProduct(older, installed)) installed.push_back(older);
     std::vector<Match> matched = matchLeftovers(targets, installed, candidates, roots, bareRoots);
-    for (auto& match : matched)
-        if (match.item.kind == Kind::Folder && within(lower(filePath(match.item.path)), documents)) {
-            match.reason += L" (in Documents: may hold the user's own files)";
-            match.checked = false;
-        }
+    std::vector<std::wstring> personal;
+    for (const auto* id : {&FOLDERID_Desktop, &FOLDERID_Documents, &FOLDERID_Downloads, &FOLDERID_Pictures, &FOLDERID_Music,
+            &FOLDERID_Videos, &FOLDERID_Public}) personal.push_back(known(*id));
+    untickPersonal(matched, personal);
     matched.erase(std::remove_if(matched.begin(), matched.end(), [](Match& match) {
         auto& item = match.item;
         if (item.kind != Kind::RegistryKey && item.kind != Kind::Association) return false;

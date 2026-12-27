@@ -4,6 +4,7 @@
 #include "native_ui.hpp"
 #include "fixmere_local.hpp"
 #include "legacy_install_cleanup.hpp"
+#include "home_updates.hpp"
 #include "../resources/publisher_identity.hpp"
 #include <shlobj.h>
 #include <tlhelp32.h>
@@ -16,7 +17,7 @@
 namespace setup {
 using legacy_install::SetupLock;
 using legacy_install::previousFileList;
-static HWND win,titleText,subText,banner,pathLabel,pathBox,changeButton,startBox,desktopBox,openBox,settingsBox,retainedText,listText,primary,secondary;
+static HWND win,titleText,subText,banner,pathLabel,pathBox,changeButton,startBox,desktopBox,openBox,settingsBox,delaysBox,retainedText,listText,primary,secondary;
 static int phase=0; /* 0 choose, 1 working, 2 finished */static int tone=2;static std::wstring note,root,testRoot;static bool quiet=false,removing=false,succeeded=false;
 static bool finishing=false,retryIntegration=false,recovered=false;
 static unsigned long long installedBytes=0;
@@ -299,6 +300,14 @@ static bool stillInstalled(){
  GetPrivateProfileStringW(L"Fixmere",L"Payload",L"",actual,128,manifest.c_str());
  return wcscmp(actual,payloadIdentity)==0;
 }
+// The version in the install folder when it is later than this Setup's; empty otherwise.
+static std::wstring newerInstalled(){
+ wchar_t text[32]{};
+ GetPrivateProfileStringW(L"Fixmere",L"Version",L"",text,_countof(text),(root+L"\\"+install_plan::marker).c_str());
+ std::string version;
+ for(const wchar_t* c=text;*c;++c)version+=char(*c<128?*c:'?');
+ return home_updates::compare(version,FIXMERE_VERSION_ASCII).value_or(0)>0?text:L"";
+}
 static void beginFinishing(){
  finishing=true;
  if(win&&phase==1){
@@ -427,7 +436,20 @@ static bool Install(bool shortcuts,bool onDesktop){
  finishPreviousIntegration(replacing);
  return true;
 }
-static bool Uninstall(bool settings){
+// Programs that Fixmere Startup starts a few minutes after sign-in. Each has a task in this folder.
+static size_t delayedStarts(){
+ if(!testRoot.empty())return 0;
+ wchar_t windows[MAX_PATH]{};const UINT n=GetSystemWindowsDirectoryW(windows,MAX_PATH);if(!n||n>=MAX_PATH)return 0;
+ WIN32_FIND_DATAW d{};size_t count=0;
+ const HANDLE f=FindFirstFileW((std::wstring(windows)+(native==2&&sizeof(void*)==4?L"\\Sysnative":L"\\System32")+L"\\Tasks\\Fixmere\\Delayed start\\*").c_str(),&d);if(f==INVALID_HANDLE_VALUE)return 0;
+ do if(!(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))++count;while(FindNextFileW(f,&d));FindClose(f);return count;}
+// The installed Startup tool puts them back, with the same checks as its own window.
+static void restoreDelays(){
+ const auto tool=root+(native==1?L"\\Apps\\Legacy\\X86\\FixmereStartup.exe":L"\\Apps\\Legacy\\X64\\FixmereStartup.exe");std::wstring line=L"\""+tool+L"\" --restore-delays";
+ STARTUPINFOW startup{sizeof(startup)};PROCESS_INFORMATION info{};if(!CreateProcessW(tool.c_str(),line.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&startup,&info))return;
+ const secure_launch::Handle process(info.hProcess),thread(info.hThread);
+ if(WaitForSingleObject(process.value,60000)!=WAIT_OBJECT_0){TerminateProcess(process.value,1);WaitForSingleObject(process.value,5000);}}
+static bool Uninstall(bool settings,bool delays){
  const SetupLock lock;
  if(!lock.acquired()){note=L"Close the other Fixmere Setup or uninstaller, then try again.";return false;}
  secure_launch::DirectoryChain held;bool safe=false;
@@ -443,6 +465,7 @@ static bool Uninstall(bool settings){
   note=L"Close tools from the previous installation, then run Uninstall Fixmere again.";
   return false;
  }
+ if(delays&&sharedIntegration&&delayedStarts())restoreDelays();
  const auto original=root+L"\\"+install_plan::uninstaller;
  const auto& staged=stagedWorker;
  if(!staged.empty()){
@@ -482,19 +505,22 @@ static bool Uninstall(bool settings){
  if(owner==RegistrationOwner::Unknown){note=L"Fixmere's files were removed. The Apps & features entry and shortcuts could not be checked.";return false;}
  if(left){note=L"Fixmere's files were removed, but "+std::to_wstring(left)+(left==1?L" shortcut":L" shortcuts")+L" could not be deleted. Delete them from the Start menu or desktop.";return false;}
 
+ const auto waiting=sharedIntegration?delayedStarts():0;
+ if(waiting&&!settingsLeft){note=L"Fixmere has been removed. "+std::to_wstring(waiting)+(waiting==1?L" program still starts":L" programs still start")+L" a few minutes after sign-in (Task Scheduler, folder Fixmere).";return true;}
  if(settingsLeft){note=L"Fixmere has been removed, but some of its settings could not be deleted (%LOCALAPPDATA%\\Fixmere\\settings.ini, the drive health history or HKCU\\Software\\Fixmere). Your images, reports and activity logs were kept.";return true;}
  note=L"Fixmere has been removed. Your images, reports and activity logs were kept.";return true;}
 // ---------- window ----------
+static int delayRow=0; /* extra height for delaysBox when there are delayed starts */
 static void Layout(){auto show=[](HWND c,bool v){ShowWindow(c,v?SW_SHOWNA:SW_HIDE);};const bool choose=phase==0,working=phase==1,retry=phase==2&&(retryIntegration||recovered);ui::clearCards(win);
  ui::place(ui::brandControl,24,20,40,40);ui::place(titleText,80,18,440,32);ui::place(subText,80,52,440,22);ui::place(banner,24,90,512,54);
- for(HWND c:{pathLabel,pathBox,changeButton,startBox,desktopBox,openBox})show(c,choose&&!removing);show(settingsBox,choose&&removing);show(retainedText,choose&&removing);show(listText,removing&&choose);show(bootui::view,!choose);
+ for(HWND c:{pathLabel,pathBox,changeButton,startBox,desktopBox,openBox})show(c,choose&&!removing);show(settingsBox,choose&&removing);show(delaysBox,choose&&removing&&delayRow);show(retainedText,choose&&removing);show(listText,removing&&choose);show(bootui::view,!choose);
  if(choose&&!removing){ui::card(win,24,156,512,80);ui::place(pathLabel,40,166,200,22);ui::place(pathBox,40,192,392,32);ui::place(changeButton,440,192,80,32);ui::card(win,24,248,512,116);ui::place(startBox,40,258,480,30);ui::place(desktopBox,40,292,480,30);ui::place(openBox,40,326,480,30);}
- if(choose&&removing){ui::card(win,24,156,512,92);ui::place(listText,40,166,480,74);ui::card(win,24,260,512,70);ui::place(settingsBox,40,270,480,30);ui::place(retainedText,40,300,480,24);}
+ if(choose&&removing){ui::card(win,24,156,512,92);ui::place(listText,40,166,480,74);ui::card(win,24,260,512,70+delayRow);if(delayRow)ui::place(delaysBox,40,270,480,30);ui::place(settingsBox,40,270+delayRow,480,30);ui::place(retainedText,40,300+delayRow,480,24);}
  if(!choose){ui::card(win,24,156,512,100);ui::place(bootui::view,40,168,480,progress_card::height(bootui::job,480));}
  SetWindowTextW(primary,choose?(removing?L"Uninstall":L"Install"):working?L"":retry?L"Try again":L"Close");if(removing&&choose)SetPropW(primary,L"FixmereDanger",(HANDLE)1);else RemovePropW(primary,L"FixmereDanger");show(primary,!working);
  SetWindowTextW(secondary,retry?L"Close":L"Cancel");EnableWindow(secondary,!working||!finishing);show(secondary,phase!=2||retry);
  const int pw=std::max(110,ui::fitButton(primary)); // one action row, workflow order: Cancel, then the main action last (each alone when the other is hidden)
- const int cw=std::max(110,ui::fitButton(secondary));const int rowY=choose?(removing?350:388):280;
+ const int cw=std::max(110,ui::fitButton(secondary));const int rowY=choose?(removing?350+delayRow:388):280;
  ui::place(secondary,24,rowY,cw,38);ui::place(primary,phase==2&&!retry?24:24+cw+12,rowY,pw,38);
  RECT outer{},inner{};GetWindowRect(win,&outer);GetClientRect(win,&inner);const int height=int(outer.bottom-outer.top)-int(inner.bottom)+ui::d(rowY+56);if(height!=int(outer.bottom-outer.top))SetWindowPos(win,nullptr,0,0,int(outer.right-outer.left),height,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
  ui::laidOut(win);} // children too: the buttons that were hidden or moved repaint with the page
@@ -504,7 +530,7 @@ static void Browse(){IFileOpenDialog*d=nullptr;if(FAILED(CoCreateInstance(CLSID_
 // The card after the work ends: full and green when it worked, red and where it stopped when it did not.
 static void Settle(bool ok){
  auto& job=bootui::job;
- if(ok)job.permille=removing?-1:1000;
+ if(ok){job.permille=1000;job.showPercent=!removing;} // a removal counts no steps: a full bar without a percentage
  job.tone=(retryIntegration||!cleanupWarning.empty()||recovered)?progress_card::Warn:ok?progress_card::Good:progress_card::Bad;
  job.title=retryIntegration?L"Fixmere installed":recovered?L"Previous installation restored":ok?L"Done":L"Stopped";
  if(ok)job.detail=removing?L"Only the files Setup installed were removed.":root;
@@ -569,8 +595,12 @@ static bool CloseRunningTools(){
  for(const auto& tool:tools)ForceClose(tool.process.value);
  return RunningTools().empty();
 }
-static void Go(){wchar_t path[MAX_PATH*2]{};GetWindowTextW(pathBox,path,MAX_PATH*2);if(!removing)root=CleanFolder(path);const bool shortcuts=checked(startBox),onDesktop=checked(desktopBox),open=checked(openBox),settings=checked(settingsBox);
+static void Go(){wchar_t path[MAX_PATH*2]{};GetWindowTextW(pathBox,path,MAX_PATH*2);if(!removing)root=CleanFolder(path);const bool shortcuts=checked(startBox),onDesktop=checked(desktopBox),open=checked(openBox),settings=checked(settingsBox),delays=checked(delaysBox);
  if(removing&&!retryIntegration&&!CloseRunningTools())return;
+ if(!removing&&!retryIntegration)if(const auto newer=newerInstalled();!newer.empty()&&
+   ui::ask(win,L"Fixmere Setup",(L"Replace Fixmere "+newer+L" with an older version?").c_str(),
+    L"This Setup installs version " FIXMERE_VERSION_TEXT L". Your reports and settings are kept, but newer tools and fixes are removed.",L"",
+    {IDYES,L"Install the older version"},L"Cancel")!=IDYES)return;
  canceled=false;finishing=false;bootui::closeRequested=false;bootui::job=progress_card::Card();bootui::job.permille=removing?-1:0;bootui::job.title=removing?L"Removing Fixmere":L"Installing Fixmere";bootui::job.detail=root;bootui::refresh(true); // removal reports no steps, so no percentage
  phase=1;Layout();Announce(0,removing?L"Removing Fixmere from "+root:L"Installing to "+root);
  if(retryIntegration){
@@ -585,7 +615,7 @@ static void Go(){wchar_t path[MAX_PATH*2]{};GetWindowTextW(pathBox,path,MAX_PATH
    succeeded=integrate(shortcuts,onDesktop);
    if(succeeded)finishPreviousIntegration(true);
   }
- }else succeeded=removing?Uninstall(settings):Install(shortcuts,onDesktop);
+ }else succeeded=removing?Uninstall(settings,delays):Install(shortcuts,onDesktop);
  finishing=false;phase=2;Settle(succeeded);
  Announce((retryIntegration||!cleanupWarning.empty()||recovered)?2:succeeded?1:3,note);Layout();SetFocus(primary);
  if(succeeded&&!removing&&open)ShellExecuteW(nullptr,nullptr,(root+L"\\"+target(install_plan::shortcuts()[0])).c_str(),nullptr,root.c_str(),SW_SHOWNORMAL);}
@@ -613,13 +643,14 @@ static LRESULT CALLBACK Window(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT paint
 // Window title "Fixmere - Setup" / "Fixmere - Uninstall"; header "Install Fixmere" / "Uninstall Fixmere". The window is created hidden.
 static bool Build(){ui::awareness();INITCOMMONCONTROLSEX c{sizeof(c),ICC_STANDARD_CLASSES};InitCommonControlsEx(&c);WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=Window;wc.lpszClassName=L"FixmereSetup";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&wc);
  win=CreateWindowW(wc.lpszClassName,removing?L"Fixmere - Uninstall":L"Fixmere - Setup",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,100,100,nullptr,nullptr,wc.hInstance,nullptr);if(!win)return false;
- ui::init(win);ui::surface(win);bootui::sizeClient(win,560,removing?380:432);
+ ui::init(win);ui::surface(win);const auto delayed=removing?delayedStarts():0;delayRow=delayed?34:0;bootui::sizeClient(win,560,removing?380:432);
  titleText=ui::text(win,removing?L"Uninstall Fixmere":L"Install Fixmere",1,ui::title);ULONGLONG bytes=0;for(const auto&f:payloadFiles)if((!f.arch||f.arch==native)&&!install_plan::retiredVendorPath(f.name))bytes+=f.size;
  subText=ui::text(win,removing?root.c_str():(std::wstring(L"Version ")+FIXMERE_VERSION_TEXT+L"   ·   "+(native==1?L"x86":L"x64")+L"   ·   "+std::to_wstring(bytes/1000000)+L" MB   ·   "+FIXMERE_PUBLISHER_TEXT).c_str(),2,nullptr,SS_PATHELLIPSIS);ui::secondary(subText);for(auto t:{titleText,subText})SetPropW(t,L"FixmereCanvas",(HANDLE)1);
  banner=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,win,(HMENU)20,nullptr,nullptr);
  pathLabel=ui::text(win,L"Install to",3,ui::strong);pathBox=CreateWindowExW(0,L"EDIT",root.c_str(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,win,(HMENU)30,nullptr,nullptr);SendMessageW(pathBox,WM_SETFONT,(WPARAM)ui::body,FALSE);ui::field(pathBox);changeButton=ui::button(win,L"Change...",31);
  auto box=[&](const wchar_t*label,int id,bool on){HWND c=CreateWindowW(L"BUTTON",label,WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,win,(HMENU)(INT_PTR)id,nullptr,nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)ui::body,FALSE);SendMessageW(c,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);ui::toggle(c);return c;};
  startBox=box(L"Start menu shortcuts for five tools and the uninstaller",32,true);desktopBox=box(L"Desktop shortcut",33,false);openBox=box(L"Open Fixmere when setup finishes",34,true);settingsBox=box(L"Also forget Fixmere settings and saved folder locations",35,false);
+ delaysBox=box((L"Start "+std::to_wstring(delayed)+(delayed==1?L" delayed program":L" delayed programs")+L" together with Windows again").c_str(),38,true);
  retainedText=ui::text(win,L"Findings, repair history and downloaded driver packs are kept.",37);ui::secondary(retainedText);
  listText=ui::text(win,(L"✓  Program files in "+root+L"\r\n✓  Start menu and desktop shortcuts\r\n✓  Apps & features entry").c_str(),36);
  bootui::job=progress_card::Card();bootui::job.permille=0;bootui::view=CreateWindowExW(0,L"STATIC",L"Setup progress",WS_CHILD|SS_OWNERDRAW,0,0,1,1,win,(HMENU)(INT_PTR)bootui::viewId,nullptr,nullptr);
@@ -687,7 +718,7 @@ static int Main(){const auto architecture=DetectArchitecture(GetProcAddress,GetM
   if(stageId.size()!=38||FAILED(IIDFromString(stageId.c_str(),&id)))return 2;
   stagedWorker=stagePath(stageId);
   headless=quiet;
-  const auto result=quiet?(Uninstall(false)?0:3):Show();
+  const auto result=quiet?(Uninstall(false,true)?0:3):Show();
   return result|(workerCleanupReady?uninstallCleanupReady:0);
  }
  secure_launch::Handle worker;
@@ -728,7 +759,8 @@ static int Main(){const auto architecture=DetectArchitecture(GetProcAddress,GetM
   const bool openHome=quietHomeRequested(launchHome,requestedRoot,previous,oldRoot);
   const bool update=previous||GetFileAttributesW((root+L"\\"+install_plan::fileList).c_str())!=INVALID_FILE_ATTRIBUTES;
   const auto present=[](const std::wstring& folder,const wchar_t* name){return !folder.empty()&&GetFileAttributesW((folder+L"\\"+name).c_str())!=INVALID_FILE_ATTRIBUTES;};
-  headless=true;succeeded=Install(!update||present(startMenu(),L"Uninstall Fixmere.lnk")||
+  if(const auto newer=newerInstalled();!newer.empty())note=L"Fixmere "+newer+L" is already installed. Run Setup without --quiet to replace it with " FIXMERE_VERSION_TEXT L".";
+  else headless=true,succeeded=Install(!update||present(startMenu(),L"Uninstall Fixmere.lnk")||
    (previous&&present(previousMenu(),L"Uninstall Waymark.lnk")),
    update&&(present(desktop(),L"Fixmere.lnk")||(previous&&present(desktop(),L"Waymark.lnk"))));
   // Install may have moved the default Waymark root. Use the verified destination.

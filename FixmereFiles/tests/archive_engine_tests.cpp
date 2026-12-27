@@ -10,7 +10,14 @@ using namespace archive_engine;
 void need(bool b,const char* m){if(!b)throw std::runtime_error(m);}
 void write(const fs::path& p,const std::string& s){std::ofstream f(p,std::ios::binary);f<<s;need(bool(f),"fixture write");}
 std::string read(const fs::path& p){std::ifstream f(p,std::ios::binary);return std::string(std::istreambuf_iterator<char>(f),{});}
-int wmain(int argc,wchar_t** argv){try{
+// An administrator's backup right opens files that others have locked: give it up, so the result is the same for everyone.
+void dropBackupRight(){
+ HANDLE self=nullptr;need(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES,&self)!=0,"own token");
+ TOKEN_PRIVILEGES gone{1,{{{},SE_PRIVILEGE_REMOVED}}};
+ const bool dropped=LookupPrivilegeValueW(nullptr,L"SeBackupPrivilege",&gone.Privileges[0].Luid)&&AdjustTokenPrivileges(self,FALSE,&gone,0,nullptr,nullptr);
+ CloseHandle(self);need(dropped,"backup right given up");
+}
+int wmain(int argc,wchar_t** argv){try{dropBackupRight();
  need(argc==3||argc==4,"usage: archive_engine_tests absolute-owned-test-parent absolute-engine-dll [absolute-static-fixture-directory]");fs::path parent(argv[1]);need(parent.is_absolute()&&parent.has_root_name()&&parent!=parent.root_path(),"absolute private fixture parent required");need(fs::exists(parent),"fixture parent must exist");parent=fs::path(L"\\\\?\\"+parent.lexically_normal().wstring());
  GUID id{};CoCreateGuid(&id);wchar_t guid[40];StringFromGUID2(id,guid,40);auto root=parent/(L"archive-engine-test-"+std::wstring(guid));need(fs::create_directory(root),"unique fixture directory");std::wcout<<L"Fixtures retained: "<<root.wstring()<<L"\n";
  Limits lim;std::wstring error;

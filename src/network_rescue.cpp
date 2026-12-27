@@ -364,9 +364,10 @@ static std::wstring adapterAction(const Device& device){
  if(device.problem)return L"Excluded";
  const auto offer=packOffer(device);
  if(device.upgrade)return L"Newer in pack";
- if(!offer)return L"No match";
- const auto installed=home_updates::versionParts(utf8(device.driver.version));
- return installed&&home_updates::versionParts(offer->version)>installed?L"Newer in pack":L"Up to date";
+ if(!offer)return L"Not in pack";
+ const auto installed=home_updates::versionParts(utf8(device.driver.version)),offered=home_updates::versionParts(offer->version);
+ if(!installed||!offered)return L"Not compared";
+ return offered>installed?L"Newer in pack":L"Up to date";
 }
 static std::wstring deviceState(const Device& device){if(!device.problem)return L"No reported problem";if(device.problem==CM_PROB_DISABLED)return L"Disabled";if(device.problem==CM_PROB_NEED_RESTART)return L"Restart pending";return L"Problem code "+std::to_wstring(device.problem);}
 // Running-job card (progress_card) in place of the notice line while a scan, import or install runs; its detail line follows the notice text.
@@ -571,9 +572,10 @@ static void showSelection(){
   if(offer){
    const auto version=catalogLabel(offer->version);
    const auto found=home_updates::versionParts(offer->version),installed=home_updates::versionParts(utf8(device.driver.version));
-   if(installed&&found<installed)detail=L"The offline pack has "+packageName(*offer)+L" "+version+
+   if(!installed||!found)detail=L"The offline pack has "+packageName(*offer)+L" "+version+L". Fixmere could not read both versions, so it cannot say which is newer. Windows reports no problem.";
+   else if(found<installed)detail=L"The offline pack has "+packageName(*offer)+L" "+version+
     L", which is older than the installed "+device.driver.version+L". Nothing to install.";
-   else if(installed&&found>installed)detail=L"The offline pack has a newer driver ("+version+L"). Windows reports no problem.";
+   else if(found>installed)detail=L"The offline pack has a newer driver ("+version+L"). Windows reports no problem.";
    else detail=L"The offline pack has "+packageName(*offer)+L" "+version+L". "+healthyReason(device.driver);
   }else detail=healthyReason(device.driver);
  }else{

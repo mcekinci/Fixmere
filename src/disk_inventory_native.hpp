@@ -391,12 +391,18 @@ struct NativeCloneOperations {
  }
  Disk inspectLayout(const Reviewed& review) const{return inspect(review.target->h,review.to.path);}
 };
+// An error after the first write: never report success, and say whether the copy itself had already been read back.
+inline void failedAfterWriting(image::Result& result){
+ if(result.success)result.message=L"The data was copied and read back, but a later step failed: "+result.message+L" Check the destination before you use it.";
+ else result.incomplete=true;
+ result.success=false;
+}
 template<class Operations=const NativeCloneOperations>
 inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&cancel,image::Progress&progress,Operations& operations=NativeCloneOperations{}){image::Result result;
  const bool inPlace=!r->ranges.empty();
  const bool mandatoryHash=r->restore&&(inPlace||r->grow||r->rawMbr);
  if((mandatoryHash||r->verifyBeforeWrite)&&(!r->restore||r->expected.empty())){result.error=ERROR_INVALID_PARAMETER;result.message=L"This restore requires a recorded SHA-256. No destination bytes were written.";return result;}
- bool verifyingSource=r->restore&&!r->expected.empty()&&(mandatoryHash||r->verifyBeforeWrite||r->from.state.bytes>r->to.state.bytes);
+ bool writing=false,verifyingSource=r->restore&&!r->expected.empty()&&(mandatoryHash||r->verifyBeforeWrite||r->from.state.bytes>r->to.state.bytes);
  try{std::shared_ptr<live::Snapshot> snapshot; // declared first so the endpoints holding snapshot devices close before VSS releases the set
   auto s=operations.source(*r),d=operations.destination(*r);
   if(r->live){progress.phase=5;std::vector<diskclone::Frozen> frozen;try{diskclone::need(diskclone::same(r->from.state,s.state()),"The live source changed. Review again.");r->volumes=live::volumes(r->from.state.number,r->from.state.logical,s.read);snapshot=live::take(r->volumes,frozen,s.read,r->erase!=2);}catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;result.message=L"VSS snapshot failed before any write: "+wide(e.what());return result;}if(!frozen.empty())s.unused=[frozen](uint64_t off,size_t n){return diskclone::allFree(frozen,off,n);};s.read=diskclone::snapshotReads(s.read,std::move(frozen));}
@@ -418,6 +424,7 @@ inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&can
   if(!operations.stillReviewed(*r)){result.error=ERROR_DEVICE_NOT_CONNECTED;result.message=L"Destination identity changed or could not be confirmed. Review the disk again. No destination bytes were written.";return result;}
   auto targetLocks=operations.lockDestination(*r,busy,result.error);if(!targetLocks){result.message=busy;return result;}
   if((result.error=records.begin())!=ERROR_SUCCESS){result.message=L"Fixmere Disk could not save this destination's in-progress record. No destination bytes were written.";return result;}
+  writing=true;
   auto reportProgress=[&](uint64_t n,uint64_t total,unsigned phase){progress.done=n;progress.total=total;progress.phase=phase;};
   auto out=inPlace?diskclone::restoreRanges<image::Sha256>(s,d,r->from.state,r->to.state,cancel,reportProgress,r->ranges):diskclone::clone<image::Sha256>(s,d,r->from.state,r->to.state,cancel,reportProgress,r->live,eraseRanges(*r),(r->restore||r->live)&&r->erase!=2);result.success=out.success;result.cancelled=out.cancelled;result.incomplete=out.incomplete;result.bytes=out.bytes;result.message=out.message;result.sha256=out.sha256;result.error=out.success?0:out.cancelled?ERROR_CANCELLED:ERROR_INVALID_DATA;
   if(out.success&&r->restore&&!inPlace&&!r->expected.empty()&&!out.trimmed&&_wcsicmp(r->expected.c_str(),out.sha256.c_str())){
@@ -429,6 +436,7 @@ inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&can
   else result.message+=L" Fixmere Disk did not refresh the disk layout. Keep the destination disconnected until you can repeat the operation.";
   bool growIncomplete=false;
   if(out.success&&r->grow&&!inPlace)growNote=operations.grow(*r,growIncomplete);
+  result.attention=growIncomplete;
   result.destinationLayout=observeDestinationLayout(r->to.state.identity,
    [&]{return operations.stillReviewed(*r,false);},[&]{return operations.inspectLayout(*r);});
   if(out.success&&r->restore&&!inPlace)result.message=std::wstring(L"Restore completed: every byte written was read back from the destination and matches the image (SHA-256). ")+(r->grow?L"":L"Partition sizes are unchanged. ")+L"This is not a boot test."+diskclone::skippedNote(out);
@@ -442,7 +450,7 @@ inline image::Result run(const std::shared_ptr<Reviewed>&r,std::atomic<bool>&can
    const DWORD cleanup=records.clear(out.success);
    if(cleanup)result.message+=L" Fixmere Disk could not clear the in-progress record (Windows error "+std::to_wstring(cleanup)+L"). Review the destination again before the next write.";
   }
- }catch(const image::Failure&e){result.error=e.code;result.cancelled=e.code==ERROR_CANCELLED;result.message=wide(e.what());if(verifyingSource)result.message+=L" No destination bytes were written.";}
- catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;result.message=verifyingSource?L"Could not verify the source image: "+wide(e.what())+L" No destination bytes were written.":L"Physical clone/restore worker failed. The destination may be INCOMPLETE; no rollback is available.";}
+ }catch(const image::Failure&e){result.error=e.code;result.cancelled=e.code==ERROR_CANCELLED;result.message=wide(e.what());if(verifyingSource)result.message+=L" No destination bytes were written.";if(writing)failedAfterWriting(result);}
+ catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;result.message=verifyingSource?L"Could not verify the source image: "+wide(e.what())+L" No destination bytes were written.":L"Physical clone/restore worker failed. The destination may be INCOMPLETE; no rollback is available.";if(writing)failedAfterWriting(result);}
  return result;}
 }

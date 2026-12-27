@@ -8,6 +8,12 @@ if errorlevel 1 exit /b 1
 set "OUT=build\ReviewFixes\Tests\%ARCH%"
 if not "%~2"=="" set "OUT=%~2"
 if not exist "%OUT%" mkdir "%OUT%"
+rem No test may reach the settings, logs or reports of the person who builds.
+rem Short path: Windows names its registry log files so long that a deep build folder passes 260 characters.
+set "LOCALAPPDATA=%TEMP%\fxu-%ARCH%"
+if exist "%LOCALAPPDATA%" rmdir /s /q "%LOCALAPPDATA%"
+mkdir "%LOCALAPPDATA%"
+if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /Fo"%OUT%\astra-fixmere_repair.obj" tests\astra_fixmere_repair_tests.cpp /link /out:"%OUT%\astra-fixmere_repair-tests.exe"
 if errorlevel 1 exit /b 1
 "%OUT%\astra-fixmere_repair-tests.exe"
@@ -58,7 +64,7 @@ if errorlevel 1 exit /b 1
 "%OUT%\astra-nice-setup-tests.exe"
 if errorlevel 1 exit /b 1
 rem Fixtures that no other runner built (found 17 Dec 2026); offline_windows also covers hive copies and boot backups.
-for %%T in (offline_windows account_recovery drive_health_history feedback_bsod home_job_report_privacy phase8_navigation) do (
+for %%T in (offline_windows account_recovery drive_health_history feedback_bsod home_job_report_privacy phase8_navigation bench_log glyph_sheet grouped_list wdiag_estimate) do (
  cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /I tests\fixtures /Fo"%OUT%\%%T.obj" tests\%%T_tests.cpp /link /subsystem:console /out:"%OUT%\%%T-tests.exe" advapi32.lib user32.lib shell32.lib ole32.lib
  if errorlevel 1 exit /b 1
  "%OUT%\%%T-tests.exe"

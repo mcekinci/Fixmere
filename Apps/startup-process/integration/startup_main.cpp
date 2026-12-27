@@ -7,6 +7,7 @@
 #include "app_options.hpp"
 #include "startup_native_inspection.hpp"
 #include "../native_clipboard.hpp"
+#include "../insight/startup_measure.hpp"
 namespace {
 bool confirm(HWND owner,const std::wstring& message,const wchar_t* instruction){TASKDIALOGCONFIG config{sizeof(config)};config.hwndParent=owner;config.dwCommonButtons=TDCBF_YES_BUTTON|TDCBF_CANCEL_BUTTON;config.nDefaultButton=IDCANCEL;config.pszWindowTitle=L"Fixmere";config.pszMainInstruction=instruction;config.pszContent=message.c_str();int chosen=IDCANCEL;return SUCCEEDED(TaskDialogIndirect(&config,&chosen,nullptr,nullptr))&&chosen==IDYES;}
 }
@@ -20,7 +21,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
 #endif
   ui::awareness();startup_ui::Window window;startup_ui::Hooks hooks;
   if(options.preview){hooks.inventory=[](const std::shared_ptr<startup_ui::Operation>&){return startup_ui::previewInventory();};
-   hooks.add=[](const startup_ui::NewItem&,const std::shared_ptr<startup_ui::Operation>&){return startup_ui::Result{startup_ui::Outcome::NoChange,L"Preview: nothing is changed",{}};};} // enables Add item; no registry write
+   hooks.add=[](const startup_ui::NewItem&,const std::shared_ptr<startup_ui::Operation>&){return startup_ui::Result{startup_ui::Outcome::NoChange,L"Preview: nothing is changed",{}};};
+   hooks.settle=[](const std::vector<startup_ui::Wish>&,const std::shared_ptr<startup_ui::Operation>&){return startup_ui::Result{startup_ui::Outcome::NoChange,L"Preview: nothing is changed",{}};};} // enables Add item; no registry write
   else {
    startup_sources::Readers readers;readers.registry=startup_registry::enumerate;readers.folders=startup_folders::enumerate;readers.tasks=startup_tasks::enumerate;readers.services=startup_services::enumerate;
    const auto resolve=[](startup_owner::Scope scope,startup_registry_actions::Context& context){
@@ -34,13 +36,15 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     return checked;
    };
    auto coordinator=std::make_shared<startup_owner::Coordinator>(std::move(readers),startup_owner::nativeInspection,resolve);
-   const auto publishers=[](startup_ui::Inventory& data,const std::shared_ptr<startup_ui::Operation>& operation){startup_sources::fillPublishers(data,[&]{return operation&&operation->cancelled();});};
+   if(options.restoreDelays){const auto done=coordinator->restoreDelays(std::make_shared<startup_ui::Operation>()).outcome;return done==startup_ui::Outcome::AppliedVerified||done==startup_ui::Outcome::NoChange?0:1;}
+   const auto publishers=[](startup_ui::Inventory& data,const std::shared_ptr<startup_ui::Operation>& operation){const auto stop=[&]{return operation&&operation->cancelled();};startup_sources::fillPublishers(data,stop);startup_insight::fill(data,stop);};
    const auto withPublishers=[publishers](startup_ui::Result result,const std::shared_ptr<startup_ui::Operation>& operation){if(result.refreshed)publishers(*result.refreshed,operation);return result;};
    hooks.inventory=[coordinator,publishers](const std::shared_ptr<startup_ui::Operation>& operation){auto data=coordinator->read(operation);publishers(data,operation);return data;};
    hooks.apply=[coordinator,withPublishers](const startup_core::ReviewPlan& plan,std::uint64_t review,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->apply(plan,review,operation),operation);};
    hooks.restore=[coordinator,withPublishers](const startup_ui::Recovery& selected,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->undo(selected,operation),operation);};
    hooks.reconcile=[coordinator,withPublishers](const startup_ui::Recovery& selected,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->reconcile(selected,operation),operation);};
    hooks.add=[coordinator,withPublishers](const startup_ui::NewItem& item,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->add(item,operation),operation);};
+   hooks.settle=[coordinator,withPublishers](const std::vector<startup_ui::Wish>& wishes,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->settle(wishes,operation),operation);};
    hooks.inspect=[coordinator,publishers](const startup_ui::Selection& selected,const std::shared_ptr<startup_ui::Operation>& operation){auto data=coordinator->inspect(selected,operation);publishers(data,operation);return data;};
    hooks.clipboard=[&window](const std::wstring& text){return native_clipboard::copy(window.hwnd(),text);};
   }

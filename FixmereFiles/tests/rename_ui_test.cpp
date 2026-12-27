@@ -51,9 +51,9 @@ int main(){
     answer=IDCANCEL;r=UiAsk(nullptr,L"Body",L"Head",MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2);
     Check(r==IDCANCEL&&seen.dwCommonButtons==(TDCBF_OK_BUTTON|TDCBF_CANCEL_BUTTON)&&seen.nDefaultButton==IDCANCEL&&seen.pszMainIcon==TD_WARNING_ICON&&(seen.dwFlags&TDF_ALLOW_DIALOG_CANCELLATION),"OK/Cancel defaults to Cancel and Esc closes it");
     answer=IDOK;r=UiAsk(nullptr,L"Body",L"Head",MB_OK|MB_ICONINFORMATION);Check(r==IDOK&&seen.dwCommonButtons==TDCBF_OK_BUTTON&&seen.pszMainIcon==TD_INFORMATION_ICON,"notice has one OK button");
-    Check(seenTitle==L"Fixmere - Fixmere Files","dialog without a Fixmere owner is titled Fixmere - Fixmere Files");
+    Check(seenTitle==L"Fixmere - Files","dialog without a Fixmere owner is titled Fixmere - Files");
     {HWND owner=CreateWindowExW(0,L"STATIC",L"Fixmere - Toolkit",WS_POPUP,0,0,10,10,nullptr,nullptr,app.instance,nullptr);UiAsk(owner,L"Body",L"Head",MB_OK);Check(seenTitle==L"Fixmere - Toolkit","dialog takes its title from the owner window");
-     SetWindowTextW(owner,L"Compare");UiAsk(owner,L"Body",L"Head",MB_OK);Check(seenTitle==L"Fixmere - Fixmere Files","an owner title outside the house pattern falls back");DestroyWindow(owner);}
+     SetWindowTextW(owner,L"Compare");UiAsk(owner,L"Body",L"Head",MB_OK);Check(seenTitle==L"Fixmere - Files","an owner title outside the house pattern falls back");DestroyWindow(owner);}
     shown=0;Alert(L"The folder is unavailable.",0);
     Check(shown==1&&seenContent==L"The folder is unavailable."&&seenInstruction==L"Action not completed","an error without a Windows code shows no 'completed successfully' line");
     Alert(L"The folder is unavailable.",ERROR_ACCESS_DENIED);Check(seenContent.size()>26&&seenContent.find(L"The folder is unavailable.")==0,"an error with a Windows code appends its text");

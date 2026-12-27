@@ -31,6 +31,7 @@ inline void countFixmereRepair(Figures& f){
   else if(check.health==fixes::Health::Warning)++f.warnings;
  }
 }
+inline bool tidy=true; // a preview only reads
 inline Figures now; // the UI thread's copy; the worker fills its own and posts it
 
 inline std::wstring regText(const wchar_t* name){wchar_t b[256]{};DWORD n=sizeof(b);return RegGetValueW(HKEY_LOCAL_MACHINE,L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",name,RRF_RT_REG_SZ,nullptr,b,&n)==ERROR_SUCCESS?b:L"";}
@@ -39,7 +40,8 @@ inline bool filler(const std::wstring& text){std::wstring key;for(auto c:text){i
  if(key.empty()||key==L"tobefilledbyoem"||key==L"defaultstring"||key==L"notspecified"||key==L"unknown"||key==L"none"||key==L"systemserialnumber"||key==L"systemproductname"||key==L"systemmanufacturer")return true;return key.find_first_not_of(L'0')==std::wstring::npos;}
 // The newest three activity log rows (date to the minute, operation, image, result), from text already read. The same operation,
 // image and result in a row (a tool failing again and again) is one line with its count and the newest time.
-inline std::vector<Recent> recentRows(const std::wstring& csv){std::vector<Recent> out;for(const auto& row:bench_log::rows(csv)){if(row[0].empty()&&row[1].empty())continue;
+// since: "2026-12-19 14:02"; older rows stay in the log only.
+inline std::vector<Recent> recentRows(const std::wstring& csv,const std::wstring& since=L""){std::vector<Recent> out;for(const auto& row:bench_log::rows(csv)){if((row[0].empty()&&row[1].empty())||row[0]<since)continue;
  if(!out.empty()&&out.back().operation==row[1]&&out.back().image==row[2]&&out.back().result==row[6]){++out.back().count;continue;}if(out.size()==3)break;out.push_back({row[0].substr(0,16),row[1],row[2],row[6]});}return out;}
 inline std::wstring readLog(const std::wstring& path){HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return L"";
  LARGE_INTEGER size{};std::string data;if(GetFileSizeEx(h,&size)){const LONGLONG keep=std::min<LONGLONG>(size.QuadPart,1<<20);LARGE_INTEGER from{};from.QuadPart=size.QuadPart-keep; // the tail is enough for the newest rows
@@ -66,7 +68,8 @@ inline void collect(Figures& f){
  if(const UINT size=GetSystemFirmwareTable(smbios,0,nullptr,0);size&&size<=(1u<<20)){std::vector<BYTE> bytes(size);desktop_info::Identity id;
   if(GetSystemFirmwareTable(smbios,0,bytes.data(),size)==size&&desktop_info::parseSmbios(bytes,id)==ERROR_SUCCESS){
    if(!filler(id.model))f.model=(!filler(id.manufacturer)&&id.model.find(id.manufacturer)==std::wstring::npos?id.manufacturer+L" ":L"")+id.model;if(!filler(id.serial))f.serial=id.serial;}}
- if(const auto log=bench_log::lastLog();!log.empty())f.recent=recentRows(readLog(log));
+ if(const auto log=bench_log::lastLog();!log.empty())f.recent=recentRows(readLog(log),job_findings::when(job_findings::detail::nowMs()-job_findings::recentMs));
+ static std::once_flag cleaned;if(tidy)std::call_once(cleaned,[]{job_findings::Store::open().prune();if(const auto local=fixmere_local::folder();!local.empty())bench_log::pruneLogs(local+L"\\Logs");});
  home_findings::collect(f.board);
  f.ready=true;}
 // The system drive's own verdict, read as Drive Health reads it (it needs administrator; without it there is none).

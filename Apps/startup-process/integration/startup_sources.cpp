@@ -107,7 +107,7 @@ void serviceRows(startup_ui::Inventory& data,const startup_services::Result& res
 }
 void fillPublishers(startup_ui::Inventory& data,const startup_registry::Cancel& stop,
                     const std::function<image_metadata::Facts(const std::wstring&)>& lookup){
- struct Publisher {std::wstring name;bool microsoft=false;};
+ struct Publisher {std::wstring name;bool microsoft=false,unsignedFile=false;};
  std::map<std::wstring,Publisher> known;
  const auto get=[&](const std::wstring& path)->Publisher{
   if(path.empty()||(stop&&stop()))return {};
@@ -118,6 +118,7 @@ void fillPublishers(startup_ui::Inventory& data,const startup_registry::Cancel& 
   Publisher result;
   result.microsoft=startup_owner::microsoftPublisher(facts);
   if(facts.state==startup_core::State::Known){
+   result.unsignedFile=facts.signature.state!=startup_core::State::Known;
    if(facts.signature.state==startup_core::State::Known){
     if(facts.signerOrganization.state==startup_core::State::Known)result.name=facts.signerOrganization.value;
     else if(facts.signer.state==startup_core::State::Known)result.name=facts.signer.value;
@@ -128,7 +129,7 @@ void fillPublishers(startup_ui::Inventory& data,const startup_registry::Cancel& 
  for(auto& entry:data.entries){
   if(stop&&stop())return;
   if(std::holds_alternative<startup_core::RegistryId>(entry.snapshot.id)){
-   if(entry.company.empty()&&entry.snapshot.state==startup_core::State::Known)entry.company=get(startup_ui::programOf(entry.command)).name;
+   if(entry.company.empty()&&entry.snapshot.state==startup_core::State::Known){const auto publisher=get(startup_ui::programOf(entry.command));entry.company=publisher.name;entry.insight.unsignedFile=publisher.unsignedFile;}
    continue;
   }
   bool microsoft=!entry.publisherImages.empty();
@@ -137,6 +138,7 @@ void fillPublishers(startup_ui::Inventory& data,const startup_registry::Cancel& 
    if(stop&&stop())return;
    const auto publisher=get(path);
    microsoft=microsoft&&publisher.microsoft;
+   entry.insight.unsignedFile=entry.insight.unsignedFile||publisher.unsignedFile;
    if(!name)name=publisher.name;
    else if(*name!=publisher.name)name->clear();
   }

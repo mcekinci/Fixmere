@@ -14,7 +14,7 @@ int main(){using namespace startup_sources;using namespace startup_recovery;usin
  appendHistory(inventory,history);assert(inventory.sources[0].state==State::Known&&inventory.recovery.size()==10);
  assert(inventory.recovery[0].state==startup_ui::RecoveryState::Incomplete);
  assert(inventory.recovery[1].state==startup_ui::RecoveryState::NotApplied);
- assert(inventory.recovery[2].state==startup_ui::RecoveryState::Available);
+ assert(inventory.recovery[2].state==startup_ui::RecoveryState::Applied&&inventory.recovery[2].when.find(L"UTC")==std::wstring::npos); /* the same item was changed again later */
  assert(inventory.recovery[3].state==startup_ui::RecoveryState::Available);
  assert(inventory.recovery[5].state==startup_ui::RecoveryState::Conflicting);
  assert(inventory.recovery[8].state==startup_ui::RecoveryState::Conflicting);

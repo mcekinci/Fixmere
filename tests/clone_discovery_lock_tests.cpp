@@ -128,7 +128,7 @@ struct WriterRun {
  std::wstring key;
  std::array<BYTE,4096> sourceBytes{},destinationBytes{};
  std::vector<std::string> stages;
- bool crash=false,layoutAvailable=true,verified=false,partialGrow=false;
+ bool crash=false,layoutAvailable=true,verified=false,partialGrow=false,refreshFails=false,writeFails=false;
  explicit WriterRun(const std::wstring& key):key(key){sourceBytes[510]=0x55;sourceBytes[511]=0xaa;}
  void expectHeld(){
   if(crash)return;
@@ -151,6 +151,7 @@ struct WriterRun {
   },[this](uint64_t off,const void* bytes,size_t n){
    stages.push_back("write");expectHeld();expectRecord();
    if(crash)ExitProcess(73);
+  if(writeFails)throw std::bad_alloc();
    std::memcpy(destinationBytes.data()+off,bytes,n);return n;
   },[this]{stages.push_back("flush");return true;}};
  }
@@ -158,7 +159,7 @@ struct WriterRun {
  std::shared_ptr<target_lock::Held> lockDestination(const physical::Reviewed&,std::wstring&,DWORD&){
   stages.push_back("lock");expectHeld();return std::make_shared<target_lock::Held>();
  }
- void refresh(const physical::Reviewed&){stages.push_back("refresh");}
+ void refresh(const physical::Reviewed&){stages.push_back("refresh");if(refreshFails)throw std::bad_alloc();}
  std::wstring grow(const physical::Reviewed&,bool& incomplete){
   stages.push_back("grow");expectHeld();expectRecord();incomplete=partialGrow;
   return partialGrow?L" Grow fixture could not verify the new NTFS size.":L" Grow fixture finished.";
@@ -208,10 +209,18 @@ static void checkWriter(){
  auto beforePartialGrow=writerReview(key);
  WriterRun partial(key);partial.partialGrow=true;
  const auto partialResult=runWriter(beforePartialGrow,partial);
- check(partialResult.success&&partialResult.message.find(L"kept the in-progress record")!=std::wstring::npos,"unverified Grow must explain the retained interruption record");
+ check(!completed.attention&&partialResult.success&&partialResult.attention&&partialResult.message.find(L"kept the in-progress record")!=std::wstring::npos,"unverified Grow must explain the retained interruption record");
  WriterRun afterPartial(key);
  check(runWriter(beforePartialGrow,afterPartial).error==ERROR_ABANDONED_WAIT_0&&afterPartial.stages.empty(),"unverified Grow must require a fresh review");
  check(runWriter(writerReview(key),afterPartial).success,"fresh review allows the technician to complete the next verified job");
+ WriterRun late(key);late.refreshFails=true;
+ const auto lateResult=runWriter(writerReview(key),late);
+ check(!lateResult.success&&!lateResult.incomplete&&lateResult.error&&lateResult.message.find(L"copied and read back")!=std::wstring::npos,"a failure after a verified copy is not a success, and says that the copy was read back");
+ WriterRun broken(key);broken.writeFails=true;
+ const auto brokenResult=runWriter(writerReview(key),broken);
+ check(!brokenResult.success&&brokenResult.incomplete,"a failure while writing leaves an incomplete destination");
+ WriterRun afterFailures(key);
+ check(!writerReview(key)->writerRecords.empty()&&runWriter(writerReview(key),afterFailures).success,"both failures keep the interruption record until a new review");
  check(RemoveDirectoryW((scratch+L"\\Fixmere").c_str())&&RemoveDirectoryW(scratch.c_str()),"successful fixture runs leave no files in the scratch location");
  const auto mutexName=target_lock::Writer::name(key);
  image::Handle abandoned(CreateMutexW(nullptr,FALSE,mutexName.c_str()));

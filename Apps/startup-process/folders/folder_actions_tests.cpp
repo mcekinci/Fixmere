@@ -6,6 +6,14 @@ int wmain(int argc,wchar_t** argv) {
     using namespace startup_core;
     using namespace startup_recovery;
     using namespace startup_folders;
+    // An administrator's backup right opens locked files and its security right reads audit settings: give both up, so the result is the same for everyone.
+    HANDLE self=nullptr;
+    assert(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES,&self));
+    for(const auto* right:{SE_BACKUP_NAME,SE_RESTORE_NAME,SE_SECURITY_NAME}){
+        TOKEN_PRIVILEGES gone{1,{{{},SE_PRIVILEGE_REMOVED}}};
+        assert(LookupPrivilegeValueW(nullptr,right,&gone.Privileges[0].Luid)&&AdjustTokenPrivileges(self,FALSE,&gone,0,nullptr,nullptr));
+    }
+    CloseHandle(self);
     wchar_t temp[MAX_PATH]{}, name[MAX_PATH]{};
     assert(argc<=2);
     if(argc==1)assert(GetTempPathW(MAX_PATH,temp));

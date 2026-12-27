@@ -1371,7 +1371,7 @@ static void imageLayout(HWND w){if(imageLayingOut)return;imageLayingOut=true;REC
  return partition::run(d,steps,{partition::readDrives,partition::windows,std::move(before)});
 }
 static void showPartitions(HWND w,bool on){
- if(on==partitionsShown)return;
+ if(on==partitionsShown||(on&&!partitionsReady))return;
  if(on){
   partition_ui::Hooks hooks;
 #ifdef IMAGE_UI_START_TEST
@@ -1497,6 +1497,7 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
   static const wchar_t*passed[]={L"",L"Capture complete",L"Image is intact",L"Clone complete",L"Restore complete"},*failed[]={L"",L"Capture failed",L"Verification failed",L"Clone failed",L"Restore failed"};
   std::wstring headline=jobExport?(result.success?L"VHD exported":result.cancelled?L"Cancelled":L"VHD export failed"):result.success?passed[mode()]:result.cancelled?L"Cancelled":failed[mode()];
    if(result.incomplete)headline=mode()==4?L"Restore destination incomplete":L"Clone destination incomplete";
+   else if(result.success&&result.attention)headline=L"Restore complete, Grow needs attention";
    const bool fingerprintOnly=result.success&&mode()==2&&result.message.rfind(L"Read completed. SHA-256 fingerprint",0)==0; /* a raw image with no reference was hashed, not checked */
    if(fingerprintOnly&&!jobExport)headline=L"Fingerprint calculated";auto message=result.message;if(result.bytes)message+=L"\r\n\r\nData processed: "+sizeLabel(result.bytes);if(!result.sha256.empty()&&result.message.find(result.sha256)==std::wstring::npos)message+=L"\r\nSHA-256: "+result.sha256;if(!result.success&&!result.cancelled&&result.error&&result.error!=ERROR_CRC&&result.error!=ERROR_INVALID_DATA&&result.error!=ERROR_GEN_FAILURE)message+=L"\r\nWindows error code: "+std::to_wstring(result.error);report+=L"\r\n\r\n"+headline+L"\r\n"+completed->captureOptions;
    if(result.bytes)report+=L"Data processed: "+sizeLabel(result.bytes)+L"\r\n";
@@ -1524,7 +1525,7 @@ static LRESULT CALLBACK window(HWND w,UINT m,WPARAM a,LPARAM b){if(m==WM_CTLCOLO
    /* the headline counts what the rows show: hashed-only images were not checked, cancelled ones were not run */
    headline=std::to_wstring(batchOk)+L" intact"+(batchHashed?L", "+std::to_wstring(batchHashed)+L" hashed only (no reference)":std::wstring())+L", "+std::to_wstring(batchBad)+L" failed"+(batchNotRun?L", "+std::to_wstring(batchNotRun)+L" not run":std::wstring());report+=L"\r\n\r\nFolder verification\r\n"+headline+L"\r\n"+report_privacy::redact(batchLines);message=batchLines+L"\r\nLast image:\r\n"+message;if(batchBad){result.success=false;shown.state=2;}batch.clear();lastSha.clear();}
   keepAwake(ES_CONTINUOUS);progress_card::taskbarProgress(w,0,0,result.success?TBPF_NOPROGRESS:TBPF_ERROR);progress_card::flashIfAway(w);
-  resultShown=true;busy(w,false);status(result.success?toneGood:result.cancelled?toneWarn:toneBad,headline,message);EnableWindow(GetDlgItem(w,109),TRUE);imageLayout(w);if(closeAfterJob)SendMessageW(w,WM_CLOSE,0,0);}return 0;
+  resultShown=true;busy(w,false);status(result.success?(result.attention?toneWarn:toneGood):result.cancelled?toneWarn:toneBad,headline,message);EnableWindow(GetDlgItem(w,109),TRUE);imageLayout(w);if(closeAfterJob)SendMessageW(w,WM_CLOSE,0,0);}return 0;
  case WM_CLOSE:if(partitions.working()){ui::notify(w,L"Fixmere Disk",L"A disk is being changed",L"Wait until the plan is finished, or press Stop after this step.",TD_WARNING_ICON);return 0;}if(job&&!job->cancel&&!confirmStop(w))return 0;if(hardwareScan){hardwareClosing=true;ShowWindow(w,SW_HIDE);if(job)job->cancel=true;return 0;}if(imageScan){imageScanClose=true;imageScanAgain=false;ShowWindow(w,SW_HIDE);if(job)job->cancel=true;return 0;}if(job){job->cancel=true;closeAfterJob=true;status(toneWarn,L"Cancelling before closing",L"The window closes once the current read or write and cleanup finish.");return 0;}DestroyWindow(w);return 0;case WM_DESTROY:if(hardwareScan){hardwareScan->worker.join();hardwareScan.reset();}hardwareAgain=hardwareHotplug=hardwareClosing=false;speedStop=true;if(speedWorker.joinable())speedWorker.join();if(imageScan){if(imageScan->worker.joinable())imageScan->worker.join();imageScan.reset();}imageScanClose=imageScanAgain=false;progress_card::releaseTaskbar();for(int i=0;i<Operations;++i)if(ownedOperationIcon[i]&&operationIcons[i]){DestroyIcon(operationIcons[i]);operationIcons[i]=nullptr;ownedOperationIcon[i]=false;}ui::cleanup();PostQuitMessage(0);return 0;}
  return DefWindowProcW(w,m,a,b);}
 }

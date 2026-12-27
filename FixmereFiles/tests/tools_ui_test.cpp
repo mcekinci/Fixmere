@@ -64,7 +64,10 @@ static void FreeTool(ToolState& s){
     while(s.first){auto r=s.first;s.first=r->next;Release(r->name);Release(r->detail);Release(r->path);Release(r->other);Release(r);}
     FreeToolAction(s.action);Release(s.scanRoot);Release(s.otherRoot);DeleteObject(s.font);DeleteObject(s.boldFont);DeleteObject(s.headingFont);DeleteCriticalSection(&s.lock);
 }
+// A question that no check expects is a failure, never a box that waits.
+static int Unexpected(const TASKDIALOGCONFIG& dialog){std::printf("FAIL: unexpected question: %ls\n",dialog.pszMainInstruction);++failures;return IDCANCEL;}
 int main(){
+    UiDialogHook=Unexpected;
     INITCOMMONCONTROLSEX common={sizeof(common),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&common);
     const auto base=fs::temp_directory_path()/(L"FixmereToolsUI-"+std::to_wstring(GetCurrentProcessId()));
     const auto left=base/L"left",right=base/L"right";fs::create_directories(left);fs::create_directories(right);
@@ -92,7 +95,7 @@ int main(){
         Check(completed&&fs::file_size(baseline)>18&&!checksum_list::verify(left.wstring()).listFailed,
               "Yes creates a valid replacement checksum manifest");
         if(s.thread){WaitForSingleObject(s.thread,INFINITE);CloseHandle(s.thread);}
-        UiDialogHook=nullptr;
+        UiDialogHook=Unexpected;
         FreeTool(s);
     }
     {
@@ -115,10 +118,10 @@ int main(){
         testProfile.clear();testDocuments.clear();
     }
     for(bool toLeft:{false,true}){
-        ToolState s={};s.scanRoot=Duplicate(left.c_str());HWND h=CreateTool(s,ToolMode::Compare);s.otherRoot=Duplicate(right.c_str());
+        ToolState s={};s.scanRoot=Duplicate(left.c_str());HWND h=CreateTool(s,ToolMode::Compare);s.otherRoot=Duplicate(right.c_str());s.compareRoots[0]=CanonicalDirectory(left.c_str());s.compareRoots[1]=CanonicalDirectory(right.c_str());
         AddRow(&s,L"fixture.txt",L"Newer",(left/L"fixture.txt").c_str(),(right/L"fixture.txt").c_str(),static_cast<unsigned>(toLeft?folder_compare::Kind::NewerRight:folder_compare::Kind::NewerLeft));
         SendMessageW(h,WM_COMMAND,toLeft?104:103,0);
-        Check(s.finished && s.action.updateNewer && s.action.files.count==1 && Equal(s.action.destination,(toLeft?left:right).c_str()) && Equal(s.action.files.paths[0],((toLeft?right:left)/L"fixture.txt").c_str()),toLeft?"Copy to left records right-to-left transfer without row selection":"Copy to right records left-to-right transfer without row selection");
+        Check(s.finished && s.action.copyJob && s.action.copyJob->conflictChoice==ConflictChoice::UpdateNewer && s.action.copyJob->first && !s.action.copyJob->first->next && fs::equivalent(s.action.copyJob->first->source,(toLeft?right:left)/L"fixture.txt") && fs::equivalent(s.action.copyJob->first->destination,(toLeft?left:right)/L"fixture.txt"),toLeft?"Copy to left records right-to-left transfer without row selection":"Copy to right records left-to-right transfer without row selection");
         Check(fs::file_size(left/L"fixture.txt")==9 && fs::file_size(right/L"fixture.txt")==9,"command planning leaves fixture files untouched");FreeTool(s);
     }
     {

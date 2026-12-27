@@ -154,12 +154,10 @@ special = {
 env = os.environ.copy()
 env.pop('FIXMERE_RUNTIME_ROOT', None)
 env.pop('FIXMERE_OWNER_EXE', None)
-# These exercise private hive copies and must never write to the host profile.
-hive_env = env.copy()
+# No test may reach the settings, logs or reports of the person who builds.
 local_appdata = scratch / 'LocalAppData'
 local_appdata.mkdir(exist_ok=True)
-hive_env['LOCALAPPDATA'] = str(local_appdata)
-hive_fixtures = {'native_diagnostics-tests', 'recovery_async_ui-tests'}
+env['LOCALAPPDATA'] = str(local_appdata)
 # These two fixtures need their own executable and test tree under pinnable ancestors.
 # Keep TEMP/TMP for the rest of the suite as supplied by the caller.
 pin_dir = tempfile.TemporaryDirectory(prefix=f'Fixmere-{arch}-pin-', dir=args.pin_fixture_temp) if args.pin_fixture_temp else None
@@ -183,7 +181,7 @@ for filename in required_fixtures:
         cmd = [sys.executable, str(root / 'tools' / 'check_home_launches.py'), *command_args]
     count += 1
     try:
-        result = subprocess.run(cmd, cwd=root, env=hive_env if name in hive_fixtures else env,
+        result = subprocess.run(cmd, cwd=root, env=env,
                                 encoding='utf-8', errors='replace',
                                 capture_output=True, timeout=90)
         actual = result.returncode

@@ -506,7 +506,11 @@ void startScan(){
  if(app.busy)return;app.busy=true;app.current=0;
  const auto pick=SendMessageW(app.windowsBox,CB_GETCURSEL,0,0);const auto windows=pick>=0&&static_cast<std::size_t>(pick)<app.places.size()?app.places[static_cast<std::size_t>(pick)]:ownWindows();
  refresh();const HWND target=app.window;
- std::thread([windows,target]{auto result=scan(windows);if(PostMessageW(target,ScanDone,0,reinterpret_cast<LPARAM>(result.get())))result.release();}).detach();
+ try{std::thread([windows,target]{
+  std::unique_ptr<Scan> result;DWORD error=0;
+  try{result=scan(windows);}catch(const std::bad_alloc&){error=ERROR_NOT_ENOUGH_MEMORY;}catch(...){error=ERROR_UNHANDLED_EXCEPTION;}
+  if(PostMessageW(target,ScanDone,error,reinterpret_cast<LPARAM>(result.get())))result.release();
+ }).detach();}catch(const std::system_error&){PostMessageW(target,ScanDone,ERROR_NO_SYSTEM_RESOURCES,0);}
 }
 bool copyText(const std::wstring& text){if(!OpenClipboard(app.window))return false;EmptyClipboard();const auto bytes=(text.size()+1)*sizeof(wchar_t);HGLOBAL h=GlobalAlloc(GMEM_MOVEABLE,bytes);bool ok=false;if(h){if(void* p=GlobalLock(h)){memcpy(p,text.c_str(),bytes);GlobalUnlock(h);ok=SetClipboardData(CF_UNICODETEXT,h)!=nullptr;}if(!ok)GlobalFree(h);}CloseClipboard();return ok;}
 std::wstring stampName(){std::wstring s=bench_log::now();for(auto& ch:s)if(ch==L':'||ch==L' ')ch=L'-';return s;}
@@ -598,7 +602,13 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    *slot=ui::button(w,L"",id);SetPropW(*slot,L"FixmereLink",(HANDLE)1);ShowWindow(*slot,SW_HIDE);
   }
   SetTimer(w,1,1000,nullptr);layout();startScan();return 0;}
- case ScanDone:{std::unique_ptr<Scan> result(reinterpret_cast<Scan*>(b));app.scan=std::move(result);app.busy=false;
+ case ScanDone:{std::unique_ptr<Scan> result(reinterpret_cast<Scan*>(b));app.busy=false;
+  if(!result){ /* the reading stopped: say so instead of "no crashes" */
+   app.scan=std::make_unique<Scan>();app.scan->windows=ownWindows();app.scan->eventError=static_cast<DWORD>(a);
+   app.scan->issues.push_back(L"The crash records could not be read (error "+std::to_wstring(a)+L"). Choose Read again.");app.scan->found=app.scan->issues;
+   refresh();return 0;
+  }
+  app.scan=std::move(result);
   if(app.dumpRoute){
    const auto& crashes=app.scan->crashes;
    const auto found=std::find_if(crashes.begin(),crashes.end(),[](const auto& crash){

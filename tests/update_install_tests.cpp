@@ -15,6 +15,27 @@ static Bytes read(const fs::path& p){
  std::ifstream stream(p,std::ios::binary);
  return {std::istreambuf_iterator<char>(stream),{}};
 }
+// A copy of this test with Fixmere's product name in its version resource.
+static bool stampProgram(const fs::path& file){
+ const auto node=[](const wchar_t* key,const std::wstring& value,const std::vector<Bytes>& children,WORD type=1){
+  Bytes b(6,'\0');
+  const auto pad=[&]{while(b.size()%4)b+='\0';};
+  const auto text=[&](const std::wstring& s){b.append(reinterpret_cast<const char*>(s.c_str()),(s.size()+1)*sizeof(wchar_t));};
+  text(key);pad();
+  if(!value.empty())text(value);
+  for(const auto& child:children){pad();b+=child;}
+  const WORD head[]={WORD(b.size()),WORD(value.empty()?0:value.size()+1),type};
+  memcpy(b.data(),head,sizeof(head));
+  return b;
+ };
+ auto block=node(L"VS_VERSION_INFO",L"",{node(L"StringFileInfo",L"",{node(L"040904B0",L"",{node(L"ProductName",L"Fixmere",{})})})},0);
+ wchar_t self[MAX_PATH]{};
+ GetModuleFileNameW(nullptr,self,MAX_PATH);
+ std::error_code error;
+ if(!fs::copy_file(self,file,error))return false;
+ const HANDLE edit=BeginUpdateResourceW(file.c_str(),FALSE);
+ return edit&&UpdateResourceW(edit,MAKEINTRESOURCEW(16),MAKEINTRESOURCEW(VS_VERSION_INFO),0x409,block.data(),DWORD(block.size()))&&EndUpdateResourceW(edit,FALSE);
+}
 static Bytes keyBlob(const fs::path& file){
  auto text=read(file);
  Bytes bytes;
@@ -216,6 +237,50 @@ int wmain(int argc,wchar_t** argv){
   CHECK(again.stage(root/"plain",live,Mode::Plain));
   CHECK(install_plan::writeNew((live/".fixmere-update-journal").native(),"cut"));
   CHECK(Transaction::recover(live)&&!fs::exists(live/".fixmere-update-journal")); // a journal cut before its first line: nothing had changed
+ }
+ {
+  // The new version had started when the update was stopped: the backups go, the new files stay.
+  const auto journal=live/".fixmere-update-journal";
+  const auto write=[&](std::wstring text){fs::remove(journal);return install_plan::writeNew(journal.native(),std::string_view(reinterpret_cast<const char*>(text.data()),text.size()*sizeof(wchar_t)));};
+  const auto fresh=read(exe);
+  bool restored=true;
+  CHECK(install_plan::writeNew((live/"Fixmere.old.exe").native(),"previous"));
+  CHECK(write(L"Fixmere.exe\tFixmere.old.exe\t1\ndone\n"));
+  CHECK(Transaction::recover(live,&restored)&&!restored&&read(exe)==fresh&&!fs::exists(live/"Fixmere.old.exe")&&!fs::exists(journal));
+  // One original is gone: say so, and leave the rest as it is.
+  CHECK(install_plan::writeNew((live/"b.txt").native(),"new b")&&install_plan::writeNew((live/"b.txt.fixmere-old").native(),"old b"));
+  CHECK(write(L"Fixmere.exe\tFixmere.old.exe\t1\nb.txt\tb.txt.fixmere-old\t1\n"));
+  CHECK(!Transaction::recover(live,&restored)&&read(live/"b.txt")=="new b"&&fs::exists(journal));
+  // The same list with nothing lost: an update stopped before its second file.
+  CHECK(write(L"b.txt\tb.txt.fixmere-old\t1\nFixmere.exe\tFixmere.old.exe\t1\n"));
+  CHECK(Transaction::recover(live,&restored)&&restored&&read(live/"b.txt")=="old b"&&read(exe)==fresh);
+  // At start: repaired once, and left alone while the updater still holds its lock.
+  SetEnvironmentVariableW(L"FIXMERE_OWNER_EXE",exe.c_str());SetEnvironmentVariableW(L"LOCALAPPDATA",(root/"local").c_str());
+  CHECK(fs::create_directories(root/"local/Fixmere/updates"));
+  CHECK(repairInterrupted(false)==Repair::None);
+  CHECK(install_plan::writeNew((live/"b.txt.fixmere-old").native(),"older b"));
+  CHECK(write(L"b.txt\tb.txt.fixmere-old\t1\n"));
+  {Lock busy;CHECK(busy.acquire(root/"local/Fixmere/updates")&&repairInterrupted(false)==Repair::None&&read(live/"b.txt")=="old b");}
+  CHECK(repairInterrupted(false)==Repair::Restored&&read(live/"b.txt")=="older b"&&repairInterrupted(false)==Repair::None);
+  CHECK(write(L"b.txt\tb.txt.fixmere-old\t2\n"));
+  CHECK(repairInterrupted(false)==Repair::Failed);
+  fs::remove(journal);
+ }
+ {
+  // A program that the new version no longer has goes away; the technician's own files stay.
+  wchar_t self[MAX_PATH]{};GetModuleFileNameW(nullptr,self,MAX_PATH);
+  fs::remove_all(live/"Apps");fs::create_directories(live/"Apps/Old");
+  CHECK(fs::copy_file(self,live/"Apps/Old/Mine.exe"));
+  CHECK(!ownProgram(live/"Apps/Old/Mine.exe"));
+  CHECK(stampProgram(live/"Apps/Old/Retired.exe"));
+  CHECK(ownProgram(live/"Apps/Old/Retired.exe"));
+  auto target=detect(L"plain",Mode::Plain,exe,true);
+  for(bool works:{false,true}){
+   Transaction tx;
+   CHECK(tx.stage(root/"plain",live,Mode::Plain)&&tx.apply(target,[&](auto&){return works;})==works);
+   if(!works)CHECK(tx.rollback());
+   CHECK(fs::exists(live/"Apps/Old/Retired.exe")==!works&&fs::exists(live/"Apps/Old/Mine.exe")&&!fs::exists(live/"Apps/Old/Retired.exe.fixmere-old"));
+  }
  }
  puts("PASS: update trust, downloads, modes, transactions and paging text");
 }

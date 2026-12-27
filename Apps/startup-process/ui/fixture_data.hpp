@@ -1,5 +1,6 @@
 #pragma once
 #include "controller.hpp"
+#include "publisher.hpp"
 namespace startup_ui {
 inline Inventory syntheticInventory(){Inventory data;
  data.sources={{1,L"User Run32",L"user /32",State::Known,5,0},{2,L"Machine Run64",L"machine /64",State::Denied,5,5},{3,L"Empty folder",L"empty",State::Empty,1,0}};
@@ -38,5 +39,11 @@ inline Inventory previewInventory(){Inventory data=syntheticInventory();data.ent
  task(L"Acme Update Check",L"Action type 0: C:\\Program Files\\Acme\\check.exe --daily",L"Acme Software",true);task(L"Driver Health Check",L"Action type 0: C:\\Program Files\\Contoso\\drivers.exe /scan",L"Contoso Support Ltd.",false);
  task(L"Windows Logon Check",L"Action type 0: %SystemRoot%\\System32\\fixture.exe",L"Microsoft Corporation",false);
  data.entries.back().microsoftSigned=true;
+ // Synthetic measurements and the real advice rules
+ for(auto& e:data.entries){if(systemItem(e))continue;auto& i=e.insight;i.program=std::holds_alternative<startup_core::RegistryId>(e.snapshot.id)?programOf(e.command):e.command;i.missing=e.name==L"Backup tray.lnk";
+  if(e.name==L"Steam")i.use=startup_insight::Use{2.4,63963136,0};if(e.name==L"Spotify")i.use=startup_insight::Use{.6,2097152,0};if(e.name==L"SecurityHealth")i.use=startup_insight::Use{.1,204800,0};
+  startup_insight::Facts f;f.name=e.name;f.program=i.program;f.publisher=e.company;f.missing=i.missing;i.advice=startup_insight::advise(f);}
+ const std::uint64_t today=134110000000000000ull;const unsigned times[]={72,70,74,71,96,93,99,95};data.timing.read=true;for(unsigned n=0;n<8;++n)data.timing.boots.push_back({today-n*2*startup_insight::day,times[n]*1000});
+ data.timing.slow={{L"Steam",9},{L"Microsoft Defender",6},{L"Spotify",3}};data.recovery[0].created=today-7*startup_insight::day;data.recovery[0].turnsOff=true;
  return data;}
 }

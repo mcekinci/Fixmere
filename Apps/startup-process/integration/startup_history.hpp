@@ -3,12 +3,12 @@
 #include "../recovery/recovery_store.hpp"
 namespace startup_sources {
 struct History {startup_core::State state=startup_core::State::Pending;DWORD error=0;startup_recovery::Ledger ledger;startup_recovery::Policy policy;std::shared_ptr<const startup_recovery::StoreSnapshot> reviewed;std::optional<startup_recovery::FileIdentity> missingParent;};
-inline std::wstring historyTime(std::uint64_t value){FILETIME file{static_cast<DWORD>(value),static_cast<DWORD>(value>>32)};SYSTEMTIME time{};if(!FileTimeToSystemTime(&file,&time))return L"Invalid recorded time ("+std::to_wstring(value)+L")";wchar_t text[40]{};swprintf_s(text,L"%04u-%02u-%02u %02u:%02u:%02u UTC",time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute,time.wSecond);return text;}
+inline std::wstring historyTime(std::uint64_t value){FILETIME file{static_cast<DWORD>(value),static_cast<DWORD>(value>>32)};SYSTEMTIME utc{},time{};if(!FileTimeToSystemTime(&file,&utc)||!SystemTimeToTzSpecificLocalTime(nullptr,&utc,&time))return L"Invalid recorded time ("+std::to_wstring(value)+L")";wchar_t text[40]{};swprintf_s(text,L"%04u-%02u-%02u %02u:%02u",time.wYear,time.wMonth,time.wDay,time.wHour,time.wMinute);return text;}
 inline void appendHistory(startup_ui::Inventory& data,const History& history,std::uint64_t sourceId=16,const std::wstring& name=L"Recovery history"){
  using startup_core::State;using startup_recovery::Stage;
  auto source=std::find_if(data.sources.begin(),data.sources.end(),[sourceId](const startup_ui::Source& s){return s.id==sourceId;});
  if(source==data.sources.end()){data.sources.push_back({sourceId,name,L"Not read",State::Pending,4,0});source=std::prev(data.sources.end());}
- std::vector<startup_ui::Recovery> rows;
+ std::vector<startup_ui::Recovery> rows;std::map<std::string,std::size_t> applied;
  auto state=history.state;DWORD error=history.error;
  if(state==State::Known||state==State::Empty){
   bool valid=history.ledger.records.size()<=startup_recovery::maxRecords&&(history.ledger.records.empty()||history.ledger.generation);
@@ -24,8 +24,10 @@ inline void appendHistory(startup_ui::Inventory& data,const History& history,std
     else return startup_ui::wide(id.path.substr(id.path.find_last_of(u'\\')+1));},record.plan.expected.id);
    constexpr std::size_t preview=4096; // a Startup folder entry can be megabytes: history shows the first bytes, restore uses the recorded bytes
    row.before=startup_ui::rawText(record.plan.expected.raw,preview);row.after=record.after?startup_ui::rawText(record.after->raw,preview):L"No verified after-state recorded. Intended state:\r\n"+startup_ui::rawText(record.plan.intended,preview);
-   row.when=historyTime(record.created);row.detail=startup_ui::identityText(record.plan.expected.id)+L"\r\nRecord identity: "+startup_ui::hexBytes({record.id.begin(),record.id.end()})+L"\r\nUpdated: "+historyTime(record.updated)+L"\r\nRecorded Windows error: "+std::to_wstring(record.error)+L"\r\nThe source must be rechecked before any restore; history alone does not authorize a change.";
+   row.when=historyTime(record.created);row.created=record.created;row.turnsOff=record.plan.action==startup_core::Action::Disable;row.detail=startup_ui::identityText(record.plan.expected.id)+L"\r\nRecord identity: "+startup_ui::hexBytes({record.id.begin(),record.id.end()})+L"\r\nUpdated: "+historyTime(record.updated)+L"\r\nRecorded Windows error: "+std::to_wstring(record.error)+L"\r\nThe source must be rechecked before any restore; history alone does not authorize a change.";
    switch(record.stage){case Stage::AppliedVerified:case Stage::AppliedPartial:row.state=startup_ui::RecoveryState::Available;break;case Stage::NotApplied:row.state=startup_ui::RecoveryState::NotApplied;break;case Stage::Undone:row.state=startup_ui::RecoveryState::Restored;break;case Stage::Conflict:case Stage::UndoConflict:row.state=startup_ui::RecoveryState::Conflicting;break;default:row.state=startup_ui::RecoveryState::Incomplete;}
+   /* the same item was changed again later: restoring this older record could put an old command back */
+   if(row.state==startup_ui::RecoveryState::Available){const auto [last,fresh]=applied.emplace(startup_ui::identityKey(record.plan.expected.id),rows.size());if(!fresh){rows[last->second].state=startup_ui::RecoveryState::Applied;rows[last->second].detail+=L"\r\nA later change to the same item is still in place. Undo that one first.";last->second=rows.size();}}
    rows.push_back(std::move(row));
   }
   if(valid)state=rows.empty()?State::Empty:State::Known;else{state=State::Failed;error=ERROR_INVALID_DATA;rows.clear();}

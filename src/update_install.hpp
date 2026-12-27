@@ -3,6 +3,8 @@
 #include "update_crypto.hpp"
 #include "packed_runtime.hpp"
 #include "install_plan.hpp"
+#include "file_version.hpp"
+#include <set>
 #include <thread>
 #include <map>
 #include <array>
@@ -199,8 +201,15 @@ inline bool extract(const fs::path& file,const fs::path& target,Mode mode){
  return runWait(fs::path(system)/L"tar.exe",L"-xf \""+file.native()+L"\" -C \""+target.native()+
    L"\""+(mode==Mode::Packed?L" Fixmere.exe":mode==Mode::Files?L" \"File Manager.exe\"":L""));
 }
+// One of our own programs, by the product name in its version resource. Anything else in the folder belongs to the technician.
+inline bool ownProgram(const fs::path& path){
+ const auto block=fileVersionBlock(path.native());
+ wchar_t* name=nullptr;UINT length=0;
+ return !block.empty()&&VerQueryValueW(block.data(),L"\\StringFileInfo\\040904B0\\ProductName",reinterpret_cast<void**>(&name),&length)&&
+        length&&(!wcscmp(name,L"Fixmere")||!wcscmp(name,L"Waymark"));
+}
 struct Change {
- fs::path live,backup,source;
+ fs::path live,backup,source; // no source: a program the new version no longer has
  bool saved=false,put=false;
 };
 struct Transaction {
@@ -215,7 +224,8 @@ struct Transaction {
  }
  bool committed=false,handoff=false;
  // Written before any file changes and removed after commit or rollback. If the update is stopped (power loss, killed),
- // it is still there, and recover() puts the original files back before the next update.
+ // it is still there, and recover() puts the original files back at the next start or before the next update.
+ // Its last line is "done" once the new version has started: from then on only the backups are left to remove.
  fs::path journal;
  static fs::path journalOf(const fs::path& root){return root/L".fixmere-update-journal";}
  bool record(const fs::path& root){
@@ -225,19 +235,34 @@ struct Transaction {
   if(!install_plan::writeNew(journalOf(root).native(),std::string_view(reinterpret_cast<const char*>(text.data()),text.size()*sizeof(wchar_t))))return false;
   journal=journalOf(root);return true;
  }
- static bool recoverJournal(const fs::path& root,const fs::path& path){
+ static bool recoverJournal(const fs::path& root,const fs::path& path,bool& restored){
   if(entry(path.native())==Entry::Missing)return true;
   std::string raw;{std::ifstream in(path,std::ios::binary);raw.assign(std::istreambuf_iterator<char>(in),{});}
   const std::wstring text(reinterpret_cast<const wchar_t*>(raw.data()),raw.size()/sizeof(wchar_t));
   std::vector<std::array<std::wstring,3>> lines;
+  bool done=false;
   for(size_t at=0,end;(end=text.find(L'\n',at))!=text.npos;at=end+1){ // a line cut short by a crash has no newline: no file had changed yet
    const auto line=text.substr(at,end-at);const auto a=line.find(L'\t'),b=a==line.npos?a:line.find(L'\t',a+1);
-   if(b==line.npos)return false;
+   if(line==L"done"){done=true;continue;}
+   if(b==line.npos||done)return false;
    std::array<std::wstring,3> parts{line.substr(0,a),line.substr(a+1,b-a-1),line.substr(b+1)};
-   if(!install_plan::safeRelative(parts[0])||!install_plan::safeRelative(parts[1])||(parts[2]!=L"0"&&parts[2]!=L"1"))return false;
+   if(!install_plan::safeTree(root.native(),parts[0])||!install_plan::safeTree(root.native(),parts[1])||(parts[2]!=L"0"&&parts[2]!=L"1"))return false;
    lines.push_back(std::move(parts));
   }
   bool ok=true;
+  if(done){
+   for(const auto& line:lines)ok=(DeleteFileW((root/line[1]).c_str())||install_plan::absent(GetLastError()))&&ok;
+   if(ok)DeleteFileW(path.c_str()); // otherwise an old program is still running: the next start tries again
+   return true;
+  }
+  // Files change in the order of the list, so an original without a backup before a changed one is lost: touch nothing then.
+  bool changed=false;
+  for(auto it=lines.rbegin();it!=lines.rend();++it){
+   const bool saved=entry((root/(*it)[1]).native())==Entry::File,live=entry((root/(*it)[0]).native())==Entry::File;
+   if((*it)[2]==L"1"&&!saved&&(changed||!live))return false;
+   changed=changed||saved||((*it)[2]==L"0"&&live);
+  }
+  restored=restored||changed;
   for(auto it=lines.rbegin();it!=lines.rend();++it){
    const auto live=root/(*it)[0],backup=root/(*it)[1];
    if(entry(backup.native())==Entry::File){
@@ -245,13 +270,16 @@ struct Transaction {
     const auto trash=live.native()+L".fixmere-trash"; // the live copy is running: a running image can be renamed, not replaced
     DeleteFileW(trash.c_str());
     ok=MoveFileExW(live.c_str(),trash.c_str(),MOVEFILE_WRITE_THROUGH)&&MoveFileExW(backup.c_str(),live.c_str(),MOVEFILE_WRITE_THROUGH)&&ok;
+    MoveFileExW(trash.c_str(),nullptr,MOVEFILE_DELAY_UNTIL_REBOOT);
    }else if((*it)[2]==L"0"&&!DeleteFileW(live.c_str())&&!install_plan::absent(GetLastError()))ok=false;
   }
   return ok&&DeleteFileW(path.c_str());
  }
- static bool recover(const fs::path& root){
-  return recoverJournal(root,root/L".waymark-update-journal")&&
-         recoverJournal(root,journalOf(root));
+ static bool recover(const fs::path& root,bool* restored=nullptr){
+  bool changed=false;
+  const bool ok=recoverJournal(root,root/L".waymark-update-journal",changed)&&recoverJournal(root,journalOf(root),changed);
+  if(restored)*restored=changed;
+  return ok;
  }
  bool rollback(){
   bool ok=true;
@@ -266,6 +294,7 @@ struct Transaction {
  ~Transaction(){if(!committed)rollback();}
  bool stage(const fs::path& from,const fs::path& root,Mode mode,const fs::path& starterAlias={}){
   const auto starter=mode==Mode::Files?L"File Manager.exe":L"Fixmere.exe";
+  std::set<std::wstring,install_plan::PathLess> kept;
   if(entry((from/starter).native())!=Entry::File)return false;
   for(auto& member:fs::recursive_directory_iterator(from)){
    auto path=member.path(),relative=path.lexically_relative(from);
@@ -278,6 +307,7 @@ struct Transaction {
    auto live=root/installed;
    auto backup=relative==starter?root/(mode==Mode::Files?L"File Manager.old.exe":L"Fixmere.old.exe"):fs::path(live.native()+L".fixmere-old");
    if(!install_plan::safeTree(root.native(),installed.native())||entry(backup.native())!=Entry::Missing)return false;
+   kept.insert(relative.native());
    changes.emplace_back();
    auto& c=changes.back();
    c.live=live;c.backup=backup;c.source=path;
@@ -289,6 +319,16 @@ struct Transaction {
     if(!hold(parent))return false;
    }
   }
+  std::error_code error;
+  if(mode==Mode::Plain&&install_plan::safeTree(root.native(),L"Apps\\x"))
+   for(fs::recursive_directory_iterator it(root/L"Apps",fs::directory_options::skip_permission_denied,error),end;!error&&it!=end;it.increment(error)){
+    const auto path=it->path(),relative=path.lexically_relative(root);
+    if(!checked_tools::equal(path.extension().native(),L".exe")||kept.count(relative.native())||
+       !install_plan::safeTree(root.native(),relative.native())||entry(path.native())!=Entry::File||!ownProgram(path))continue;
+    Change retired;retired.live=path;retired.backup=path.native()+L".fixmere-old";
+    if(entry(retired.backup.native())!=Entry::Missing)return false;
+    changes.push_back(std::move(retired));
+   }
   return !changes.empty();
  }
  template<class Start> bool apply(const Target& target,Start launch){
@@ -299,6 +339,7 @@ struct Transaction {
     if(!MoveFileW(c.live.c_str(),c.backup.c_str()))return false;
     c.saved=true;
    }else if(before!=Entry::Missing)return false;
+   if(c.source.empty())continue;
    if(!CopyFileW(c.source.c_str(),c.live.c_str(),TRUE))return false;
    c.put=true;
   }
@@ -309,8 +350,15 @@ struct Transaction {
   auto hash=secure_launch::sha256(pin.value);
   if(!source||hash.empty()||hash!=secure_launch::sha256(source.value)||!launch(target.launcher))return false;
   committed=true;
-  DeleteFileW(journal.c_str());journal.clear();
-  for(auto& c:changes)if(c.saved&&(!handoff||c.live!=target.launcher))DeleteFileW(c.backup.c_str());
+  {
+   Handle log(CreateFileW(journal.c_str(),FILE_APPEND_DATA,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+   DWORD n=0;
+   if(log&&WriteFile(log.value,L"done\n",5*sizeof(wchar_t),&n,nullptr))FlushFileBuffers(log.value);
+  }
+  bool clean=true;
+  for(auto& c:changes)if(c.saved&&(!handoff||c.live!=target.launcher))clean=DeleteFileW(c.backup.c_str())&&clean;
+  if(clean)DeleteFileW(journal.c_str());
+  journal.clear();
   return true;
  }
 };
@@ -405,6 +453,31 @@ inline void homeReady(const std::wstring& old){
   if(n==64)std::thread(retire,fs::path(std::wstring(module)+(bridge?L".waymark-old":L".fixmere-old")),data.substr(32,32)).detach();
  }catch(...){}
 
+}
+enum class Repair {None,Restored,Failed};
+// At every start of a portable copy: an update that was stopped part-way is put right now, not when the next one is installed.
+inline Repair repairInterrupted(bool files){
+ const auto owner=fs::path(environment(files?L"FIXMERE_FILE_OWNER":L"FIXMERE_OWNER_EXE"));
+ if(!owner.is_absolute())return Repair::None;
+ const auto root=owner.parent_path();
+ if(entry(Transaction::journalOf(root).native())==Entry::Missing&&entry((root/L".waymark-update-journal").native())==Entry::Missing)return Repair::None;
+ secure_launch::DirectoryChain destination,held;
+ if(!destination.open(root.native(),0,true))return Repair::Failed;
+ const auto local=fixmere_local::folder();
+ if(local.empty())return Repair::Failed;
+ const auto updates=fs::path(local)/L"updates";
+ Lock lock;
+ if(entry(updates.native())!=Entry::Missing&&(!held.open(updates.native(),0,true)||!lock.acquire(updates)))return Repair::None; // the updater is still at work
+ destination.parents.pop_back();
+ auto pin=pinFolder(root);
+ bool restored=false;
+ if(!pin||!Transaction::recover(root,&restored))return Repair::Failed;
+ return restored?Repair::Restored:Repair::None;
+}
+constexpr const wchar_t* repairTitle=L"An update was stopped part-way";
+inline const wchar_t* repairText(Repair result){
+ return result==Repair::Restored?L"Fixmere put the earlier files back. Close every Fixmere window, open Fixmere again, then check for updates.":
+  L"Fixmere could not put every earlier file back. Download a fresh copy from the release page and replace this one. Your reports and settings are kept.";
 }
 inline bool setup(const fs::path& file,const Target& target,decltype(&runWait) run=runWait){
  auto root=target.launcher.parent_path().parent_path().parent_path().parent_path();

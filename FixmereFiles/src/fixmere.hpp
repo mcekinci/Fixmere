@@ -17,6 +17,7 @@
 
 constexpr unsigned PATH_LIMIT = 32768;
 constexpr unsigned BUFFER_SIZE = 65536;
+constexpr unsigned DISK_ALIGNMENT = 4096; // direct reads need whole sectors
 constexpr UINT WM_JOB_UPDATE = WM_APP + 11;
 constexpr UINT WM_JOB_CONFLICT = WM_APP + 12;
 constexpr UINT WM_JOB_REVIEW = WM_APP + 13;

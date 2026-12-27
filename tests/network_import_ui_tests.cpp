@@ -278,6 +278,15 @@ int main(){
    if(textOf(closeButton)!=L"Close"||close.left<client.right/2||close.top<detail.bottom){
     ++failures;std::cout<<"FAIL bottom-right Close\n";
    }
+   for(const auto& [version,wanted]:{std::pair<const wchar_t*,const wchar_t*>{L"",L"Not compared"},{L"24.40.0.4",L"Up to date"},{L"24.1.0.0",L"Newer in pack"}}){
+    inventory.devices[0].driver.version=version;
+    if(adapterAction(inventory.devices[0])!=wanted){++failures;std::cout<<"FAIL an unreadable driver version is never called up to date\n";}
+   }
+   inventory.devices[0].driver.version=L"24.70.0.3";
+   {
+    auto other=inventory.devices[0];other.hardware={L"PCI\\VEN_0000&DEV_0000"};
+    if(adapterAction(other)!=L"Not in pack"){++failures;std::cout<<"FAIL a working adapter that the pack does not know is not a failed match\n";}
+   }
    inventory.devices[0].upgrade=Package{};inventory.devices[0].upgrade->version=L"24.72.0.5";
    renderRows(0);
    if(!visible(installButton)||!IsWindowEnabled(installButton)||GetPropW(installButton,L"FixmerePrimary")||

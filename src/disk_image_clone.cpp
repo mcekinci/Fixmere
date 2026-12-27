@@ -139,7 +139,7 @@ struct Hooks {
  std::function<void(const fs::path&)>beforePublish;
  std::function<ULONGLONG(const fs::path&)>freeSpace=[](const fs::path&directory){ULARGE_INTEGER avail{};require(GetDiskFreeSpaceExW(directory.c_str(),&avail,nullptr,nullptr)!=FALSE,"Cannot determine destination free space.");return avail.QuadPart;};
 };
-struct Result {bool success=false,cancelled=false,incomplete=false;ULONGLONG bytes=0;DWORD error=0;std::wstring sha256,message,partial;std::shared_ptr<physical::Disk> destinationLayout;std::vector<std::pair<ULONGLONG,ULONGLONG>> bad; /* unreadable [start,end) byte ranges written as zeros */};
+struct Result {bool success=false,cancelled=false,incomplete=false,attention=false; /* attention: the copy is good, but Grow did not finish or could not be checked */ ULONGLONG bytes=0;DWORD error=0;std::wstring sha256,message,partial;std::shared_ptr<physical::Disk> destinationLayout;std::vector<std::pair<ULONGLONG,ULONGLONG>> bad; /* unreadable [start,end) byte ranges written as zeros */};
 // "<sha256> *<file name>" beside every created image (sha256sum format), so Verify and Restore can check it later.
 static std::wstring sidecarPath(const std::wstring&image){return image+L".sha256";}
 static std::wstring readSidecar(const std::wstring&image){Handle f(CreateFileW(sidecarPath(image).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));if(!f.valid())return L"";char data[64]{};DWORD got=0;if(!ReadFile(f.h,data,64,&got,nullptr)||got!=64)return L"";std::wstring hash(data,data+64);return std::all_of(hash.begin(),hash.end(),[](wchar_t c){return iswxdigit(c)!=0;})?hash:L"";}

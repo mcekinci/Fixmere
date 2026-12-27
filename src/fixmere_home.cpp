@@ -26,6 +26,7 @@
 #include "legacy_install_cleanup.hpp"
 #include "update_dialog.hpp"
 #include "tool_links.hpp"
+#include "ui_choice.hpp"
 #pragma comment(lib,"user32.lib")
 
 namespace {
@@ -832,7 +833,7 @@ bool checkControls(HWND window){
  using home_status::resultTone;
  if(resultTone(L"Capture complete")!=1||resultTone(L"3 intact, 0 failed")!=1||resultTone(L"1 intact, 2 failed")!=3||resultTone(L"Verification failed")!=3||resultTone(L"Cancelled")!=2||resultTone(L"freed 12 MB")!=1||resultTone(L"exit code 5")!=0){ok=false;failures+=L"FAIL: a bench log result has the wrong tone.\r\n";}
  {const auto rows=home_status::recentRows(L"Date,Operation,Image,Source serial,Disk size,SHA-256,Result\r\n2026-11-17 09:15:02,Fixmere Disk Capture,a.wimg,,,,Capture complete\r\n2026-11-18 10:20:30,Fixmere Cleaner,\"x, y\",,,,freed 3 MB\r\n2026-11-18 11:00:00,Drive Health,,,,,exit code 5\r\n2026-11-18 11:05:00,Drive Health,,,,,exit code 5\r\n");
-  if(rows.size()!=3||rows[0].when!=L"2026-11-18 11:05"||rows[0].count!=2||rows[1].image!=L"x, y"||rows[2].operation!=L"Fixmere Disk Capture"||home_status::plainResult(L"exit code 5")!=L"exit code 5"||home_status::plainResult(L"exit code 3010")!=L"Restart needed (exit code 3010)"){ok=false;failures+=L"FAIL: the activity log rows were not read newest first, or a repeated failure was not one line with its count.\r\n";}
+  if(rows.size()!=3||rows[0].when!=L"2026-11-18 11:05"||rows[0].count!=2||rows[1].image!=L"x, y"||rows[2].operation!=L"Fixmere Disk Capture"||home_status::plainResult(L"exit code 5")!=L"exit code 5"||home_status::plainResult(L"exit code 3010")!=L"Restart needed (exit code 3010)"||home_status::recentRows(L"2026-11-17 09:15:02,Old,,,,,done\r\n2026-11-18 10:20:30,New,,,,,done\r\n",L"2026-11-18 00:00").size()!=1){ok=false;failures+=L"FAIL: the activity log rows were not read newest first, or a repeated failure was not one line with its count.\r\n";}
   home_status::now.recent=rows;layoutHome(window);RECT card{},start{};GetWindowRect(recentCard,&card);GetWindowRect(groups[0],&start);
   if(!(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE)||card.bottom>start.top){ok=false;failures+=L"FAIL: the Recent card is hidden or overlaps Start here.\r\n";}
   home_status::now.recent.clear();layoutHome(window);if(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE){ok=false;failures+=L"FAIL: the Recent card stays without bench rows.\r\n";}}
@@ -906,6 +907,9 @@ bool checkControls(HWND window){
 LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
  if(LRESULT painted=0;ui::paintSurface(window,m,painted))return painted;
  switch(m){
+ case WM_APP+78:
+  ui::notify(window,L"Fixmere",updater::repairTitle,updater::repairText(updater::Repair(a)),updater::Repair(a)==updater::Repair::Restored?TD_INFORMATION_ICON:TD_WARNING_ICON);
+  return 0;
  case WM_APP+77:{
   if(preview)return 0;
   const auto target=updater::currentTarget(false);
@@ -941,15 +945,15 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
    return 0;
   }
   const auto details=L"About "+std::to_wstring(estimate)+L" MB from Microsoft's Update Catalog. Recommended for technicians.";
-  const TASKDIALOG_BUTTON choices[]={{IDYES,L"Download"},{IDNO,L"Not now"}};
+  const TASKDIALOG_BUTTON choices[]={{IDYES,L"Download the drivers"},{IDNO,L"Not now"}};
   TASKDIALOGCONFIG prompt{};prompt.cbSize=sizeof(prompt);prompt.hwndParent=window;
   prompt.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
   prompt.pszWindowTitle=L"Fixmere";prompt.pszMainInstruction=L"Download network drivers for offline use?";
   prompt.pszContent=details.c_str();prompt.pszVerificationText=L"Don't ask again";
   prompt.cButtons=_countof(choices);prompt.pButtons=choices;prompt.nDefaultButton=IDNO;
   offeredFixmereNetwork=true;
-  int choice=IDCANCEL;BOOL never=FALSE;
-  if(FAILED(ui::taskDialog(&prompt,&choice,nullptr,&never)))return 0;
+  BOOL never=FALSE;const int choice=ui::askChoice(prompt,{{{IDYES,0xE896},{IDNO,0xE72A}}},&never,-1);
+  if(choice==-1)return 0;
   const auto retry=L"retry:"+std::to_wstring(home_updates::nowMs()+home_updates::retryInterval);
   if((never||choice==IDYES||choice==IDNO)&&!network_catalog::savePreference(settings,never?L"never":retry.c_str()))
    ui::notify(window,L"Fixmere",L"Fixmere Network preference could not be saved",
@@ -1035,6 +1039,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   if(LOWORD(a)==32&&HIWORD(a)==BN_CLICKED){SendMessageW(window,WM_CLOSE,0,0);return 0;}break;}
  case WM_CTLCOLORSTATIC:return ui::color((HDC)a,(HWND)b);
  case StatusReady:if(statusWorker.joinable()){statusWorker.join();if(collectedStatus.ready){home_findings::arrived(collectedStatus.board,home_status::now.board);home_status::now=std::move(collectedStatus);if(!catalogOpen)home_findings::sync(home_status::now.board);labelStatus();refreshAvailability();if(!catalogOpen){layoutHome(window); /* the context line, its copy button and the Recent card follow the new figures */InvalidateRect(recentCard,nullptr,FALSE);}}refreshStatus(window);}return 0;
+ case WM_CONTEXTMENU:if(home_findings::menu(HWND(a),b,home_status::now.board,findingsHost(window)))return 0;break;
  case WM_DRAWITEM:if(home_findings::draw(reinterpret_cast<DRAWITEMSTRUCT*>(b),home_status::now.board))return TRUE;
   if(auto d=reinterpret_cast<DRAWITEMSTRUCT*>(b);d->hwndItem==updateButton&&updateButton){
   ui::buffered(d,[](DRAWITEMSTRUCT* item){
@@ -1107,6 +1112,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
   if(len&&len<_countof(root)&&runtime_home::facts(std::wstring(root)+L"\\.fixmere-verified",startupStampFact))
    startupTiming.open(root);
  }
+ home_status::tidy=!preview;
  if(!preview){loadWorkspacePrefs=app_preferences::load;isPEEnvironment=pe_keyboard::isPE;}
  updatePe=preview?previewUpdate==L"pe":!updateAllowed();
  if(!uiTest&&previewUpdate.empty())home_status::collector=home_status::collect;
@@ -1142,6 +1148,7 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
  RedrawWindow(window,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN);
  if(!preview){
   updater::homeReady(afterUpdate);
+  if(const auto repaired=updater::repairInterrupted(false);repaired!=updater::Repair::None)PostMessageW(window,WM_APP+78,WPARAM(repaired),0);
   if(!pe_keyboard::isPE()){
    try{std::thread(legacy_install::retryAtHomeStart).detach();}catch(...){}
   }
@@ -1199,6 +1206,6 @@ int WINAPI wWinMain(HINSTANCE image,HINSTANCE,PWSTR,int show){
    else if(!home_updates::onlineSuccess(preferences.result))SetTimer(window,UpdateRetryTimer,UINT(delay),nullptr);
   }
  }
- MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){if(!updateInput(message)&&!statusKey(window,message)&&!findKey(message)&&!catalogKey(window,message)&&!IsDialogMessageW(window,&message)){TranslateMessage(&message);DispatchMessageW(&message);}}return int(message.wParam);
+ MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){if(!updateInput(message)&&!home_findings::key(message,home_status::now.board,findingsHost(window))&&!statusKey(window,message)&&!findKey(message)&&!catalogKey(window,message)&&!IsDialogMessageW(window,&message)){TranslateMessage(&message);DispatchMessageW(&message);}}return int(message.wParam);
 }
 

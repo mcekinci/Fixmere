@@ -105,6 +105,55 @@ class HandlerStub(unittest.TestCase):
             self.assertFalse(self.check(**change), change)
 
 
+class HandlerPush(unittest.TestCase):
+    """A short label inside the handler address at the start of an x86 function with C++ exceptions is a field."""
+    def check(self, push=b'\x6a\xff\x68', load=b'\x64\xa1\0\0\0\0', target=0x1100, relocated=0x1013, label=0x414, length=2):
+        text = scan.Section('.text', 0x1000, 0x400, 0x600, 0x200, 0x60000020)
+        rdata = scan.Section('.rdata', 0x2000, 0x600, 0x800, 0x200, 0x40000040)
+        reloc = scan.Section('.reloc', 0x3000, 0x800, 0xa00, 0x200, 0x42000040)
+        raw = bytearray(0xa00)
+        raw[0x410:0x413], raw[0x417:0x41d] = push, load
+        struct.pack_into('<I', raw, 0x413, 0x400000 + target)
+        struct.pack_into('<IIHH', raw, 0x800, 0x1000, 12, 0x3000 | relocated - 0x1000, 0)
+        image = FakeImage(bytes(raw), [text, rdata, reloc])
+        image.base, image.dirs[5] = 0x400000, (0x3000, 12)
+        return scan.Image.handler_push(image, 0x1000 + label - 0x400, label, label + length)
+
+    def test_every_place_inside_the_address_is_a_field(self):
+        for label in (0x413, 0x414, 0x415):
+            self.assertTrue(self.check(label=label))
+
+    def test_anything_else_is_refused(self):
+        for change in ({'push': b'\x6a\xfe\x68'}, {'load': b'\x64\xa1\0\0\0\1'}, {'target': 0x2040}, {'target': 0x9000},
+                       {'relocated': 0x1014}, {'label': 0x412}, {'label': 0x416}, {'length': 4}):
+            self.assertFalse(self.check(**change), change)
+
+
+class CodePointer(unittest.TestCase):
+    """A short label at any byte of a relocated x86 code address in read-only data is a field."""
+    def check(self, target=0x1100, relocated=0x2044, label=0x645, length=2):
+        text = scan.Section('.text', 0x1000, 0x400, 0x600, 0x200, 0x60000020)
+        rdata = scan.Section('.rdata', 0x2000, 0x600, 0x800, 0x200, 0x40000040)
+        reloc = scan.Section('.reloc', 0x3000, 0x800, 0xa00, 0x200, 0x42000040)
+        raw = bytearray(0xa00)
+        struct.pack_into('<I', raw, 0x644, 0x400000 + target)
+        struct.pack_into('<IIHH', raw, 0x800, 0x2000, 12, 0x3000 | relocated - 0x2000, 0)
+        image = FakeImage(bytes(raw), [text, rdata, reloc])
+        image.base, image.dirs[5] = 0x400000, (0x3000, 12)
+        try:
+            return scan.Image.relocated(image, 0x2000 + label - 0x600, label, label + length)
+        except ValueError:
+            return False
+
+    def test_every_place_inside_the_address_is_a_field(self):
+        for label in (0x644, 0x645, 0x646):
+            self.assertTrue(self.check(label=label))
+
+    def test_anything_else_is_refused(self):
+        for change in ({'target': 0x2040}, {'target': 0x9000}, {'relocated': 0x2048}, {'label': 0x647}, {'label': 0x643}, {'length': 4}):
+            self.assertFalse(self.check(**change), change)
+
+
 class UnwindPointer(unittest.TestCase):
     """The unwind-map address of an x86 FuncInfo record is a field, its neighbours are not."""
     def check(self, magic=0x19930522, states=2, target=0x2080, relocated=0x2048, label=0x649, length=2):

@@ -136,7 +136,7 @@ inline DWORD finalPath(HANDLE h,std::wstring&out){auto i=handles().find(reinterp
 inline DWORD dispose(HANDLE h){auto i=handles().find(reinterpret_cast<ULONG_PTR>(h));if(i==handles().end())return ERROR_INVALID_HANDLE;const auto p=i->second;
  for(auto&n:nodes())if(n.first.size()>p.size()&&n.first.compare(0,p.size(),p)==0&&n.first[p.size()]==L'\\')return ERROR_DIR_NOT_EMPTY;nodes().erase(p);++changes();return 0;}
 inline void close(HANDLE h){handles().erase(reinterpret_cast<ULONG_PTR>(h));}
-inline HRESULT recycleQuery(const std::wstring&drive,ULONGLONG&bytes,ULONGLONG&items){auto b=bins().find(drive);if(b==bins().end())return E_FAIL;bytes=b->second.first;items=b->second.second;return S_OK;}
+inline HRESULT recycleQuery(const std::wstring&drive,ULONGLONG&bytes,ULONGLONG&items){auto b=bins().find(drive);if(b==bins().end())return std::find(drives().begin(),drives().end(),drive)==drives().end()?E_FAIL:S_OK;bytes=b->second.first;items=b->second.second;return S_OK;}
 inline HRESULT recycleEmpty(const std::wstring&drive,DWORD flags){++emptyCalls();lastEmptyFlags()=flags;if(!bins().count(drive))return E_FAIL;bins()[drive]={0,0};++changes();return S_OK;}
 }
 }
@@ -226,7 +226,7 @@ inline std::vector<Location> locations(){
 // ---- scan (read-only) ----
 // Walks each folder with an explicit stack and never enters or lists a reparse point (junction or symlink, file or folder). A part whose own folder is a link is
 // skipped (0, with a note and error) and never followed. A folder that cannot be read sets error (the first one) and the walk carries on. Missing folders are a quiet 0.
-// Each part's resolved root is saved in roots. The Recycle Bin is asked per fixed drive; a drive that is gone or empty reads as 0.
+// Each part's resolved root is saved in roots. The Recycle Bin is asked per fixed drive; one that does not answer is named in the notes.
 inline bool gone(DWORD e){return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND;}
 // The protected folders (profile, local app data, Windows, ProgramData) from the trusted anchors, as written and as they really resolve (8.3 names and links followed).
 inline std::vector<std::wstring> protectedReal(){std::vector<std::wstring> v;const auto A=TC_SYS_ANCHORS();for(auto&n:{A.profile,A.localAppData,A.windows,A.programData}){const auto t=trimSlash(n);if(t.empty())continue;v.push_back(t);std::wstring f;if(TC_SYS_RESOLVE(t,f)==0)v.push_back(trimSlash(plain(f)));}return v;}
@@ -242,7 +242,7 @@ inline int partState(const Location&l,const std::wstring&base,std::wstring&real,
  if(bad){note=L"skipped: folder is not a safe place to clean: "+base;return 2;}return 0;}
 inline bool isLink(const std::wstring&path){DWORD a=0;return TC_SYS_ATTRS(path,a)==0&&(a&FILE_ATTRIBUTE_REPARSE_POINT)!=0;}
 inline Scan scan(const Location&l){Scan s{l.id,{},0,0,0};
- if(l.recycleBin){for(auto&d:parts(l.path)){ULONGLONG b=0,n=0;if(SUCCEEDED(TC_SYS_RECYCLE_QUERY(d,b,n))&&n){s.files.push_back({d,b,n});s.bytes+=b;s.count+=size_t(n);}}return s;}
+ if(l.recycleBin){for(auto&d:parts(l.path)){ULONGLONG b=0,n=0;if(FAILED(TC_SYS_RECYCLE_QUERY(d,b,n))){s.notes.push_back(L"the Recycle Bin on "+d+L" could not be read");s.error=ERROR_REPARSE_POINT_ENCOUNTERED;}else if(n){s.files.push_back({d,b,n});s.bytes+=b;s.count+=size_t(n);}}return s;}
  if(!l.note.empty()){s.notes.push_back(l.note);if(!s.error)s.error=ERROR_REPARSE_POINT_ENCOUNTERED;}
  for(auto&seg:parts(l.path)){std::wstring base,pat;const bool recurse=splitPart(seg,base,pat);std::vector<std::wstring> todo{base};
   if(isLink(base)){s.roots.push_back(L"");s.notes.push_back(L"skipped: folder is a link: "+base);if(!s.error)s.error=ERROR_REPARSE_POINT_ENCOUNTERED;continue;}
@@ -273,7 +273,12 @@ inline DWORD removeIn(const std::wstring&path,const std::wstring&root,const File
 inline Result clean(const Location&l,const Scan&s){Result r{l.id,0,0,0,0};
  if(l.recycleBin){const auto drives=parts(l.path);
   for(auto&f:s.files){bool known=false;for(auto&d:drives)known=known||same(d,f.path);if(!known){++r.refused;continue;}
-   if(SUCCEEDED(TC_SYS_RECYCLE_EMPTY(f.path,SHERB_NOCONFIRMATION|SHERB_NOPROGRESSUI|SHERB_NOSOUND))){r.deleted+=size_t(f.items);r.freed+=f.bytes;}else ++r.refused;}
+   ULONGLONG bytes=0,items=0,bytesLeft=0,itemsLeft=0; /* counted now: the bin may have changed since the scan */
+   if(FAILED(TC_SYS_RECYCLE_QUERY(f.path,bytes,items))){++r.refused;continue;}
+   if(!items)continue;
+   const bool emptied=SUCCEEDED(TC_SYS_RECYCLE_EMPTY(f.path,SHERB_NOCONFIRMATION|SHERB_NOPROGRESSUI|SHERB_NOSOUND));
+   if(FAILED(TC_SYS_RECYCLE_QUERY(f.path,bytesLeft,itemsLeft))){if(!emptied){++r.refused;continue;}bytesLeft=itemsLeft=0;}
+   r.deleted+=size_t(items-(std::min)(items,itemsLeft));r.freed+=bytes-(std::min)(bytes,bytesLeft);if(!emptied||itemsLeft)++r.refused;}
   return r;}
  // A part is cleaned only if its root still resolves to the place the scan saw, is not a drive or share root, and its folder is still not a link.
  struct Seg{std::wstring base,pat,root;bool recurse,ok;};std::vector<Seg> segs;const auto ps=parts(l.path);

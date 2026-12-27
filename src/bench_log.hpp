@@ -72,6 +72,23 @@ inline bool append(const std::wstring&folder,std::initializer_list<std::wstring>
  if(ok)rememberFolder(folder);return ok;}
 // Appends one row to the log in the last bench folder; no bench folder chosen yet: nothing to append to. Shared by the cores that log a run.
 inline void appendToLast(std::initializer_list<std::wstring> fields){const auto folder=lastFolder();if(!folder.empty())append(folder,fields);}
+// Transfer and build logs under %LOCALAPPDATA%\Fixmere\Logs go after 90 days. The activity log itself is never shortened.
+inline void pruneLogs(const std::wstring& folder,int depth=0){
+ if(folder.empty()||depth>3||!plainFolder(folder))return;
+ FILETIME now{};GetSystemTimeAsFileTime(&now);
+ const auto ticks=[](const FILETIME& t){return (ULONGLONG(t.dwHighDateTime)<<32)|t.dwLowDateTime;};
+ WIN32_FIND_DATAW item{};HANDLE items=FindFirstFileW((folder+L"\\*").c_str(),&item);
+ if(items==INVALID_HANDLE_VALUE)return;
+ do{
+  if(item.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT||!wcscmp(item.cFileName,L".")||!wcscmp(item.cFileName,L".."))continue;
+  const auto path=folder+L"\\"+item.cFileName;
+  if(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY){
+   pruneLogs(path,depth+1);
+   if(ticks(item.ftCreationTime)+90ull*24*3600*10000000<ticks(now))RemoveDirectoryW(path.c_str()); /* only an empty one goes */
+  }else if(ticks(item.ftLastWriteTime)+90ull*24*3600*10000000<ticks(now))DeleteFileW(path.c_str());
+ }while(FindNextFileW(items,&item));
+ FindClose(items);
+}
 // CSV text parsed into rows: header skipped, every row padded to the header's 7 columns, newest first.
 inline std::vector<std::vector<std::wstring>> rows(const std::wstring&text){std::vector<std::vector<std::wstring>> out;std::vector<std::wstring> row;std::wstring cell;bool quoted=false,any=false;
  auto endRow=[&]{if(any||!cell.empty()||!row.empty()){row.push_back(cell);row.resize(std::max<size_t>(row.size(),7));out.push_back(row);}row.clear();cell.clear();any=false;};

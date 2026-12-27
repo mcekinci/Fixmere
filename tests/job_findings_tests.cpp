@@ -224,6 +224,30 @@ int main(){
  Finding older=make(j1.id);older.severity=L"warning";older.timeMs=1000;Finding newer=make(j1.id);newer.severity=L"warning";newer.timeMs=2000;
  if(jobLoad.findings.size()==2){auto ranked=top({jobLoad.findings[0],older,jobLoad.findings[1],newer},3);
   check(ranked.size()==3&&ranked[0].severity==L"problem"&&ranked[1].timeMs==2000&&ranked[2].timeMs==1000,"problems first, then warnings, newest first");}
+ {using job_findings::current;const std::uint64_t day=24ull*3600*1000,now=100*day;
+  const auto disk=[&](std::uint64_t at,const wchar_t* severity,const wchar_t* text){auto f=make(unassigned,text);f.severity=severity;f.timeMs=at;f.id=detail::newId();return f;};
+  Loaded l;l.findings={disk(now-6*day,L"problem",L"Disk 1 WDC: Replace."),disk(now-day,L"info",L"Disk 1 WDC: Good."),disk(now-8*day,L"problem",L"Disk 2 WDC: Replace."),disk(now-2*day,L"warning",L"Disk 3 WDC: Watch.")};
+  auto shown=current(l,false,now);
+  check(shown.size()==2&&shown[0].summary==L"Disk 1 WDC: Good."&&shown[1].summary==L"Disk 3 WDC: Watch.","Home keeps the newest result of each check from the last 7 days");
+  check(current(l,true,now).size()==3,"a started job keeps older results");
+  l.findings[2].seenMs=now;check(current(l,false,now).size()==3,"a result that was read again today is not old");
+  l.done={l.findings[1].id};shown=current(l,false,now);
+  check(shown.size()==2&&shown[0].summary!=L"Disk 1 WDC: Replace.","a result marked as done does not bring the older one back");
+  auto repeat=make(j1.id,L"Disk 9: Replace.");repeat.id=std::wstring(32,L'9');
+  check(store.save(repeat)==Saved::Stored,"a keyed result is saved");
+  const auto file=root+L"\\"+j1.id+L"\\"+repeat.id+L".json";age(file,20);
+  const auto seen=[&]{for(const auto& found:store.load(j1.id).findings)if(found.id==repeat.id)return found.seenMs;return std::uint64_t(0);};
+  const auto before=seen();auto same=repeat;
+  check(store.save(same)==Saved::Duplicate&&seen()>before+19*day,"reading the same result again refreshes its date");
+  check(store.markDone(repeat)&&store.markDone(repeat)&&store.load(j1.id).done.size()==1&&store.load(j1.id).skipped==0,"a finding is marked as done once");
+  bool open=false;for(const auto& found:current(store.load(j1.id),true))open=open||found.id==repeat.id;check(!open,"a done finding leaves Home");
+  DeleteFileW(file.c_str());DeleteFileW((root+L"\\"+j1.id+L"\\"+repeat.id+L".done").c_str());
+  const auto logs=root+L"-logs";CreateDirectoryW(logs.c_str(),nullptr);CreateDirectoryW((logs+L"\\PEBuilder").c_str(),nullptr);
+  write(logs+L"\\old.tsv","x");write(logs+L"\\new.tsv","x");write(logs+L"\\PEBuilder\\old.log","x");age(logs+L"\\old.tsv",91);age(logs+L"\\PEBuilder\\old.log",91);age(logs+L"\\new.tsv",89);
+  bench_log::pruneLogs(logs);
+  check(!exists(logs+L"\\old.tsv")&&!exists(logs+L"\\PEBuilder\\old.log")&&exists(logs+L"\\new.tsv")&&exists(logs+L"\\PEBuilder"),"logs older than 90 days go");
+  DeleteFileW((logs+L"\\new.tsv").c_str());RemoveDirectoryW((logs+L"\\PEBuilder").c_str());RemoveDirectoryW(logs.c_str());
+ }
  setCurrentJob(unassigned);
  check(record(L"Fixmere Repair",L"repair",L"info",L"done",L"Fix: done.")==Saved::Stored,"an unassigned finding");
  const auto spare=store.load(unassigned).findings;

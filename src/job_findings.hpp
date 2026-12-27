@@ -35,9 +35,10 @@ struct Finding {
  std::wstring tool,type,severity,outcome; // severity: info, warning or problem
  std::wstring summary;                    // short and scrubbed; profile paths become %USERPROFILE%
  std::vector<std::wstring> related;       // ids of linked findings
+ std::uint64_t seenMs=0;                  // when the same result was last read again (the file's date; not in the record)
 };
 enum class Saved {Stored,SessionOnly,Invalid,Duplicate,Failed};
-struct Loaded {std::vector<Finding> findings;size_t skipped=0,newer=0;bool unreadable=false;};
+struct Loaded {std::vector<Finding> findings;std::vector<std::wstring> done;size_t skipped=0,newer=0;bool unreadable=false;};
 // A job the technician started in Home. The label (a ticket number, say) is optional and stays in its job.json.
 struct Job {std::wstring id,label;std::uint64_t createdMs=0;};
 inline constexpr size_t labelChars=40;
@@ -202,7 +203,10 @@ inline bool readRecord(const std::wstring& path,std::string& bytes,DWORD cap=rec
 inline bool findingName(std::wstring_view name){
  return name.size()==37&&name.substr(32)==L".json"&&hexId(name.substr(0,32));
 }
+// "<id>.done" beside a finding: the technician ticked it off in Home. The finding itself stays for the report.
+inline bool doneName(std::wstring_view name){return name.size()==37&&name.substr(32)==L".done"&&hexId(name.substr(0,32));}
 inline bool findingsFile(std::wstring_view name){
+ if(doneName(name))return true;
  const auto suffix=name.find(L".fixmere-report-");
  const auto record=name.substr(0,suffix);
  if(record!=L"job.json"&&!findingName(record))return false;
@@ -280,6 +284,7 @@ class Store {
  static std::mutex& lock(){static std::mutex m;return m;}
  static std::vector<Finding>& memory(){static std::vector<Finding> v;return v;}
  static std::vector<Job>& jobMemory(){static std::vector<Job> v;return v;}
+ static std::vector<std::wstring>& doneMemory(){static std::vector<std::wstring> v;return v;} // "<job>\\<id>"
  bool ready() const {
   if(!CreateDirectoryW(root_.c_str(),nullptr)&&GetLastError()!=ERROR_ALREADY_EXISTS)return false;
   return bench_log::plainFolder(root_);
@@ -301,7 +306,7 @@ public:
   if(session_){
    std::lock_guard<std::mutex> guard(lock());
    auto& v=memory();
-   if(std::any_of(v.begin(),v.end(),[&](const Finding& o){return o.id==f.id;}))return Saved::Duplicate;
+   if(auto same=std::find_if(v.begin(),v.end(),[&](const Finding& o){return o.id==f.id;});same!=v.end()){same->seenMs=detail::nowMs();return Saved::Duplicate;}
    v.push_back(f);
    return Saved::SessionOnly;
   }
@@ -314,7 +319,13 @@ public:
     return Saved::Failed;
    if(atomic_text_save::save_bytes(folder+L"\\"+f.id+L".json",bytes,atomic_text_save::Mode::CreateOnly))break;
    const DWORD e=GetLastError();
-   if(e==ERROR_ALREADY_EXISTS||e==ERROR_FILE_EXISTS)return Saved::Duplicate;
+   if(e==ERROR_ALREADY_EXISTS||e==ERROR_FILE_EXISTS){
+    // The same result again, such as a disk that still fails: its file date says when, so Home does not treat it as old.
+    HANDLE again=CreateFileW((folder+L"\\"+f.id+L".json").c_str(),FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+                             OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(again!=INVALID_HANDLE_VALUE){FILETIME now{};GetSystemTimeAsFileTime(&now);SetFileTime(again,nullptr,nullptr,&now);CloseHandle(again);}
+    return Saved::Duplicate;
+   }
    if(e!=ERROR_PATH_NOT_FOUND||attempt)return Saved::Failed;
   }
   // shortcut: one prune per process, so a burst of saves never rescans the store; one process's own saves can pass
@@ -331,6 +342,7 @@ public:
   if(session_){
    std::lock_guard<std::mutex> guard(lock());
    for(const auto& f:memory())if(f.job==job)out.findings.push_back(f);
+   for(const auto& d:doneMemory())if(d.size()==job.size()+33&&d.compare(0,job.size(),job)==0)out.done.push_back(d.substr(job.size()+1));
   }else{
    const auto folder=root_+L"\\"+job;
    if(GetFileAttributesW(folder.c_str())==INVALID_FILE_ATTRIBUTES){
@@ -340,15 +352,18 @@ public:
    }
    if(!bench_log::plainFolder(root_)||!bench_log::plainFolder(folder)){out.unreadable=true;return out;}
    WIN32_FIND_DATAW item{};
-   HANDLE items=FindFirstFileExW((folder+L"\\*.json").c_str(),FindExInfoBasic,&item,FindExSearchNameMatch,nullptr,0);
+   HANDLE items=FindFirstFileExW((folder+L"\\*").c_str(),FindExInfoBasic,&item,FindExSearchNameMatch,nullptr,0);
    if(items==INVALID_HANDLE_VALUE){out.unreadable=GetLastError()!=ERROR_FILE_NOT_FOUND;return out;}
    do{
     const std::wstring name=item.cFileName;
-    if((item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||!detail::findingName(name))continue;
+    if(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)continue;
+    if(detail::doneName(name)){out.done.push_back(name.substr(0,32));continue;}
+    if(!detail::findingName(name))continue;
     std::string bytes;Finding f;
     const auto result=detail::readRecord(folder+L"\\"+name,bytes)?detail::parse(bytes,f):detail::Parsed::Bad;
     if(result==detail::Parsed::Newer){++out.newer;continue;}
     if(result!=detail::Parsed::Ok||f.job!=job||name!=f.id+L".json"){++out.skipped;continue;}
+    f.seenMs=detail::fileMs(item.ftLastWriteTime);
     out.findings.push_back(std::move(f));
    }while(FindNextFileW(items,&item));
    out.unreadable=GetLastError()!=ERROR_NO_MORE_FILES;
@@ -356,6 +371,16 @@ public:
   }
   std::stable_sort(out.findings.begin(),out.findings.end(),[](const Finding& a,const Finding& b){return a.timeMs<b.timeMs;});
   return out;
+ }
+
+ // Home's "Mark as done".
+ bool markDone(const Finding& f) const {
+  if(!detail::jobId(f.job)||!detail::hexId(f.id))return false;
+  if(session_){std::lock_guard<std::mutex> guard(lock());doneMemory().push_back(f.job+L"\\"+f.id);return true;}
+  const auto folder=root_+L"\\"+f.job;
+  if(!bench_log::plainFolder(root_)||!bench_log::plainFolder(folder))return false;
+  return atomic_text_save::save_bytes(folder+L"\\"+f.id+L".done","done",atomic_text_save::Mode::CreateOnly)||
+         GetLastError()==ERROR_ALREADY_EXISTS||GetLastError()==ERROR_FILE_EXISTS;
  }
 
  // Drops findings older than 30 days and stray half-written files, then the oldest until the store fits in 5 MB.
@@ -417,7 +442,7 @@ public:
 
  // Home's Clear history: every finding of every job.
  bool clear() const {
-  if(session_){std::lock_guard<std::mutex> guard(lock());memory().clear();jobMemory().clear();return true;}
+  if(session_){std::lock_guard<std::mutex> guard(lock());memory().clear();jobMemory().clear();doneMemory().clear();return true;}
   if(GetFileAttributesW(root_.c_str())==INVALID_FILE_ATTRIBUTES)return true;
   if(!bench_log::plainFolder(root_))return false;
   std::vector<detail::Entry> files;std::vector<std::wstring> folders;
@@ -497,6 +522,28 @@ inline bool setCurrentJob(const std::wstring& job){
  const auto file=fixmere_local::settingsFile();
  if(file.empty()||!detail::jobId(job))return false;
  return WritePrivateProfileStringW(L"Findings",L"Job",job==unassigned?nullptr:job.c_str(),file.c_str())!=FALSE;
+}
+// What a finding is about: the same check on the same thing. Its summary starts with the thing ("Disk 1 ... : Replace.").
+// Crash Analyzer reviews one PC, so all of its results are one subject.
+inline std::wstring subject(const Finding& f){
+ const auto key=f.tool+L"|"+f.type;
+ return f.type==L"crash-review"?key:key+L"|"+f.summary.substr(0,(std::min)(f.summary.find(L": "),f.summary.find(L" \x00B7 ")));
+}
+// What still matters in Home: the newest result of each check, without the ones marked as done. Results of a started job
+// all count; without a job only the last 7 days do. Reports always list everything.
+inline constexpr std::uint64_t recentMs=7ull*24*60*60*1000;
+inline std::vector<Finding> current(Loaded loaded,bool job,std::uint64_t now=detail::nowMs()){
+ auto& all=loaded.findings;
+ for(auto& f:all)f.timeMs=(std::max)(f.timeMs,f.seenMs);
+ std::stable_sort(all.begin(),all.end(),[](const Finding& a,const Finding& b){return a.timeMs>b.timeMs;});
+ std::vector<std::wstring> seen;std::vector<Finding> out;
+ for(auto& f:all){
+  auto about=subject(f);
+  if(std::find(seen.begin(),seen.end(),about)!=seen.end())continue;
+  seen.push_back(std::move(about));
+  if(std::find(loaded.done.begin(),loaded.done.end(),f.id)==loaded.done.end()&&(job||f.timeMs+recentMs>=now))out.push_back(std::move(f));
+ }
+ return out;
 }
 inline int rank(const Finding& f){return f.severity==L"problem"?0:f.severity==L"warning"?1:2;}
 // Home's card: problems first, then warnings, then the rest; newest first within each.

@@ -417,10 +417,12 @@ class Image:
         require(s.attrs & 0xe0000000 == 0xc0000000 and not self.directory_overlap(target, 1))
         return 'RIP-relative byte compare'
 
-    def relocated(self, addr, pos):
-        target = self.word(pos) - self.base
-        require(addr % 4 == 0 and self.map(target)[1].code() and not self.directory_overlap(target, 1))
-        return self.one_relocation(addr)
+    def relocated(self, addr, pos, stop):
+        # The label may start at any byte of the aligned address, but must end inside it.
+        field = pos - addr % 4
+        target = self.word(field) - self.base
+        require(stop <= field+4 and self.map(target)[1].code() and not self.directory_overlap(target, 1))
+        return self.one_relocation(addr - addr % 4)
 
     def handler_stub(self, addr, pos, stop):
         # MSVC x86 C++ exception stub: mov eax, offset FuncInfo; jmp handler. Only bytes inside the relocated
@@ -433,6 +435,22 @@ class Image:
             try:
                 if (self.map(start-1, 10)[1].code() and self.map(jump)[1].code()
                         and self.word(self.data(self.word(field) - self.base, 36)) in FUNC_INFO
+                        and self.one_relocation(start)):
+                    return True
+            except (ValueError, struct.error):
+                continue
+        return False
+
+    def handler_push(self, addr, pos, stop):
+        # MSVC x86 function start with C++ exceptions: push -1; push offset handler stub; mov eax, fs:[0]. Only bytes
+        # inside the relocated address count, and the address must lead to code.
+        for field in range(max(pos-3, 3), pos+1):
+            if (stop > field+4 or self.raw[field-3:field] != b'\x6a\xff\x68'
+                    or self.raw[field+4:field+10] != b'\x64\xa1\0\0\0\0'):
+                continue
+            start = addr - (pos-field)
+            try:
+                if (self.map(start-3, 13)[1].code() and self.map(self.word(field) - self.base)[1].code()
                         and self.one_relocation(start)):
                     return True
             except (ValueError, struct.error):
@@ -502,10 +520,12 @@ class Image:
             if not self.wide:
                 if s.readonly() and self.unwind_pointer(addr, pos, stop):
                     return 'exception unwind-map address'
-                if s.readonly() and self.relocated(addr, pos):
+                if s.readonly() and self.relocated(addr, pos, stop):
                     return 'HIGHLOW code pointer'
                 if s.code() and self.handler_stub(addr, pos, stop):
                     return 'exception-handler stub address'
+                if s.code() and self.handler_push(addr, pos, stop):
+                    return 'exception-handler push address'
                 return
             reason = None
             if self.records is None:

@@ -3799,7 +3799,11 @@ int RunApplication(ToolAction* startup) {
     HWND h=CreateWindowExW(0,L"FixmereFilesMain",L"Fixmere - Files",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,windowWidth,windowHeight,nullptr,nullptr,app.instance,nullptr); // no menu bar: MakeMenu runs in CreateControls
     if (!h) return 1;
     ShowWindow(h,SW_SHOW); UpdateWindow(h); SetFocus(app.panes[0].list);
-    if(updater::environment(L"FIXMERE_EDITION")==L"Files")updater::homeReady({});
+    if(updater::environment(L"FIXMERE_EDITION")==L"Files"){
+        updater::homeReady({});
+        if(const auto repaired=updater::repairInterrupted(true);repaired!=updater::Repair::None)
+            ui::notify(h,L"Fixmere Files",updater::repairTitle,updater::repairText(repaired),repaired==updater::Repair::Restored?TD_INFORMATION_ICON:TD_WARNING_ICON);
+    }
     if (openProfileBackup) PostMessageW(h,WM_COMMAND,ID_PROFILES,0); // started as Home's "Back up customer data"
     if (startup) {
         SetActivePane(0); Layout();

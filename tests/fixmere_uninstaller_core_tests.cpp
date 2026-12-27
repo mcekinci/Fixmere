@@ -313,6 +313,17 @@ int main() {
     check(matches.size() == 9, "exact product folders, registration keys and executable-backed candidates only");
     check(matches[0].checked && !matches[1].checked, "exact install path ticked, inferred folder left for review");
     for (const auto& match : matches) check(!match.reason.empty(), "every row explains why it matched");
+    {
+        auto portable = atlas;
+        portable.location = L"C:" L"\\Users\\Ana\\Downloads\\Atlas";
+        auto found = matchLeftovers({portable}, {portable}, {{Kind::Folder, portable.location}}, {});
+        check(found.size() == 1 && found[0].checked, "a registered install folder starts ticked");
+        untickPersonal(found, {L"", L"C:" L"\\Users\\Ana\\Downloads"});
+        check(!found[0].checked && found[0].reason.find(L"user's own files") != std::wstring::npos, "never ticked inside Downloads");
+        check(nameReason(L"atlas", atlas, L"folder").find(L"Exact") == 0 &&
+              nameReason(lower(atlas.publisher) + L"\\viewer", atlas, L"folder").find(L"Exact") == 0 &&
+              nameReason(L"someone\\viewer", atlas, L"folder").find(L"Possible") == 0, "a shorter name is only a possible match");
+    }
     auto guessed = atlas;
     guessed.locationGuessed = true;
     const auto guessedMatches = matchLeftovers({guessed}, {guessed}, {{Kind::Folder, atlas.location}}, roots);
@@ -408,6 +419,53 @@ int main() {
     archive.name = L"Update";
     check(matchLeftovers({archive}, {}, {{Kind::RegistryKey, L"Software\\Acme\\Update"}}, widgetRoots, dataRoots).size() == 1,
           "generic product name can match beneath its exact publisher");
+
+    // The publisher's folder rarely carries the full legal name.
+    Program editor = widget;
+    editor.name = L"Contoso Editor";
+    editor.publisher = L"Contoso Ltd";
+    editor.location = L"C:\\Program Files\\Contoso\\Editor";
+    editor.key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ContosoEditor";
+    Program viewer = editor;
+    viewer.name = L"Contoso Viewer";
+    viewer.location = L"C:\\Program Files\\Contoso\\Viewer";
+    viewer.key += L"-viewer";
+    std::vector<Candidate> contoso;
+    for (const auto* tail : {L"\\Contoso", L"\\Contoso\\Editor", L"\\Contoso\\Viewer", L"\\Contoso\\Other", L"\\Fabrikam\\Editor"}) {
+        for (const auto& root : dataRoots) contoso.emplace_back(Kind::Folder, root + tail);
+        contoso.emplace_back(Kind::RegistryKey, std::wstring(L"Software") + tail);
+    }
+    const auto vendorMatches = matchLeftovers({editor}, {viewer}, contoso, widgetRoots, dataRoots);
+    check(vendorMatches.size() == 5 && std::all_of(vendorMatches.begin(), vendorMatches.end(), [](const Match& match) {
+        return !match.checked && match.item.path.size() > 15 &&
+            match.item.path.compare(match.item.path.size() - 15, 15, L"\\Contoso\\Editor") == 0;
+    }), "company folder without the legal form: only this product's folders and key, unticked");
+    Program nameless;
+    nameless.location = editor.location;
+    nameless.source = Source::HKLM32;
+    check(matchLeftovers({editor}, {nameless}, {{Kind::RegistryKey, L"Software\\Contoso\\Editor"}}, widgetRoots, dataRoots).size() == 1,
+          "a nameless entry for the same folder does not claim the company key");
+    editor.location.clear();
+    viewer.name = L"Editor";
+    viewer.location.clear();
+    check(matchLeftovers({editor}, {viewer}, contoso, widgetRoots, dataRoots).empty(),
+          "another installed product claims the same company folder");
+    const auto offered = [&](const wchar_t* name, const wchar_t* publisher, const wchar_t* location, const wchar_t* folder) {
+        Program program;
+        program.name = name;
+        program.publisher = publisher;
+        program.location = location;
+        program.source = Source::HKLM64;
+        return matchLeftovers({program}, {}, {{Kind::Folder, std::wstring(L"C:\\ProgramData\\") + folder}}, widgetRoots, dataRoots).size() == 1;
+    };
+    check(offered(L"Foxit PDF Editor", L"Foxit Software Inc.", L"", L"Foxit Software\\Foxit PDF Editor"), "company without Inc.");
+    check(offered(L"Samsung Magician", L"Samsung Electronics", L"", L"Samsung\\Samsung Magician"), "first word of the publisher");
+    check(offered(L"DaVinci Resolve", L"BMD", L"C:\\Program Files\\Blackmagic Design\\DaVinci Resolve", L"Blackmagic Design\\DaVinci Resolve"),
+          "folder the program was installed under");
+    check(!offered(L"Dell Update", L"Dell Inc.", L"", L"Dell\\Update"), "a generic name under a shortened publisher is refused");
+    check(!offered(L"Microsoft Edge", L"Microsoft Corporation", L"C:\\Program Files (x86)\\Microsoft\\Edge", L"Microsoft\\Edge"),
+          "Microsoft's shared folder is never derived");
+    check(!offered(L"Directory Opus", L"", L"", L"Directory\\Opus"), "no publisher, no company folder");
 
     auto dangerous = atlas;
     dangerous.location = L"C:\\Program Files\\Acme";

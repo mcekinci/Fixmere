@@ -1,0 +1,102 @@
+Fixmere 0.9.9.9
+
+IN SHORT
+- Startup has a new look with logos, advice, a delayed start, an Undo button and a page that shows how long Windows takes to start.
+- Home shows only findings that still matter: the last 7 days or the current job, the newest result of each check, and you can mark one as done.
+- An update that was cut off, for example by a power loss, is repaired the next time Fixmere starts.
+- Files checks verified copies on the drive itself, so a USB stick that stores bad data is noticed.
+
+HOME
+- Changed: Findings show the last 7 days. With a job open, every open finding of that job is shown, whatever its age.
+  Before: each finding stayed for 30 days, also after the problem was fixed, so old news stood above new news.
+- Changed: a newer result of the same check on the same thing replaces the older one. A good result removes the problem from Home.
+  Example: a disk that was "Replace" and is now a new, healthy disk no longer shows as a problem. The job report still lists every result.
+- Changed: when the same result comes up again, its date is renewed. A disk that still fails therefore stays on Home and does not drop off after 7 days.
+- New: mark a finding as done. Right-click it, press Delete on it, or open it and choose Mark as done. It leaves Home and stays in the job report. There is no button to bring it back to Home.
+- Changed: when nothing is open, the card says so and reminds you that Copy report still lists the older results.
+- Changed: Recent activity hides rows older than 7 days. The activity log file is your own record and is never shortened.
+- Changed: Fixmere deletes its own log files of Files transfers and PE Builder after 90 days. Before, nothing ever cleaned them up.
+- Fixed: Home said "findings in this job" when no job was open.
+- Changed: the first-start question about network drivers for offline use now opens in Fixmere's own window, with a card per choice. Before, it was a plain Windows box.
+
+STARTUP: THE LIST
+- New look. Each program shows its own logo, its publisher, its boot effect, an advice and its state. The full command moved to the details below the list.
+- New: Boot effect says High, Medium or Low, with the numbers behind it (processor time and disk use) from the records Windows keeps. The details give the date of the record. Without a record it says "Not measured" and never guesses.
+- New: advice, always with its reason: Safe to turn off, Your choice, Keep on, Often unwanted or Worth a look. "Worth a look" is a hint, not a virus verdict.
+- New page, Flagged for review: what can probably go, and what is worth a look, such as an entry whose program no longer exists. Tick several and turn them off in one go. Nothing is ticked or turned off by itself.
+- New: two entries with the same name, such as Discord for one user and for all users, say where each one comes from. The question before a change of several items says it too.
+- Changed: the details take space only when an item is selected, so the list shows more rows, also in a small window.
+- Fixed: an item that was off lost its command and publisher in the list.
+- Fixed: Delete was offered for an item that was already off, and did nothing. It is now offered only when there is an entry to delete.
+
+STARTUP: DELAYED START
+- New: let a program start 1, 3 or 5 minutes after sign-in, so the desktop is ready sooner. Fixmere turns the normal entry off and makes a task for it in Task Scheduler, in the folder Fixmere.
+  The program then runs with normal rights, not as administrator. Turning the item on again removes the task.
+- Security programs are not offered a delay. Where a delay is not possible, Startup says why.
+- Services have one Delay choice, because Windows has one fixed delay for them. The normal start can be chosen again from the same menu.
+- Each Windows account has its own delayed starts, so two people with the same program on one PC do not change each other's.
+- After making the task, Startup reads it back and compares the program, its options, the account and the minutes. If anything differs, the earlier state is put back. A task that Fixmere did not make is never replaced or removed.
+- When a program puts its normal entry back beside its delayed start, Startup says so. If the new entry opens something else, it says that too.
+
+STARTUP: START TIME
+- New page: how long the last measured starts took, which programs Windows recorded as slow, and whether your changes helped.
+  It compares the average of the starts before and after your change, and says so when there are not enough starts yet.
+- The page works with the keyboard and with screen readers, and scrolls in a small window.
+- When the Windows record could not be read completely, the page says so and compares nothing instead of guessing.
+
+STARTUP: UNDO
+- New Undo button: takes back the last change, also when it covered several items. Only the items that really changed are put back.
+- Undo leaves an item alone when another program changed it in the meantime, and says so.
+- Escape stops a change of several items after the current one. The result names the items that were not changed.
+- Fixed: an item that was turned off and then put itself back could not be changed again. The change failed with "This item cannot be changed here".
+  Why: the old undo record was treated as a conflict.
+  Now: it can be turned off again, and each change keeps its own undo record.
+- Fixed: when the same item was changed twice, the older record could put an outdated command back. The older record now waits: undo the later change first.
+- Fixed: Undo history cut off the dates, and its question showed raw data. It now shows the item and the date, in local time and with the newest first.
+
+UNINSTALLER
+- Fixed: leftovers in ProgramData, AppData and the registry were missed when the maker's folder has a shorter name than the publisher, such as "Foxit Software" for "Foxit Software Inc." or "Google" for "Google LLC".
+  Why: only the full publisher name was looked for.
+  Now: the Uninstaller also tries the name without Inc., Ltd. and the like, its first word, and the folder the program was installed under.
+- Those finds are called "Possible". They are never ticked for you and need a look before you remove them. A name that another installed program claims, and shared Windows and Microsoft folders, are left out.
+- Fixed: a program installed inside Desktop, Downloads, Pictures, Music, Videos or the Public folder had its folder ticked for removal, and your own files could be in there.
+  Now: as already in Documents, the folder is left unticked, with a warning to check what is inside.
+
+SETUP, UPDATES AND REMOVING FIXMERE
+- Fixed: an update that was cut off was repaired only when the next update was installed. Until then a portable Fixmere.exe could be missing.
+  Now: Fixmere repairs it at the next start and tells you. If a backup it needs is gone, it changes nothing and asks you to download a fresh copy.
+  If Fixmere.exe itself is missing after a power loss, start Fixmere.old.exe in the same folder.
+  This repair is part of 0.9.9.9, so it works for updates made from 0.9.9.9 on. If the update from an older version to 0.9.9.9 is cut off, download a fresh copy.
+- New: Setup asks before it replaces a newer Fixmere with an older one. Without a window (--quiet) it stops and changes nothing.
+- Fixed: updating Portable Plain left programs behind that the new version no longer has. Only Fixmere's own programs are removed; your files in that folder stay.
+- New: when you uninstall Fixmere while programs have a delayed start, the uninstaller offers to start them together with Windows again. It is ticked. Without that, they keep starting a few minutes after sign-in. With --quiet it is always done.
+  This covers your own account and the entries for all users, not the delayed starts of other accounts.
+- Fixed: after removing Fixmere, the bar under "Done" was empty. It is now full.
+
+FILES
+- Fixed: "verified" could be wrong. The copy was compared through Windows' memory, so a USB stick that stored bad data could pass.
+  Now: the copy is read back from the drive itself. On drives where Windows cannot do that, it compares as before. Verifying can take longer.
+
+DISK
+- Fixed: a restore said "Restore complete" when making the last partition larger had failed or could not be checked. It now says "Restore complete, Grow needs attention", with a warning colour.
+- Fixed: an error after the data was written kept the success mark. The result now says that the data was copied and read back, that a later step failed, and to check the destination before you use it.
+
+NETWORK
+- Fixed: an adapter whose driver version could not be read was called "Up to date". It now says "Not compared", and the details say why.
+- Changed: a working adapter without a driver in your offline pack said "No match", which sounded like a fault. It now says "Not in pack".
+
+CLEANER
+- Fixed: a Recycle Bin that could not be read looked empty. The scan now names the drive.
+- Fixed: the freed size of the Recycle Bin came from the scan. It is now measured when the bin is emptied, so files recycled or restored in between are counted correctly.
+
+CRASH ANALYZER
+- Fixed: an error while reading the crash records could close the program. It now says that the records could not be read and offers Read again.
+
+WINDOWS RECOVERY
+- Fixed: when no drive letter was free, the message pointed to a box that is not on that page. It now names the System partition box.
+
+KNOWN LIMITS
+- Fixmere is not code-signed. Windows and antivirus programs may warn about a new version.
+- Windows does not measure every start, so Start time can stay empty on some PCs.
+- Startup's delay is not offered for security programs, scheduled tasks, items in a Startup folder or where the program to start is unclear.
+- Tested on Windows 11 in a virtual machine and by automatic tests in 64-bit and 32-bit. Not every tool was tried on every kind of hardware.

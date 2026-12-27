@@ -3,6 +3,7 @@
 #include "../services/startup_service_actions.hpp"
 #include "service_eligibility.hpp"
 #include <limits>
+#include <sddl.h>
 #include "../folders/startup_folder_actions.hpp"
 namespace startup_owner {namespace {
 using namespace startup_core;using namespace startup_recovery;
@@ -11,8 +12,10 @@ startup_ui::Result refused(DWORD code,const wchar_t* text){return {code==ERROR_C
 bool sameImageSource(const Snapshot& a,const Snapshot& b){if(!(a.id==b.id))return false;const auto left=std::get_if<RegistryState>(&a.raw),right=std::get_if<RegistryState>(&b.raw);return left&&right?left->type==right->type&&left->bytes==right->bytes:sameSnapshot(a,b);}
 bool sameContext(const startup_registry_actions::Context& a,const startup_registry_actions::Context& b){return !_wcsicmp(a.directory.c_str(),b.directory.c_str())&&a.policy.scope==b.policy.scope&&a.policy.ownerSid==b.policy.ownerSid&&a.policy.machine==b.policy.machine;}
 std::wstring outcomeDetails(const startup_registry_actions::Result& value){std::wstring text;if(value.message){const std::string message=value.message;text.assign(message.begin(),message.end());}for(const auto& field:std::array<std::pair<const wchar_t*,DWORD>,6>{{{L"Windows",value.code},{L"Write",value.writeError},{L"Flush",value.flushError},{L"Readback",value.readError},{L"Recovery",value.ledgerError},{L"Cleanup",value.cleanupError}}})if(field.second)text+=L"\r\n"+std::wstring(field.first)+L" error: "+std::to_wstring(field.second);return text;}
-startup_ui::Result result(const startup_registry_actions::Result& value){using O=startup_registry_actions::Outcome;using U=startup_ui::Outcome;U outcome=U::Failed;if(value.outcome==O::AppliedVerified)outcome=U::AppliedVerified;else if(value.outcome==O::ChangedUnverified)outcome=U::ChangedUnverified;else if(value.outcome==O::Conflict)outcome=U::Conflict;else if(value.outcome==O::NoChange)outcome=U::NoChange;else if(value.cancelled&&!value.writeAttempted)outcome=U::CancelledBeforeWrite;else if(value.code==ERROR_ACCESS_DENIED)outcome=U::Denied;if(value.writeAttempted&&(value.ledgerError||value.cleanupError))outcome=U::ChangedUnverified;return {outcome,outcomeDetails(value),{}};}
+startup_ui::Result result(const startup_registry_actions::Result& value){using O=startup_registry_actions::Outcome;using U=startup_ui::Outcome;U outcome=U::Failed;if(value.outcome==O::AppliedVerified)outcome=U::AppliedVerified;else if(value.outcome==O::ChangedUnverified)outcome=U::ChangedUnverified;else if(value.outcome==O::Conflict)outcome=U::Conflict;else if(value.outcome==O::NoChange)outcome=U::NoChange;else if(value.cancelled&&!value.writeAttempted)outcome=U::CancelledBeforeWrite;else if(value.code==ERROR_ACCESS_DENIED)outcome=U::Denied;if(value.writeAttempted&&(value.ledgerError||value.cleanupError))outcome=U::ChangedUnverified;return {outcome,outcome==U::AppliedVerified?std::wstring{}:outcomeDetails(value),{}};}
 std::uint64_t now(){FILETIME time{};GetSystemTimeAsFileTime(&time);return(static_cast<std::uint64_t>(time.dwHighDateTime)<<32)|time.dwLowDateTime;}
+// The command a Run value holds, as text.
+std::wstring commandOf(const RegistryState& raw){std::wstring out;if(raw.type!=REG_SZ&&raw.type!=REG_EXPAND_SZ)return out;for(std::size_t i=0;i+1<raw.bytes.size();i+=2)out+=static_cast<wchar_t>(raw.bytes[i]|(raw.bytes[i+1]<<8));while(!out.empty()&&!out.back())out.pop_back();return out;}
 }
 startup_ui::Inventory Coordinator::read(const std::shared_ptr<startup_ui::Operation>& operation){auto next=std::make_shared<Frame>();{std::lock_guard<std::mutex> lock(mutex_);if(generation_==(std::numeric_limits<std::uint64_t>::max)())throw std::overflow_error("Review identity exhausted");next->id=++generation_;}
  auto readers=readers_;std::vector<startup_registry::Result> registry;auto collector=readers.registry;if(collector)readers.registry=[&](startup_registry::Source source,const startup_registry::Cancel& cancel){auto observed=collector(source,cancel);const auto key=source.location==startup_registry::Location::Run?u"Software\\Microsoft\\Windows\\CurrentVersion\\Run":u"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";if(observed.source.hive==source.hive&&observed.source.view==source.view&&observed.source.location==source.location&&std::all_of(observed.entries.begin(),observed.entries.end(),[&](const startup_registry::Entry& entry){const auto id=std::get_if<RegistryId>(&entry.snapshot.id);return id&&id->machine.empty()&&id->hive==source.hive&&id->view==source.view&&id->key==key&&std::holds_alternative<RegistryState>(entry.snapshot.raw);}))registry.push_back(observed);return observed;};
@@ -30,7 +33,7 @@ startup_ui::Inventory Coordinator::read(const std::shared_ptr<startup_ui::Operat
  for(const auto& observed:registry){const auto index=observed.source.hive==Hive::User?0:1;const auto& owned=next->scopes[index];if(!owned.checked)continue;const Ledger empty;const auto& ledger=owned.store?owned.store->ledger:empty;const auto joined=startup_registry_actions::join(observed,ledger,owned.context.policy);const auto key=observed.source.location==startup_registry::Location::Run?u"Software\\Microsoft\\Windows\\CurrentVersion\\Run":u"Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce";
   std::map<std::string,startup_ui::Entry> original;inventory.entries.erase(std::remove_if(inventory.entries.begin(),inventory.entries.end(),[&](const startup_ui::Entry& entry){const auto id=std::get_if<RegistryId>(&entry.snapshot.id);if(!id||id->hive!=observed.source.hive||id->view!=observed.source.view||id->key!=key)return false;original.emplace(startup_ui::identityKey(entry.snapshot.id),entry);return true;}),inventory.entries.end());std::set<std::string> complete;for(const auto& entry:observed.entries)if(entry.rawComplete&&entry.snapshot.state==State::Known){auto bound=entry.snapshot.id;std::get<RegistryId>(bound).machine=owned.context.policy.machine;complete.insert(startup_ui::identityKey(bound));}
   const auto sourceId=1+static_cast<std::uint64_t>(index)*4+(observed.source.location==startup_registry::Location::RunOnce?2:0)+(observed.source.view==View::Native64?1:0);
-  for(const auto& joinedRow:joined){const auto& id=std::get<RegistryId>(joinedRow.snapshot.id);auto local=id;local.machine.clear();auto found=original.find(startup_ui::identityKey(local));startup_ui::Entry row;if(found!=original.end())row=found->second;else{row.source=sourceId;row.name=id.name.empty()?L"(Default value)":startup_ui::wide(id.name);row.detail=L"Owned disabled entry retained by protected recovery history. Full original raw values are available in details.";}row.snapshot=joinedRow.snapshot;row.review=next->id;
+  for(const auto& joinedRow:joined){const auto& id=std::get<RegistryId>(joinedRow.snapshot.id);auto local=id;local.machine.clear();auto found=original.find(startup_ui::identityKey(local));startup_ui::Entry row;if(found!=original.end())row=found->second;else{row.source=sourceId;row.name=id.name.empty()?L"(Default value)":startup_ui::wide(id.name);row.detail=L"Owned disabled entry retained by protected recovery history. Full original raw values are available in details.";row.command=commandOf(std::get<RegistryState>(joinedRow.snapshot.raw));}row.snapshot=joinedRow.snapshot;row.review=next->id;
    if(joinedRow.conflict)row.detail+=L"\r\nRecovery conflicts with the current source; refresh and inspect history before changing it.";
    const auto identity=startup_ui::identityKey(row.snapshot.id);
    if(row.snapshot.state==State::Known&&!joinedRow.conflict&&(joinedRow.ownedDisabled||complete.count(identity)))next->authority.insert(identity);
@@ -207,6 +210,14 @@ startup_ui::Inventory Coordinator::read(const std::shared_ptr<startup_ui::Operat
   row.restoreReady=row.state==startup_ui::RecoveryState::Available&&(restorable[index].count(row.token)||
     folderRestorable[index].count(row.token)||(row.source==17&&taskRestorable.count(row.token)));
  }
+ // A delayed item is one line: its own entry, with the delay its sign-in task has.
+ {std::map<std::wstring,startup_ui::Entry*> entries;for(auto& row:inventory.entries)if(const auto id=std::get_if<RegistryId>(&row.snapshot.id))entries.emplace(startup_ui::fold(next->delayTask(*id)),&row);
+  std::set<std::string> merged;
+  for(auto& row:inventory.entries){const auto id=std::get_if<TaskId>(&row.snapshot.id);const auto state=std::get_if<TaskState>(&row.snapshot.raw);if(!id||!state)continue;const auto minutes=startup_delay::minutes(id->path,state->xml);if(!minutes||!state->enabled)continue;
+   const auto path=startup_ui::wide(id->path);const auto own=entries.find(startup_ui::fold(path));if(own==entries.end())continue;
+   auto& entry=*own->second;entry.insight.delay=minutes;entry.insight.returned=std::get<RegistryState>(entry.snapshot.raw).present;entry.insight.changed=entry.insight.returned&&!startup_delay::sameStart(commandOf(std::get<RegistryState>(entry.snapshot.raw)),startup_delay::opens(startup_ui::wide(state->xml)));next->delays.insert(startup_ui::fold(path));merged.insert(startup_ui::identityKey(row.snapshot.id));
+   entry.detail+=L"\r\nDelayed start: "+path;}
+  inventory.entries.erase(std::remove_if(inventory.entries.begin(),inventory.entries.end(),[&](const auto& row){return merged.count(startup_ui::identityKey(row.snapshot.id))!=0;}),inventory.entries.end());}
  next->inventory=inventory;if(!cancelled()){std::lock_guard<std::mutex> lock(mutex_);if(!frame_||frame_->id<next->id)frame_=std::move(next);}return inventory;
 }
 startup_recovery::Result Coordinator::store(const ScopeReview& reviewed,StoreSnapshot& output){if(!reviewed.checked)return {false,ERROR_ACCESS_DENIED,"Recovery was not checked"};if(reviewed.store){output=*reviewed.store;return {true,0,nullptr};}if(!reviewed.missing)return {false,ERROR_REVISION_MISMATCH,"Recovery root was not reviewed"};const auto slash=reviewed.context.directory.find_last_of(L'\\');std::wstring canonical;std::vector<storage::Handle> pins;FileIdentity parent;auto checked=storage::pin(reviewed.context.directory.substr(0,slash),canonical,pins,parent);if(!checked.ok)return checked;if(!(parent==*reviewed.missing))return {false,ERROR_REVISION_MISMATCH,"Recovery parent changed after review"};checked=createDirectory(reviewed.context.directory,reviewed.context.policy);if(!checked.ok)return checked;Store current(reviewed.context.directory,reviewed.context.policy,reviewed.context.waitMilliseconds);checked=current.load(output);if(checked.ok&&(output.exists||output.ledger.generation||!output.ledger.records.empty()))return {false,ERROR_REVISION_MISMATCH,"A new recovery store already contains another writer's history"};return checked;}
@@ -216,8 +227,88 @@ startup_ui::Result Coordinator::change(const std::shared_ptr<const Frame>& frame
  if(!owned||!owned->checked||(restore&&!record))return refused(ERROR_ACCESS_DENIED,L"No checked recovery authority is available.");startup_registry_actions::Context current;const auto resolved=resolve_?resolve_(owned->context.policy.scope,current):startup_recovery::Result{false,ERROR_NOT_SUPPORTED,"No resolver"};if(!resolved.ok)return refused(resolved.code,L"The current recovery context could not be verified.");if(!sameContext(current,owned->context))return refused(ERROR_REVISION_MISMATCH,L"The owner, machine or recovery location changed after review.");const auto& source=restore?record->plan.expected:requested->expected;const auto image=frame->images.find(startup_ui::identityKey(source.id));const auto recoveryImage=recovery?frame->recoveryImages.find({recovery->source,recovery->token}):frame->recoveryImages.end();const auto* proof=recovery?(recoveryImage!=frame->recoveryImages.end()?&recoveryImage->second:nullptr):(image!=frame->images.end()?&image->second:nullptr);const bool imageReviewed=proof&&proof->reviewSource&&sameImageSource(*proof->reviewSource,source);const auto inspection=inspect_?inspect_(source,imageReviewed?InspectionKind::Image:InspectionKind::Inventory,cancelled):Inspection{};const auto safety=inspection.safety;if(imageReviewed&&proof->facts){if(!inspection.facts||!(inspection.facts->identity==proof->facts->identity))return refused(ERROR_REVISION_MISMATCH,L"The inspected image changed after review.");}if(!safe(safety))return refused(ERROR_ACCESS_DENIED,L"Current source safety is unknown or protected; no source change was requested.");if(cancelled())return refused(ERROR_CANCELLED,L"Cancelled before preparing recovery.");StoreSnapshot reviewed;const auto loaded=store(*owned,reviewed);if(!loaded.ok)return refused(loaded.code,L"The retained recovery store could not be prepared; refresh before retrying.");const auto commit=[operation]{return !operation||operation->beginCommit();};startup_registry_actions::Result changed;
  if(restore){if(!actions_.undo)return refused(ERROR_NOT_SUPPORTED,L"The restore backend is unavailable.");changed=actions_.undo(current,reviewed,record->id,now(),true,safety,cancelled,commit);}else{if(!actions_.apply)return refused(ERROR_NOT_SUPPORTED,L"The action backend is unavailable.");startup_registry_actions::Request request;request.plan=*requested;request.safety=safety;request.time=now();request.confirmed=true;const auto status=BCryptGenRandom(nullptr,request.record.data(),static_cast<ULONG>(request.record.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG);if(status<0||request.record==Id{})return refused(ERROR_GEN_FAILURE,L"A unique recovery identity could not be created.");changed=actions_.apply(current,reviewed,request,cancelled,commit);}auto outcome=result(changed);try{outcome.refreshed=read(std::make_shared<startup_ui::Operation>());}catch(...){outcome.detail+=L"\r\nRefresh failed after the reported outcome. Refresh manually before another action.";}return outcome;
 }
-startup_ui::Result Coordinator::apply(const ReviewPlan& plan,std::uint64_t review,const std::shared_ptr<startup_ui::Operation>& operation){std::shared_ptr<const Frame> frame;{std::lock_guard<std::mutex> lock(mutex_);frame=frame_;}if(!frame||!review||review!=frame->id)return refused(ERROR_REVISION_MISMATCH,L"The displayed entry review is stale. Refresh before retrying.");return change(frame,&plan,nullptr,operation);}
-startup_ui::Result Coordinator::undo(const startup_ui::Recovery& recovery,const std::shared_ptr<startup_ui::Operation>& operation){std::shared_ptr<const Frame> frame;{std::lock_guard<std::mutex> lock(mutex_);frame=frame_;}return change(frame,nullptr,&recovery,operation);}
+std::wstring Coordinator::Frame::delayTask(const RegistryId& entry)const{
+ std::wstring sid;if(entry.hive==Hive::User){auto owner=scopes[0].context.policy.ownerSid;wchar_t* text=nullptr;if(!owner.empty()&&ConvertSidToStringSidW(owner.data(),&text)){sid=text;LocalFree(text);}}
+ return startup_delay::taskPath(entry,sid);
+}
+std::shared_ptr<const Coordinator::Frame> Coordinator::frame(){std::lock_guard<std::mutex> lock(mutex_);return frame_;}
+// The normal start is back, so the task that stood in for it must go, or the program starts twice.
+void Coordinator::clearDelay(startup_ui::Result& result,const std::wstring& task){
+ const HRESULT hr=actions_.undelay?actions_.undelay(task):E_NOTIMPL;
+ if(FAILED(hr)){wchar_t code[16]{};swprintf_s(code,L"0x%08lX",static_cast<unsigned long>(hr));result.outcome=startup_ui::Outcome::Some;result.detail+=std::wstring(L"\r\nIts delayed start could not be removed, so it may start twice (Windows status ")+code+L"). Delete the task "+task+L" in Task Scheduler.";}
+ try{result.refreshed=read(std::make_shared<startup_ui::Operation>());}catch(...){result.detail+=L"\r\nRefresh failed. Refresh manually before another action.";}
+}
+startup_ui::Result Coordinator::apply(const ReviewPlan& plan,std::uint64_t review,const std::shared_ptr<startup_ui::Operation>& operation){
+ const auto before=frame();auto result=direct(plan,review,operation);const auto id=std::get_if<RegistryId>(&plan.expected.id);
+ if(result.outcome==startup_ui::Outcome::AppliedVerified&&plan.action==Action::Enable&&id&&before)if(const auto task=before->delayTask(*id);before->delays.count(startup_ui::fold(task)))clearDelay(result,task);
+ return result;}
+startup_ui::Result Coordinator::direct(const ReviewPlan& plan,std::uint64_t review,const std::shared_ptr<startup_ui::Operation>& operation){std::shared_ptr<const Frame> frame;{std::lock_guard<std::mutex> lock(mutex_);frame=frame_;}if(!frame||!review||review!=frame->id)return refused(ERROR_REVISION_MISMATCH,L"The displayed entry review is stale. Refresh before retrying.");return change(frame,&plan,nullptr,operation);}
+startup_ui::Result Coordinator::undo(const startup_ui::Recovery& recovery,const std::shared_ptr<startup_ui::Operation>& operation){std::shared_ptr<const Frame> frame;{std::lock_guard<std::mutex> lock(mutex_);frame=frame_;}auto result=change(frame,nullptr,&recovery,operation);
+ if(result.outcome==startup_ui::Outcome::AppliedVerified&&recovery.targetKind==0&&frame){const auto& scope=frame->scopes[recovery.source==16?0:1];
+  if(scope.store)for(const auto& record:scope.store->ledger.records)if(record.id==recovery.token&&record.plan.action==Action::Disable)if(const auto id=std::get_if<RegistryId>(&record.plan.expected.id))if(const auto task=frame->delayTask(*id);frame->delays.count(startup_ui::fold(task))){clearDelay(result,task);break;}}
+ return result;}
+
+// One item. Whatever stops it halfway leaves the program starting at least once, never not at all.
+startup_ui::Result Coordinator::one(const startup_ui::Wish& wish,const std::shared_ptr<startup_ui::Operation>& operation){
+ using To=startup_ui::Wish::To;using startup_ui::Outcome;const auto no=[](const wchar_t* why){return startup_ui::Result{Outcome::Failed,why,{}};};
+ if(!wish.refused.empty())return {Outcome::Failed,wish.refused,{}};
+ const auto find=[&](const Frame& in)->const startup_ui::Entry*{const startup_ui::Entry* same=nullptr;for(const auto& e:in.inventory.entries)if(startup_ui::identityKey(e.snapshot.id)==wish.key)same=&e;return same;};
+ auto now=frame();if(!now)return no(L"Refresh before changing an entry.");
+ const auto* entry=find(*now);if(!entry)return no(L"The item is no longer in the list.");
+ const auto registry=std::get_if<RegistryId>(&entry->snapshot.id);const auto service=std::get_if<ServiceState>(&entry->snapshot.raw);
+ const auto task=registry?now->delayTask(*registry):std::wstring{};
+ const auto step=[&](Action action,Start start=Start::Manual,bool delayed=false)->startup_ui::Result{
+  if(service&&!startup_ui::actionEligible(*entry)){inspect(*entry,operation);now=frame();entry=find(*now);if(!entry||!startup_ui::actionEligible(*entry))return no(L"This service could not be verified, so it was left alone.");}
+  const auto wanted=startup_ui::intended(*entry,action,start,delayed);if(!wanted)return no(L"There is no saved state to go back to.");
+  const auto planned=startup_core::plan(entry->snapshot,action,*wanted,entry->safety);if(planned.decision==Decision::NoChange)return {Outcome::AppliedVerified,L"",{}};if(!planned.plan)return no(L"This item cannot be changed here.");
+  return direct(*planned.plan,entry->review,std::make_shared<startup_ui::Operation>());};
+ const bool off=startup_ui::entryOff(*entry),delayed=entry->insight.delay!=0;
+ if(service){const auto was=*service;
+  if(wish.to==To::Delayed)return step(Action::ServiceStart,Start::Automatic,true);
+  if(wish.to==To::On)return off?step(Action::Enable):was.delayed?step(Action::ServiceStart,Start::Automatic,false):startup_ui::Result{Outcome::AppliedVerified,L"",{}};
+  return step(Action::Disable);}
+ if(wish.to==To::Delayed){
+  if(const auto why=startup_ui::delayRefusal(*entry);!why.empty())return {Outcome::Failed,why,{}};
+  if(wish.minutes<1||wish.minutes>60||!actions_.delay)return no(L"This delay is not available.");
+  const auto& raw=std::get<RegistryState>(entry->snapshot.raw);
+  const auto command=commandOf(raw);
+  if(raw.type!=REG_SZ&&raw.type!=REG_EXPAND_SZ)return no(L"Its start command is stored in an unusual way.");
+  if(raw.type==REG_SZ&&command.find(L'%')!=command.npos)return no(L"Its start command holds a % sign that a task would read differently.");
+  const auto parts=startup_delay::split(command,[](const std::wstring& path){wchar_t full[1024]{};const auto n=ExpandEnvironmentStringsW(path.c_str(),full,1024);if(!n||n>1024||path.find(L'\\')==path.npos)return false;const auto a=GetFileAttributesW(full);return a!=INVALID_FILE_ATTRIBUTES&&!(a&FILE_ATTRIBUTE_DIRECTORY);});
+  if(!parts)return no(L"It is not clear which program its start command opens.");
+  std::wstring sid;
+  if(registry->hive==Hive::User){auto owner=now->scopes[0].context.policy.ownerSid;wchar_t* text=nullptr;if(owner.empty()||!ConvertSidToStringSidW(owner.data(),&text))return no(L"The user of this item could not be read.");sid=text;LocalFree(text);}
+  const HRESULT made=actions_.delay(task,startup_delay::definition(wish.name,*parts,sid,wish.minutes),registry->hive==Hive::Machine);
+  if(FAILED(made)){if(!delayed&&actions_.undelay)actions_.undelay(task);wchar_t code[16]{};swprintf_s(code,L"0x%08lX",static_cast<unsigned long>(made));return {made==E_ACCESSDENIED?Outcome::Denied:Outcome::Failed,std::wstring(L"The delayed start could not be created (Windows status ")+code+L"). The item starts as before.",{}};}
+  if(off)return {Outcome::AppliedVerified,L"",{}};
+  auto result=step(Action::Disable);
+  if(result.outcome!=Outcome::AppliedVerified&&result.outcome!=Outcome::ChangedUnverified){result.refreshed.reset(); /* read again: the list still holds the task removed here */ if(FAILED(actions_.undelay(task)))result.detail+=L" Its new delayed start could not be removed: delete the task "+task+L" in Task Scheduler.";}
+  return result;}
+ if(wish.to==To::On){auto result=off?step(Action::Enable):startup_ui::Result{Outcome::AppliedVerified,L"",{}};if(result.outcome==Outcome::AppliedVerified&&delayed)clearDelay(result,task);return result;}
+ auto result=off?startup_ui::Result{Outcome::AppliedVerified,L"",{}}:step(Action::Disable);
+ if(result.outcome==Outcome::AppliedVerified&&delayed)clearDelay(result,task);
+ return result;
+}
+startup_ui::Result Coordinator::restoreDelays(const std::shared_ptr<startup_ui::Operation>& operation){
+ std::vector<startup_ui::Wish> wishes;for(const auto& entry:read(operation).entries)if(entry.insight.delay)wishes.push_back({startup_ui::Wish::To::On,startup_ui::identityKey(entry.snapshot.id),entry.name,0,L""});
+ return wishes.empty()?startup_ui::Result{startup_ui::Outcome::NoChange,L"",{}}:settle(wishes,operation);
+}
+startup_ui::Result Coordinator::settle(const std::vector<startup_ui::Wish>& wishes,const std::shared_ptr<startup_ui::Operation>& operation){
+ using startup_ui::Outcome;if(wishes.empty()||(operation&&!operation->beginCommit()))return refused(ERROR_CANCELLED,L"Cancelled before changing anything.");
+ startup_ui::Result out;std::size_t done=0;std::wstring failed;bool unsure=false,stopped=false;if(operation)operation->several=wishes.size()>1;
+ for(const auto& wish:wishes){
+  if(operation&&operation->stopNext){stopped=true;failed+=L"\r\n"+wish.name+L": not changed, because you stopped here.";continue;}
+  startup_ui::Result result;try{result=one(wish,operation);}catch(const std::bad_alloc&){throw;}catch(...){result=refused(ERROR_GEN_FAILURE,L"It could not be changed.");}
+  if(result.outcome==Outcome::AppliedVerified){++done;out.done.push_back(wish.key);}
+  else{unsure=unsure||result.outcome==Outcome::ChangedUnverified||result.outcome==Outcome::Partial;failed+=L"\r\n"+wish.name+L": "+(result.detail.empty()?std::wstring(startup_ui::outcomeText(result.outcome)):result.detail);}
+  if(!result.refreshed)try{read(std::make_shared<startup_ui::Operation>());}catch(...){unsure=true;} /* the next item is judged on a fresh list */
+ }
+ if(const auto last=frame())out.refreshed=last->inventory;
+ out.outcome=failed.empty()?Outcome::AppliedVerified:unsure?Outcome::ChangedUnverified:done?Outcome::Some:stopped?Outcome::CancelledBeforeWrite:Outcome::Failed;
+ out.detail=(wishes.size()>1?std::to_wstring(done)+L" of "+std::to_wstring(wishes.size())+L" items changed.":L"")+failed;
+ if(wishes.size()==1&&!failed.empty())out.detail=failed.substr(2);
+ return out;
+}
 
 startup_ui::Result Coordinator::reconcile(const startup_ui::Recovery& selected,const std::shared_ptr<startup_ui::Operation>& operation){
  std::shared_ptr<const Frame> frame;{std::lock_guard<std::mutex> lock(mutex_);frame=frame_;}

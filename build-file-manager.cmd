@@ -35,7 +35,7 @@ if errorlevel 1 (popd & exit /b 1)
 link /nologo /ENTRY:wWinMainCRTStartup /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /STACK:8388608 /out:"%OUT%\FixmereToolkit.exe" "%OUT%\core.obj" "%OUT%\transfer.obj" "%OUT%\folder_sizes.obj" "%OUT%\settings.obj" "%OUT%\shell_integration.obj" "%OUT%\archive_engine.obj" "%OUT%\file_commands.obj" "%OUT%\tools.obj" "%OUT%\toolkit.obj" "%OUT%\app.obj" %OVERVIEW_OBJECT% "%OUT%\icons.obj" "%OUT%\selftest.obj" "%OUT%\toolkit.res" comctl32.lib gdi32.lib user32.lib kernel32.lib libucrt.lib libvcruntime.lib
 set "RESULT=%errorlevel%"
 if not "%RESULT%"=="0" (popd & exit /b %RESULT%)
-cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /Fo"%OUT%\archive_engine-tests.obj" tests\archive_engine_tests.cpp "%OUT%\archive_engine.obj" /link /SUBSYSTEM:CONSOLE /out:"%OUT%\archive_engine-tests.exe"
+cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /Fo"%OUT%\archive_engine-tests.obj" tests\archive_engine_tests.cpp "%OUT%\archive_engine.obj" advapi32.lib /link /SUBSYSTEM:CONSOLE /out:"%OUT%\archive_engine-tests.exe"
 if errorlevel 1 (popd & exit /b 1)
 cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /Fo"%OUT%\archive_engine_recovery-tests.obj" tests\archive_engine_recovery_tests.cpp /link /SUBSYSTEM:CONSOLE /out:"%OUT%\archive_engine_recovery-tests.exe"
 if errorlevel 1 (popd & exit /b 1)

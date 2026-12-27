@@ -16,7 +16,7 @@ struct Board {
  bool ready=false,session=false,unreadable=false,canPick=false;
  std::wstring job=job_findings::unassigned,name=L"No job";
  std::vector<job_findings::Finding> top;
- size_t total=0,unassigned=0; // unassigned: findings saved with no job, offered to a job's report by a tick
+ size_t total=0,kept=0,unassigned=0; // total: still open; kept: everything saved, as a report lists it; unassigned: findings saved with no job, offered to a job's report by a tick
  std::vector<job_findings::Job> jobs;
  unsigned generation=0; // changes when it was read: a board read before a job change is stale
 };
@@ -39,8 +39,10 @@ inline void collect(Board& b){
  if(b.jobs.size()>menuJobs)b.jobs.resize(menuJobs);
  auto loaded=store.load(b.job);
  b.unreadable=loaded.unreadable||loaded.skipped||loaded.newer;
- b.total=loaded.findings.size();
- b.top=job_findings::top(std::move(loaded.findings),rows);
+ b.kept=loaded.findings.size();
+ auto open=job_findings::current(std::move(loaded),b.job!=job_findings::unassigned);
+ b.total=open.size();
+ b.top=job_findings::top(std::move(open),rows);
  b.unassigned=b.job==job_findings::unassigned?0:store.load(job_findings::unassigned).findings.size();
  b.ready=true;
 }
@@ -49,6 +51,8 @@ inline std::wstring state(const Board& b){
  if(!b.ready)return L"Loading findings...";
  if(b.unreadable)return L"Some saved findings could not be read.";
  if(!b.top.empty())return {};
+ if(b.kept)return b.job==job_findings::unassigned?L"Nothing open from the last 7 days. Copy report still lists older results.":
+                                                 L"Nothing open in this job. Copy report still lists every result.";
  return b.job==job_findings::unassigned?L"No findings yet. Tools save their results here; start a job to keep them together.":
                                        L"No findings yet for this job. Tools save their results here.";
 }
@@ -121,7 +125,7 @@ inline void drawCard(DRAWITEMSTRUCT* item,const Board& b){
  DrawTextW(dc,L"Findings",-1,&head,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
  const int lineTop=r.top+(narrow(MulDiv(r.right-r.left,96,int(ui::dpi))+48)?ui::d(40):0);
  SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::muted);
- const std::wstring note=b.session?L"Session only: kept until restart":b.ready&&b.total>b.top.size()?std::to_wstring(b.total)+L" findings in this job":L"";
+ const std::wstring note=b.session?L"Session only: kept until restart":b.ready&&b.total>b.top.size()?std::to_wstring(b.top.size())+L" of "+std::to_wstring(b.total)+(b.job==job_findings::unassigned?L" open findings from the last 7 days":L" open findings in this job"):L"";
  RECT sub{r.left+ui::d(15),lineTop+ui::d(32),r.right-ui::d(15),lineTop+ui::d(48)};
  if(!note.empty())DrawTextW(dc,note.c_str(),-1,&sub,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS);
  if(const auto text=state(b);!text.empty()){
@@ -262,18 +266,53 @@ inline void clearHistory(Board& b,const Host& host){
  reload(b,host);
  host.say(cleared?L"Findings history cleared.":L"Some saved findings could not be removed. Close the tools and try again.");
 }
-inline void showFinding(const job_findings::Finding& finding,const Host& host){
- constexpr int openTool=100;
- // The background refresh can replace the board while the dialog is open.
+inline void markDone(size_t row,Board& b,const Host& host){
+ if(row>=b.top.size())return;
+ if(host.preview){host.say(L"Preview: the finding was not marked.");return;}
+ const bool focused=GetFocus()==c.row[row];
+ if(!job_findings::Store::open().markDone(b.top[row])){host.say(L"The finding could not be marked as done: Fixmere could not write to its Local AppData folder.");return;}
+ reload(b,host);
+ if(focused)SetFocus(b.top.empty()?c.job:c.row[std::min(row,b.top.size()-1)]);
+ host.say(L"Marked as done. The job report still lists it.");
+}
+inline int rowOf(HWND h){for(size_t i=0;i<rows;++i)if(h&&h==c.row[i])return int(i);return -1;}
+// Delete on a focused row ticks it off.
+inline bool key(const MSG& m,Board& b,const Host& host){
+ const int row=m.message==WM_KEYDOWN&&m.wParam==VK_DELETE?rowOf(m.hwnd):-1;
+ if(row<0)return false;
+ markDone(size_t(row),b,host);return true;
+}
+inline void showFinding(size_t row,Board& b,const Host& host){
+ const auto finding=b.top[row]; // a copy: the background refresh can replace the board while the dialog is open
+ constexpr int openTool=100,done=101;
  const auto tool=finding.tool,summary=finding.summary;
  const auto action=L"Open "+tool;
- const TASKDIALOG_BUTTON buttons[]={{openTool,action.c_str()},{IDCANCEL,L"Close"}};
+ const TASKDIALOG_BUTTON buttons[]={{openTool,action.c_str()},{done,L"Mark as done"},{IDCANCEL,L"Close"}};
  TASKDIALOGCONFIG dialog{};dialog.cbSize=sizeof(dialog);dialog.hwndParent=host.window;
  dialog.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_SIZE_TO_CONTENT;
  dialog.pszWindowTitle=L"Finding";dialog.pszMainInstruction=tool.c_str();dialog.pszContent=summary.c_str();
  dialog.pButtons=buttons;dialog.cButtons=UINT(std::size(buttons));dialog.nDefaultButton=IDCANCEL;
  int pressed=IDCANCEL;
- if(SUCCEEDED(ui::taskDialog(&dialog,&pressed,nullptr,nullptr))&&pressed==openTool)host.open(tool);
+ if(SUCCEEDED(ui::taskDialog(&dialog,&pressed,nullptr,nullptr))){
+  if(pressed==openTool)host.open(tool);
+  else if(pressed==done)
+   for(size_t i=0;i<b.top.size();++i)if(b.top[i].id==finding.id&&b.top[i].job==finding.job){markDone(i,b,host);break;}
+ }
+}
+// Right-click, Shift+F10 or the menu key on a row.
+inline bool menu(HWND from,LPARAM at,Board& b,const Host& host){
+ const int row=rowOf(from);
+ if(row<0||size_t(row)>=b.top.size())return false;
+ POINT p{short(LOWORD(at)),short(HIWORD(at))};
+ if(at==-1){RECT r{};GetWindowRect(from,&r);p={r.left+ui::d(20),r.bottom};}
+ HMENU menu=CreatePopupMenu();
+ AppendMenuW(menu,MF_STRING,1,L"Show details");AppendMenuW(menu,MF_STRING,2,L"Mark as done\tDel");
+ SetMenuDefaultItem(menu,1,FALSE);
+ const auto id=b.top[size_t(row)].id;
+ const UINT pick=UINT(TrackPopupMenu(menu,TPM_LEFTALIGN|TPM_TOPALIGN|TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,host.window,nullptr));
+ DestroyMenu(menu);
+ for(size_t i=0;pick&&i<b.top.size();++i)if(b.top[i].id==id){if(pick==1)showFinding(i,b,host);else markDone(i,b,host);break;}
+ return true;
 }
 // True when the command was the card's.
 inline bool command(WORD id,WORD code,Board& b,const Host& host){
@@ -291,7 +330,7 @@ inline bool command(WORD id,WORD code,Board& b,const Host& host){
   break;}
  case SaveId:saveReport(b,host);break;
  case ClearId:clearHistory(b,host);break;
- default:if(id>=RowId&&size_t(id-RowId)<b.top.size())showFinding(b.top[size_t(id-RowId)],host);
+ default:if(id>=RowId&&size_t(id-RowId)<b.top.size())showFinding(size_t(id-RowId),b,host);
  }
  return true;
 }

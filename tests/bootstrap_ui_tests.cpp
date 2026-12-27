@@ -97,6 +97,13 @@ static void setupIntegration(){
  CHECK(SUCCEEDED(init));
  if(FAILED(init))return;
  setup::testRoot=setup::root=(base/L"Fixmere").wstring();
+ {
+  const auto manifest=setup::root+L"\\"+install_plan::marker;
+  CHECK(setup::newerInstalled().empty()&&fs::create_directories(setup::root));
+  for(const auto& [version,newer]:{std::pair<const wchar_t*,bool>{L"99.0.0.1",true},{FIXMERE_VERSION_TEXT,false},{L"0.9.9.5",false},{L"unreadable",false}})
+   CHECK(WritePrivateProfileStringW(L"Fixmere",L"Version",version,manifest.c_str())&&(setup::newerInstalled()==version)==newer); // an older Setup asks first
+  CHECK(DeleteFileW(manifest.c_str())&&RemoveDirectoryW(setup::root.c_str()));
+ }
  CHECK(fs::create_directories(setup::root));
  auto touch=[](const std::wstring& path){
   fs::create_directories(fs::path(path).parent_path());
@@ -166,7 +173,7 @@ static void setupWindow(bool uninstall){
  {State completed{L""};completed.total=1;Advance(completed,1);CHECK(bootui::job.permille<1000);}
  setup::Settle(true);CHECK(paints(w,setup::secondary,true)); // Settle alone keeps the first slot drawn
  setup::phase=2;setup::Layout();CHECK(textOf(setup::primary)==L"Close"&&IsWindowVisible(setup::primary)&&!IsWindowVisible(setup::secondary)&&paints(w,setup::primary,false)&&gap(w,setup::primary)<=ui::d(20));shot(w,uninstall?L"uninstall-done.bmp":L"setup-done.bmp");
- if(uninstall){rescale(w,144);shot(w,L"uninstall-done-150.bmp");rescale(w,96);}CHECK(bootui::job.permille==(uninstall?-1:1000)&&bootui::job.tone==progress_card::Good&&bootui::job.title==L"Done");
+ if(uninstall){rescale(w,144);shot(w,L"uninstall-done-150.bmp");rescale(w,96);}CHECK(bootui::job.permille==1000&&bootui::job.showPercent==!uninstall&&bootui::job.tone==progress_card::Good&&bootui::job.title==L"Done");
  if(uninstall)CHECK(textOf(bootui::view).find(L'%')==std::wstring::npos);
  if(!uninstall){
   setup::retryIntegration=true;

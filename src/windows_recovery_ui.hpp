@@ -258,8 +258,8 @@ static void chooseSource(HWND w){std::vector<std::pair<std::wstring,std::wstring
   const auto root=giveLetter(unlettered[pick-1],noFreeLetter);
   if(root.empty()){
    say(3,noFreeLetter?
-    L"No drive letter from G: to W: is free. Remove a USB drive or unassign a drive letter, or type the mounted partition path in Another location.":
-    L"The system partition could not be given a drive letter. Type the mounted partition path in Another location.");
+    L"No drive letter from G: to W: is free. Remove a USB drive or unassign a drive letter, or type the partition's folder path in the System partition box.":
+    L"The system partition could not be given a drive letter. Type its folder path in the System partition box.");
    return;
   }
   SetWindowTextW(sourceEdit,root.c_str());return;

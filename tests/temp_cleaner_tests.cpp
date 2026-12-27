@@ -82,11 +82,12 @@ static void rootNeverDeleted(){fresh();buildTree();const auto s=scan(tempLoc());
  fresh();fake::addFile(L"C:\\Gone\\x.tmp",5);fake::nodes().erase(L"C:\\Gone");Scan orphan{1,{{L"C:\\Gone\\x.tmp",5}},5,1,0};const auto r3=clean(Location{1,L"Gone",L"C:\\Gone"},orphan);CHECK(r3.deleted==0&&r3.refused==1&&exists(L"C:\\Gone\\x.tmp"));}
 
 static void emptyRecycleBinIsQuiet(){fresh();fake::drives()={L"C:\\",L"D:\\"};
- const Location bin{8,L"Recycle Bin",L"C:\\|D:\\|Z:\\",true};
- fake::bins()[L"C:\\"]={0,0}; // empty bin on C:, D: has no bin, Z: is absent
+ const Location bin{8,L"Recycle Bin",L"C:\\|D:\\",true};
+ fake::bins()[L"C:\\"]={0,0}; // empty bin on C:, D: has no bin
  const auto s=scan(bin);CHECK(s.count==0&&s.bytes==0&&s.error==0&&s.files.empty());const auto r=clean(bin,s);CHECK(r.deleted==0&&r.inUse==0&&r.refused==0&&r.freed==0&&fake::emptyCalls()==0&&fake::changes()==0);
+ {const auto lost=scan(Location{8,L"Recycle Bin",L"C:\\|Z:\\",true});CHECK(lost.error&&lost.count==0&&lost.notes.size()==1&&lost.notes[0].find(L"Z:\\")!=std::wstring::npos);}
  fake::bins()[L"D:\\"]={5000,3};const auto s2=scan(bin);CHECK(s2.count==3&&s2.bytes==5000&&s2.files.size()==1&&fake::changes()==0);
- const auto r2=clean(bin,s2);CHECK(r2.deleted==3&&r2.freed==5000&&r2.refused==0&&fake::emptyCalls()==1);
+ fake::bins()[L"D:\\"]={7000,4};const auto r2=clean(bin,s2);CHECK(r2.deleted==4&&r2.freed==7000&& /* recycled after the scan: counted too */ r2.refused==0&&fake::emptyCalls()==1);
  CHECK(fake::lastEmptyFlags()==(SHERB_NOCONFIRMATION|SHERB_NOPROGRESSUI|SHERB_NOSOUND)); // never a dialog, progress window or sound
  // a drive that is not one of the location's drives is refused
  Scan alien{8,{{L"E:\\",10,1}},10,1,0};const auto r3=clean(bin,alien);CHECK(r3.refused==1&&fake::emptyCalls()==1);}

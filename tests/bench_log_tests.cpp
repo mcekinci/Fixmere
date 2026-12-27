@@ -28,6 +28,6 @@ int wmain(){
   DeleteFileW(bench_log::settingsFile().c_str());const auto old=bench_log::key()+L"\\BenchLog";
   assert(RegSetKeyValueW(HKEY_CURRENT_USER,old.c_str(),L"Folder",REG_SZ,real.c_str(),DWORD((real.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS);
   assert(bench_log::lastFolder()==real&&bench_log::savedFolder()==real&&"the old folder is moved to the settings file");
-  HKEY gone=nullptr;assert(RegOpenKeyExW(HKEY_CURRENT_USER,bench_log::key().c_str(),0,KEY_READ,&gone)==ERROR_FILE_NOT_FOUND&&"the emptied registry key is removed");
+  HKEY gone=nullptr;assert(RegOpenKeyExW(HKEY_CURRENT_USER,old.c_str(),0,KEY_READ,&gone)==ERROR_FILE_NOT_FOUND&&"the emptied registry key is removed");
   RemoveDirectoryW(link.c_str());RemoveDirectoryW(real.c_str());RegDeleteTreeW(HKEY_CURRENT_USER,bench_log::key().c_str());DeleteFileW(bench_log::settingsFile().c_str());}
  puts("PASS bench log rows parse newest first with quotes, commas, line breaks and ragged rows");return 0;}
