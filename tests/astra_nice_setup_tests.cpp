@@ -218,6 +218,49 @@ static bool quietHomeRequests(){
  return ok;
 }
 
+/* Setup outside Program Files: a folder that somebody else filled is refused, an empty one is made anew. */
+static bool folderOfSomebodyElse(){
+ namespace fs=std::filesystem;
+ HANDLE raw=nullptr;
+ if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&raw))return false;
+ const secure_launch::Handle token(raw);
+ TOKEN_ELEVATION elevation{};DWORD bytes=0;
+ BYTE user[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};
+ if(!GetTokenInformation(raw,TokenElevation,&elevation,sizeof(elevation),&bytes)||
+    !GetTokenInformation(raw,TokenUser,user,sizeof(user),&bytes))return false;
+ if(!elevation.TokenIsElevated){std::puts("SKIP the install folder checks: they need an administrator terminal.");return true;}
+ const auto own=[](const fs::path& path,PSID sid){
+  return SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()),SE_FILE_OBJECT,OWNER_SECURITY_INFORMATION,sid,nullptr,nullptr,nullptr)==ERROR_SUCCESS;
+ };
+ const auto isProtected=[](const fs::path& path){
+  const auto folder=secure_launch::DirectoryChain::openDirectory(path.native(),READ_CONTROL);
+  return folder&&secure_launch::protectedObject(folder.value,true);
+ };
+ const PSID me=reinterpret_cast<TOKEN_USER*>(user)->User.Sid;
+ BYTE admins[SECURITY_MAX_SID_SIZE]{};bytes=sizeof(admins);
+ const auto scratch=fs::temp_directory_path()/(L"SetupFolder-"+std::to_wstring(GetCurrentProcessId()));
+ const auto root=scratch/L"Fixmere", tools=root/L"Apps", tool=tools/L"tool.exe";
+ bool ok=true;
+ const auto check=[&](bool passed,const char* message){if(!passed){std::puts(message);ok=false;}};
+ secure_launch::DirectoryChain held;
+ check(CreateWellKnownSid(WinBuiltinAdministratorsSid,nullptr,admins,&bytes)&&fs::create_directories(root)&&own(root,me)&&!isProtected(root),
+       "Seed an empty folder that belongs to a user.");
+ check(setup::holdInstall(root.native(),held,true,ok)&&!ok,"The folder of a user is held, but is not safe.");ok=true;
+ check(setup::takeFolder(root.native(),held)&&isProtected(root),"An empty folder is made anew for Administrators.");
+ held=secure_launch::DirectoryChain();
+ fs::create_directories(tools);
+ check(install_plan::writeNew(tool.native(),"tool")&&install_plan::writeList((root/install_plan::fileList).native(),{L"Apps\\tool.exe"})&&
+       own(tools,admins)&&own(tool,admins)&&own(root/install_plan::fileList,admins)&&own(root,me),"Seed an install made by an administrator.");
+ check(setup::takeFolder(root.native(),held)&&isProtected(root)&&fs::exists(tool),"An older install that belongs to Administrators is updated.");
+ check(own(tools,me)&&!setup::takeFolder(root.native(),held)&&!setup::note.empty()&&fs::exists(tool),"A subfolder of a user is refused and kept.");
+ check(own(tools,admins)&&own(tool,me)&&!setup::takeFolder(root.native(),held),"A program of a user is refused.");
+ bool safe=true;
+ check(setup::holdInstall(root.native(),held,false,safe)&&!safe,"Uninstall can still open such a folder.");
+ held=secure_launch::DirectoryChain();setup::note.clear();
+ std::error_code error;fs::remove_all(scratch,error);
+ return ok;
+}
+
 int wmain(int argc,wchar_t** argv){
  if(argc==3&&!wcscmp(argv[1],L"--hold-legacy")){
   secure_launch::Handle ready(OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[2]));
@@ -243,6 +286,6 @@ int wmain(int argc,wchar_t** argv){
                !wcscmp(note,L"Findings, repair history and downloaded driver packs are kept.");
  DestroyWindow(setup::win);ui::cleanup();
  if(!ok)std::puts("Uninstall should describe the settings removal and retained records.");
- const bool launch=quietHomeRequests();
- return ok&&keepPreviousUninstallTogether()&&launch&&deferredPreviousCleanup()?0:1;
+ const bool launch=quietHomeRequests(), folder=folderOfSomebodyElse();
+ return ok&&folder&&keepPreviousUninstallTogether()&&launch&&deferredPreviousCleanup()?0:1;
 }

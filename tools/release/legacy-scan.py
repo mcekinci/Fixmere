@@ -78,7 +78,7 @@ def without_compiler_switch(data, encoding):
 
 
 def png_pixels(data):
-    """Yield byte ranges occupied by PNG image data, including PNGs inside icons."""
+    """Yield byte ranges occupied by PNG image data, including PNGs inside icons and programs."""
     position = 0
     while (start := data.find(PNG_MAGIC, position)) >= 0:
         position = start + len(PNG_MAGIC)
@@ -336,6 +336,14 @@ class Image:
                     and all(self.map(v)[1].code() for v in values))
         return False
 
+    def chained(self, pos, stop):
+        # Unwind data that continues another function repeats that function's exception-table entry (three addresses).
+        # The hit must lie inside one address, and the whole entry must stand in the exception table as well.
+        entries = {bytes(self.raw[record:record+12]) for record, *_ in self.records}
+        return any(kind == 4 and tail <= pos and stop <= tail+12 and (pos-tail)//4 == (stop-1-tail)//4
+                   and bytes(self.raw[tail:tail+12]) in entries
+                   for _, _, _, tail, kind in self.records)
+
     def packed(self, addr):
         # One number of MSVC's compressed exception data and the address behind it; the low bits give its length.
         first = self.raw[self.data(addr, 1)]
@@ -394,15 +402,24 @@ class Image:
             slot, s = self.map(target, 8)
             require(s.readonly() and any(raw[slot:slot+8]))
             return 'RIP-relative import jump'
-        if raw[pos-3] in (0x48, 0x4c) and raw[pos-2] == 0x8b and raw[pos-1] & 0xc7 == 0x05 and begin <= addr-3 and addr+4 <= end:
-            # mov r64, [rip+disp32]: the label is the displacement of a load from a readable, non-executable data
+        if raw[pos-3] in (0x48, 0x4c) and raw[pos-2] in (0x8b, 0x8d) and raw[pos-1] & 0xc7 == 0x05 and begin <= addr-3 and addr+4 <= end:
+            # mov or lea r64, [rip+disp32]: the label is the displacement of a load from, or an address in, a readable, non-executable data
             # section. The target may sit in its zero-filled tail (no file bytes), so the bound is the next section.
             target = addr + 4 + delta
             s = max((o for o in self.sections if o.rva <= target), key=lambda o: o.rva)
             following = [o.rva for o in self.sections if o.rva > s.rva]
-            require(following and target + 8 <= min(following) and s.attrs & 0x60000000 == 0x40000000
+            lea = raw[pos-2] == 0x8d
+            require(following and target + (1 if lea else 8) <= min(following) and s.attrs & 0x60000000 == 0x40000000
                     and not self.directory_overlap(target, 1))
-            return 'RIP-relative load'
+            return 'RIP-relative address' if lea else 'RIP-relative load'
+        if raw[pos-3:pos-1] == b'\x44\x88' and raw[pos-1] & 0xc7 == 0x05 and begin <= addr-3 and addr+4 <= end:
+            # mov [rip+disp32], r8b-r15b: the label is the displacement of a one-byte store into a writable,
+            # non-executable data section (or its zero-filled tail, bounded by the next section).
+            target = addr + 4 + delta
+            s = max((o for o in self.sections if o.rva <= target), key=lambda o: o.rva)
+            require(target < s.rva + max(s.length, min((o.rva for o in self.sections if o.rva > s.rva), default=0) - s.rva)
+                    and s.attrs & 0xe0000000 == 0xc0000000 and not self.directory_overlap(target, 1))
+            return 'RIP-relative byte store'
         if raw[pos-2:pos] == b'\x80\x3d' and raw[pos+4] == 0:
             left, right = addr-2, addr+5
         elif raw[pos-3:pos] == b'\x44\x38\x2d':
@@ -442,16 +459,35 @@ class Image:
         return False
 
     def handler_push(self, addr, pos, stop):
-        # MSVC x86 function start with C++ exceptions: push -1; push offset handler stub; mov eax, fs:[0]. Only bytes
-        # inside the relocated address count, and the address must lead to code.
+        # MSVC x86 function start with C++ exceptions: push -1; push offset handler stub; mov eax, fs:[0]. Or in the other
+        # order: mov eax, fs:[0]; push -1; push offset handler stub; push eax; mov fs:[0], esp. Only bytes inside the
+        # relocated address count, and the address must lead to code.
+        load = b'\x64\xa1\0\0\0\0'
         for field in range(max(pos-3, 3), pos+1):
             if (stop > field+4 or self.raw[field-3:field] != b'\x6a\xff\x68'
-                    or self.raw[field+4:field+10] != b'\x64\xa1\0\0\0\0'):
+                    or not (self.raw[field+4:field+10] == load or (self.raw[max(field-9, 0):field-3] == load
+                            and self.raw[field+4:field+12] == b'\x50\x64\x89\x25\0\0\0\0'))):
                 continue
             start = addr - (pos-field)
             try:
                 if (self.map(start-3, 13)[1].code() and self.map(self.word(field) - self.base)[1].code()
                         and self.one_relocation(start)):
+                    return True
+            except (ValueError, struct.error):
+                continue
+        return False
+
+    def constant_address(self, addr, pos, stop):
+        # The address of a read-only constant (x86), in code or in a table: the linker lists it as relocated. Only its own
+        # bytes count.
+        for field in range(max(pos-3, 0), pos+1):
+            if stop > field+4:
+                continue
+            start = addr - (pos-field)
+            try:
+                where = self.map(start, 4)[1]
+                if (where.code() or where.readonly()) and self.one_relocation(start):
+                    self.data(self.word(field) - self.base, 1)
                     return True
             except (ValueError, struct.error):
                 continue
@@ -508,7 +544,7 @@ class Image:
 
     def classify(self, pos, stop):
         try:
-            if not self.wide and stop-pos == 3 and pos < self.pe and self.rich(pos):
+            if stop-pos == 3 and pos < self.pe and self.rich(pos):
                 return 'Rich checksum boundary'
             s = self.section(pos)
             if not s:
@@ -520,6 +556,8 @@ class Image:
             if not self.wide:
                 if s.readonly() and self.unwind_pointer(addr, pos, stop):
                     return 'exception unwind-map address'
+                if self.constant_address(addr, pos, stop):  # before relocated(), which raises on a data address
+                    return 'read-only constant address'
                 if s.readonly() and self.relocated(addr, pos, stop):
                     return 'HIGHLOW code pointer'
                 if s.code() and self.handler_stub(addr, pos, stop):
@@ -537,6 +575,8 @@ class Image:
                     reason = self.instruction(pos, addr, begin, end)
             if reason:
                 return reason
+            if s.readonly() and self.chained(pos, stop):
+                return 'chained exception-table RVA'
             if s.readonly() and self.action_table(addr, stop-pos):
                 return 'exception action RVA'
             if s.readonly() and addr % 4 + stop-pos <= 4 and self.volatile_entry(addr - addr % 4):
@@ -595,6 +635,25 @@ def public_binary_words(raw, path, digest):
         exclusions['B' + 'BY'] = ((0x18DC0E, 0x18DC11),)
         exclusions[COMPILER_SWITCH[1:-1]] = ((0xC7E66, 0xC7E68), (0x10C71B, 0x10C71D))
     return exclusions
+
+
+def catalogue_names(raw, path):
+    """Places in FixmereApps.exe that hold a complete entry of its app list, such as a program's name.
+
+    The app list may name programs Fixmere no longer ships. Part of a longer text, or any other file, stays blocked.
+    """
+    listing = Path(__file__).resolve().parents[2] / 'src/fixmere_apps_list.hpp'
+    if not raw or not raw.startswith(b'MZ') or not re.search(r'(?:^|/)FixmereApps\.exe$', path) or not listing.is_file():
+        return ()
+    spans = []
+    for text in set(re.findall(r'L"((?:[^"\\]|\\.)*)"', listing.read_text(encoding='utf-8'))):
+        entry = b'\0\0' + text.encode('utf-16-le') + b'\0\0'
+        offset = raw.find(entry) if text else -1
+        while offset >= 0:
+            # From one byte earlier: read in the other byte order, the same text starts there.
+            spans.append((offset + 1, offset + len(entry) - 2))
+            offset = raw.find(entry, offset + 2)
+    return tuple(spans)
 
 
 def source_files(root, sources, public):
@@ -668,9 +727,10 @@ def scan(root, sources=False, public=False, index=False, match_files=False, verb
         switch_checked = {encoding: without_compiler_switch(data, encoding)
                           for encoding in encodings if switch_text.encode(encoding) in data}
         # Incidental bytes inside encoded pixels are not standalone words.
-        pixels = tuple(png_pixels(raw)) if raw and Path(path).suffix.lower() in ('.png', '.ico') else ()
+        pixels = tuple(png_pixels(raw)) if raw and Path(path).suffix.lower() in ('.png', '.ico', '.exe') else ()
         digest = hashlib.sha256(raw).hexdigest() if raw is not None else None
         binary_words = public_binary_words(raw, path, digest) if public else {}
+        catalogue = catalogue_names(raw, path)
         file_count += raw is not None
         image = None
         strings = []
@@ -688,6 +748,8 @@ def scan(root, sources=False, public=False, index=False, match_files=False, verb
                 excluded = pixels if label == switch_label else ()
                 if encoding == 'ascii':
                     excluded += binary_words.get(label, ())
+                elif label in policy['retired']:
+                    excluded += catalogue
                 for pos, stop in occurrences(compiled[encoding][label], checked, excluded):
                     section = image.section(pos) if image else None
                     location = section.name if section else 'outside sections'

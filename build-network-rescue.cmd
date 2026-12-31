@@ -12,7 +12,7 @@ if not exist "build\%NARCH%" mkdir "build\%NARCH%"
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1
 rc /nologo %FIXMERE_IDENTITY_RC% /I resources /D FIXMERE_APP_ICON=\"icons/network.ico\" /D FIXMERE_ICON_GALLERY /D "FIXMERE_APP_NAME=\"Fixmere Network\"" /fo "build\%NARCH%\icons.res" resources\app-icons.rc
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /W4 /Fo"build\%NARCH%\network-rescue.obj" src\network_rescue.cpp "build\%NARCH%\icons.res" /link /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:no /manifestinput:resources\root.manifest /out:"%NROOT%\Apps\Support\%NARCH%\FixmereNetwork.exe"
+cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /W4 /Fo"build\%NARCH%\network-rescue.obj" src\network_rescue.cpp "build\%NARCH%\icons.res" /link /dependentloadflag:0x800 /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:no /manifestinput:resources\root.manifest /out:"%NROOT%\Apps\Support\%NARCH%\FixmereNetwork.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /EHsc /MT /O1 /W4 /DNETWORK_RESCUE_TEST /Fo"build\%NARCH%\network-rescue-tests.obj" src\network_rescue.cpp /link /subsystem:console /dynamicbase /nxcompat /out:"build\%NARCH%\network-rescue-tests.exe"
 if errorlevel 1 exit /b 1

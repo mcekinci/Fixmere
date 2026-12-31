@@ -32,6 +32,10 @@ static DWORD WINAPI addFixture(HWND,LPNETRESOURCEW resource,LPCWSTR password,LPC
  assert(!wcscmp(resource->lpLocalName,L"Z:")&&!wcscmp(resource->lpRemoteName,L"\\\\fixture\\share"));
  return ERROR_SESSION_CREDENTIAL_CONFLICT;
 }
+#pragma comment(lib,"oleacc.lib")
+static int heard=0;static HWND listened=nullptr;static void CALLBACK onLive(HWINEVENTHOOK,DWORD,HWND h,LONG,LONG,DWORD,DWORD){if(h==listened)++heard;}
+static std::wstring spoken(HWND h){IAccessible* a=nullptr;VARIANT self{};self.vt=VT_I4;BSTR s=nullptr;if(FAILED(AccessibleObjectFromWindow(h,DWORD(OBJID_CLIENT),IID_IAccessible,reinterpret_cast<void**>(&a))))return {};a->get_accName(self,&s);a->Release();std::wstring out=s?s:L"";SysFreeString(s);return out;}
+static void pumpFor(int& flag){MSG m{};for(int i=0;i<60;++i){while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}if(flag)return;Sleep(5);}}
 int main(){
  HWND target=CreateWindowW(L"STATIC",L"Fixture\r\nTitle Ω",WS_POPUP,0,0,320,200,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
  assert(target&&!IsWindowVisible(target));
@@ -58,6 +62,23 @@ int main(){
  assert(network_drives::message(ERROR_NETWORK_UNREACHABLE,L"Connect").find(L"not connected to a network")!=std::wstring::npos);
  assert(network_drives::message(network_drives::explorerMissing,L"Connect").find(L"File Explorer")!=std::wstring::npos);
  assert(network_drives::message(4321,L"Connect")==L"Connect failed (Windows error 4321).");
+ {using namespace network_drives;std::vector<Mapping> maps{{L"Y:",L"\\\\fixture\\other",true},{L"Z:",L"\\\\fixture\\share",true}};
+  const auto look=[](const std::wstring& letter,std::wstring& share){if(letter!=L"Z:")return DWORD(ERROR_NOT_CONNECTED);share=L"\\\\FIXTURE\\share";return DWORD(NO_ERROR);};
+  markExplorer(maps,look);assert(!maps[0].explorer&&maps[1].explorer&&label(maps[0]).find(L"(saved, disconnected)")!=std::wstring::npos&&label(maps[1]).find(L"(connected in File Explorer)")!=std::wstring::npos);
+  std::wstring repeated;const auto repeat=[&](const std::wstring& letter,const std::wstring& share){repeated=letter+share;return true;};
+  assert(mirrorBrowsed(26,look,repeat)==NO_ERROR&&repeated==L"Z:\\\\FIXTURE\\share");
+  assert(mirrorBrowsed(25,look,repeat)==explorerMissing&&mirrorBrowsed(0,look,repeat)==NO_ERROR&&mirrorBrowsed(26,look,[](const std::wstring&,const std::wstring&){return false;})==explorerMissing);
+  assert(message(NO_ERROR,L"Connect")==L"The drive is connected."&&message(NO_ERROR,L"Disconnect")==L"The drive is disconnected."&&message(NO_ERROR,L"Refresh").find(L"Mappings")==0);}
+ { // An operation disables every control; afterwards the keyboard is back where it was, and the result is announced.
+  using namespace network_drives;HWND w=CreateWindowW(L"STATIC",L"Drives fixture",WS_POPUP|WS_VISIBLE,-20000,0,300,200,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);ui::init(w);State state;
+  const auto make=[&](const wchar_t* type,DWORD style){return CreateWindowW(type,L"",WS_CHILD|WS_VISIBLE|style,0,0,10,10,w,nullptr,nullptr,nullptr);};
+  state.status=make(L"STATIC",0);state.empty=make(L"STATIC",0);state.share=make(L"EDIT",WS_TABSTOP);state.map=ui::button(w,L"Connect",1);state.browse=ui::button(w,L"Choose",2);state.list=make(L"LISTBOX",WS_TABSTOP);state.refresh=ui::button(w,L"Refresh",3);state.disconnect=ui::button(w,L"Disconnect",4);
+  SetActiveWindow(w);const auto hook=SetWinEventHook(0x8019,0x8019,nullptr,onLive,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);listened=state.status;
+  const auto operation=[&](HWND from,DWORD error){SetActiveWindow(w);SetFocus(from);assert(GetFocus()==from);std::promise<Reply> done;state.pending=done.get_future();state.focus=GetFocus();enable(state);int none=0;pumpFor(none);assert(!GetFocus()||GetFocus()==w); /* w: a window of another program was in front for a moment */SetActiveWindow(w);
+   done.set_value({error,{}});heard=0;finish(w,state);pumpFor(heard);assert(heard==1&&spoken(state.status)==message(error,state.action));};
+  operation(state.map,NO_ERROR);assert(GetFocus()==state.map);operation(state.share,ERROR_BAD_NETPATH);assert(GetFocus()==state.share);
+  ShowWindow(state.list,SW_SHOWNA);operation(state.list,NO_ERROR);assert(GetFocus()&&IsWindowEnabled(GetFocus())); // the empty list is hidden: the next control gets it
+  UnhookWinEvent(hook);DestroyWindow(w);}
  const network_drives::Mapping saved{L"Z:",L"\\\\fixture\\share",true};
  unsigned cancellations=0;
  auto cancel=[&](LPCWSTR letter,DWORD flags,BOOL force){

@@ -28,7 +28,7 @@ INT_PTR CALLBACK treeReviewDialog(HWND dialog,UINT message,WPARAM command,LPARAM
       client.right-2*(width+x),footer,width,height,IDOK);
   const auto cancel=child(L"BUTTON",L"&Cancel",BS_DEFPUSHBUTTON,client.right-width-x,footer,width,height,IDCANCEL);
   if(!details||!accept||!cancel){EndDialog(dialog,IDCANCEL);return TRUE;}
-  const auto font=GetStockObject(DEFAULT_GUI_FONT);
+  const auto font=ui::body?ui::body:static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
   for(auto control:{details,accept,cancel})SendMessageW(control,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
   SendMessageW(details,EM_SETLIMITTEXT,static_cast<WPARAM>(review.size()),0);
   if(!SetWindowTextW(details,review.c_str())||static_cast<std::size_t>(GetWindowTextLengthW(details))!=review.size()){

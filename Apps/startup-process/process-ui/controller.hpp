@@ -103,6 +103,7 @@ class Controller {
     const auto x=sort_==Sort::Cpu?a.cpu:a.memory?std::optional<double>(double(*a.memory)):std::nullopt,y=sort_==Sort::Cpu?b.cpu:b.memory?std::optional<double>(double(*b.memory)):std::nullopt;
     if(bool(x)!=bool(y))return bool(x);if(x&&*x!=*y)return ascending_?*x<*y:*x>*y;return before(a.d,b.d);});
    for(auto& l:programs){const bool fold=l.members.size()>1&&l.open;std::vector<const Display*> rest;if(fold)for(const auto* d:l.members)if(d!=l.d)rest.push_back(d);
+    if(fold){Line own;add(own,*l.d);l.cpu=own.cpu;l.memory=own.memory;} /* open: every row shows its own process */
     lines_.push_back(std::move(l));for(const auto* d:rest){Line m;m.d=d;m.group=g;m.depth=1;add(m,*d);lines_.push_back(std::move(m));}}
   }
  }
@@ -116,7 +117,9 @@ class Controller {
   const auto& display=found->second;const auto& e=display.entry;out.state=display.stale?Knowledge::Stale:Knowledge::Known;out.sampledMs=display.observed;
   if(display.stale)out.limit=L"These values are out of date. Refresh to read them again.";
   const auto add=[&](std::wstring name,std::wstring value,Knowledge state=Knowledge::Known,DWORD error=0){out.rows.push_back({{{std::move(name),Knowledge::Known,0,false},{std::move(value),state,error,false}}, {}});};
-  if(pane==Pane::Details){add(L"Name",e.snapshotName);add(L"PID",std::to_wstring(id.pid));add(L"Path",string(e.image),e.image.state,e.image.error);{std::wstring parent=L"PID "+std::to_wstring(e.parentPidUnverified)+L" (not running now)";for(const auto& pair:rows_)if(!pair.second.exited&&pair.second.entry.pid==e.parentPidUnverified){parent=pair.second.entry.snapshotName+L" (PID "+std::to_wstring(e.parentPidUnverified)+L")";break;}add(L"Parent",parent);}add(L"Session",number(e.session),e.session.state,e.session.error);}
+  if(pane==Pane::Details){add(L"Name",e.snapshotName);add(L"PID",std::to_wstring(id.pid));add(L"Path",string(e.image),e.image.state,e.image.error);{std::wstring parent=L"PID "+std::to_wstring(e.parentPidUnverified)+L" (not running now)";
+   for(const auto& d:unknown_)if(d.entry.pid==e.parentPidUnverified)parent=d.entry.snapshotName+L" (PID "+std::to_wstring(d.entry.pid)+L", not confirmed)";
+   for(const auto& pair:rows_)if(!pair.second.exited&&pair.second.entry.pid==e.parentPidUnverified&&pair.first.creation<=id.creation){ /* a parent starts before its child; a later start is a reused number */ parent=pair.second.entry.snapshotName+L" (PID "+std::to_wstring(e.parentPidUnverified)+L")";break;}add(L"Parent",parent);}add(L"Session",number(e.session),e.session.state,e.session.error);}
   else{
    if(e.times.state==Knowledge::Known&&e.times.value){add(L"Kernel CPU time",seconds(e.times.value->kernel100ns));add(L"User CPU time",seconds(e.times.value->user100ns));}else add(L"CPU time",knowledge(e.times.state),e.times.state,e.times.error);
    if(e.memory.state==Knowledge::Known&&e.memory.value){add(L"Memory in use",size(e.memory.value->workingSet));add(L"Peak memory in use",size(e.memory.value->peakWorkingSet));add(L"Private memory",size(e.memory.value->privateCommitted));add(L"Page faults",std::to_wstring(e.memory.value->pageFaults));}else add(L"Memory",knowledge(e.memory.state),e.memory.state,e.memory.error);
@@ -127,7 +130,10 @@ class Controller {
  bool requestDetails(Identity id,Pane pane)noexcept{try{if(pane==Pane::Details||pane==Pane::Statistics){panes_[static_cast<unsigned>(pane)]=builtin(id,pane);return false;}if(!hooks_.details){panes_[static_cast<unsigned>(pane)]=PaneData{id,pane,Knowledge::Unsupported,ERROR_NOT_SUPPORTED,0,L"",L"This view is not available here.",{}, {}};return false;}auto fn=hooks_.details;return start(Kind::Details,[fn=std::move(fn),id,pane](const std::shared_ptr<Operation>& op){Completion c;c.pane=fn(id,pane,op);return c;});}catch(...){panes_[static_cast<unsigned>(pane)].state=Knowledge::Failed;return false;}}
  void ingest(Sample sample){if(sample.frame.state==process_provider::State::Failed||sample.frame.state==process_provider::State::Denied||sample.frame.state==process_provider::State::Canceled){for(auto& pair:rows_)pair.second.stale=true;last_.system.network={};sampleMessage_=L"Process sample failed or was refused (Windows error "+std::to_wstring(sample.frame.error)+L"). Existing observations are stale; retry.";return;}if(sample.frame.rows.size()>100000||sample.nowMs<now_)throw std::runtime_error("invalid sample");auto history=history_;std::vector<Identity> ids;std::map<Identity,Display> next=rows_;std::vector<Display> unknown;auto baselines=baselines_;for(auto& pair:next)if(!pair.second.exited)pair.second.stale=true;
   for(const auto& e:sample.frame.rows){Display d;d.entry=e;d.observed=sample.nowMs;if(e.identity.state!=Knowledge::Known||!e.identity.value){unknown.push_back(std::move(d));continue;}const auto id=*e.identity.value;d.firstSeen=sample.nowMs;const auto oldRow=rows_.find(id);if(oldRow!=rows_.end())d.firstSeen=oldRow->second.firstSeen;if(id.pid!=e.pid)throw std::runtime_error("PID mismatch");ids.push_back(id);const auto meta=sample.metadata.find(id);if(meta!=sample.metadata.end())d.meta=meta->second;if(e.safety.assessment!=Knowledge::Pending)d.meta.safety=e.safety;if(e.times.state==Knowledge::Known&&e.times.value){const auto& t=*e.times.value;process_core::CpuSample value{id,t.monotonic100ns,t.kernel100ns,t.user100ns,sample.topology,sample.processors,sample.wholeMachine};const auto previous=baselines.find(id);if(previous!=baselines.end())d.cpu=process_core::cpu(previous->second,value).percent;baselines[id]=value;}next[id]=std::move(d);}
-  const auto update=history.update(ids,sample.nowMs,sample.frame.enumerationComplete&&sample.frame.identitiesComplete);if(!update.accepted)throw std::runtime_error("contradictory identity");for(const auto& id:update.exited){const auto found=next.find(id);if(found!=next.end()){found->second.exited=true;found->second.stale=true;found->second.observed=sample.nowMs;}baselines.erase(id);}std::set<Identity> retained(history.current().begin(),history.current().end());for(const auto& e:history.exited())retained.insert(e.id);for(auto i=next.begin();i!=next.end();)if(!retained.count(i->first))i=next.erase(i);else ++i;
+  /* The list of processes is complete even when Windows hides who one of them is. Only a process whose number belongs to such a one may still run; every other missing one has ended. */
+  std::set<DWORD> unsure;for(const auto& d:unknown)unsure.insert(d.entry.pid);
+  if(sample.frame.enumerationComplete)for(const auto& id:history.current())if(unsure.count(id.pid))ids.push_back(id);
+  const auto update=history.update(ids,sample.nowMs,sample.frame.enumerationComplete);if(!update.accepted)throw std::runtime_error("contradictory identity");for(const auto& id:update.exited){const auto found=next.find(id);if(found!=next.end()){found->second.exited=true;found->second.stale=true;found->second.observed=sample.nowMs;}baselines.erase(id);}std::set<Identity> retained(history.current().begin(),history.current().end());for(const auto& e:history.exited())retained.insert(e.id);for(auto i=next.begin();i!=next.end();)if(!retained.count(i->first))i=next.erase(i);else ++i;
   GraphPoint point;point.at=sample.nowMs;if(sample.system.cpu.state==Knowledge::Known)point.systemCpu=sample.system.cpu.value;if(sample.system.physicalUsed.state==Knowledge::Known&&sample.system.physicalUsed.value)point.systemMemory=static_cast<double>(*sample.system.physicalUsed.value)/1048576.0;if(selected_){const auto i=next.find(*selected_);if(i!=next.end()&&!i->second.exited&&!i->second.stale){point.selectedCpu=i->second.cpu;if(i->second.entry.memory.value&&i->second.entry.memory.state==Knowledge::Known)point.selectedMemory=static_cast<double>(i->second.entry.memory.value->workingSet)/1048576.0;const auto old=rows_.find(*selected_);if(old!=rows_.end()&&!old->second.stale&&old->second.observed==now_&&old->second.entry.io.state==Knowledge::Known&&i->second.entry.io.state==Knowledge::Known&&old->second.entry.io.value&&i->second.entry.io.value&&sample.nowMs>now_){const auto r=process_core::delta(old->second.entry.io.value->readBytes,i->second.entry.io.value->readBytes),w=process_core::delta(old->second.entry.io.value->writeBytes,i->second.entry.io.value->writeBytes);if(r)point.read=static_cast<double>(*r)*1000.0/static_cast<double>(sample.nowMs-now_);if(w)point.write=static_cast<double>(*w)*1000.0/static_cast<double>(sample.nowMs-now_);}}}
   if(const auto rate=extras::networkRate(last_.system.network,sample.system.network,verdicts::gapLimit(cadence_))){
    point.networkRx=rate->first;point.networkTx=rate->second;
@@ -138,7 +144,11 @@ public:
  explicit Controller(Hooks h={}):hooks_(std::move(h)){}~Controller(){if(busy())std::terminate();}
  bool busy()const{return work_.valid();}bool waiting()const{return busy()&&(kind_==Kind::Search||kind_==Kind::End);}bool issued()const{return operation_&&operation_->phase.load()==startup_ui::Phase::Committing;}bool canCancel()const{return busy()&&(!issued()||(kind_==Kind::End&&!operation_->stopWaiting.load()));}bool closing()const{return closing_;}
  bool refresh(bool manual=true)noexcept{if(closing_)return false;if(busy()){queuedSample_=true;if(manual&&kind_==Kind::Sample)operation_->cancel();return true;}return startSample();}
- void rate(Rate r){if(rate_==Rate::Paused&&r!=Rate::Paused)baselines_.clear();rate_=r;countdown_=static_cast<unsigned>(r);if(r==Rate::Paused){baselines_.clear();last_.system.network={};}else cadence_=countdown_;}Rate rate()const{return rate_;}std::uint64_t cadence()const{return cadence_;}
+ void rate(Rate r){if(rate_==Rate::Paused&&r!=Rate::Paused)baselines_.clear();rate_=r;countdown_=static_cast<unsigned>(r);if(r==Rate::Paused){baselines_.clear();last_.system.network={};}else{if(cadence_>countdown_){slower_=(std::max<std::uint64_t>)(cadence_,graphCadence());slowerUntil_=now_+60000;}cadence_=countdown_;}}
+ std::uint64_t slower_=0,slowerUntil_=0;
+ // The slowest rate among the samples of the last minute: older points are further apart, not missing.
+ std::uint64_t graphCadence()const{return now_<=slowerUntil_?(std::max<std::uint64_t>)(slower_,cadence_):cadence_;}
+ Rate rate()const{return rate_;}std::uint64_t cadence()const{return cadence_;}
  void tick(std::uint64_t elapsed){if(rate_==Rate::Paused||closing_)return;if(elapsed>=countdown_){countdown_=static_cast<unsigned>(rate_);refresh(false);}else countdown_-=elapsed;}
  bool poll()noexcept{if(!busy())return false;Completion done;const auto kind=kind_;const auto generation=workerGeneration_;const bool cancelled=operation_->cancelled();try{if(work_.wait_for(std::chrono::milliseconds(0))!=std::future_status::ready)return false;done=work_.get();if(done.failed)throw std::runtime_error("worker");if(kind==Kind::Sample){if(!cancelled&&done.sample)ingest(std::move(*done.sample));}else if(kind==Kind::Details){if(done.pane&&selected_&&generation==detailGeneration_&&done.pane->target==*selected_&&done.pane->pane==pane_){if(done.pane->rows.size()>100000||done.pane->columns.size()>16)throw std::runtime_error("pane bounds");panes_[static_cast<unsigned>(pane_)]=std::move(*done.pane);}}else if(kind==Kind::Search){if(done.search&&generation==detailGeneration_){searchResult_=std::move(done.search);actionNote_=actionMessage_=L"Find finished.";}}else if(done.end){lastEnd_=done.end;if(done.end->requestIssued||done.end->state==EndState::AlreadyExited)queuedSample_=true;actionNote_=actionMessage_=done.end->detail;if(done.end->report.empty())actionMessage_+=std::wstring(L" ")+(done.end->state==EndState::ObservedExit?L"Exit observed.":done.end->state==EndState::AcceptedExitUnconfirmed?L"Request accepted; exit is unconfirmed.":done.end->state==EndState::AlreadyExited?L"Already exited; no new termination.":L"No verified new exit. Inspect outcome.");}}
   catch(...){if(kind==Kind::Details){auto& p=panes_[static_cast<unsigned>(pane_)];p.state=Knowledge::Failed;p.error=ERROR_UNHANDLED_EXCEPTION;}else if(kind==Kind::Search)actionNote_=actionMessage_=L"Find could not complete.";else if(kind==Kind::End)actionNote_=actionMessage_=issued()?L"End request may have been issued; exit unconfirmed. Refresh to inspect.":L"End operation failed before a verified request.";else {for(auto& pair:rows_)pair.second.stale=true;last_.system.network={};sampleMessage_=L"Sample failed. Previous data is stale; retry.";}}
@@ -211,7 +221,7 @@ public:
   if(searchResult_){
    const auto& found=*searchResult_;
    auto text=std::wstring(L"Find — ")+searchName(found.scope)+L"\r\n"+
-    std::to_wstring(found.hits.size())+L" matches · "+std::to_wstring(found.examined)+L" examined · "+
+    std::to_wstring(found.hits.size())+(found.hits.size()==1?L" match":L" matches")+L" · "+std::to_wstring(found.examined)+L" examined · "+
     std::to_wstring(found.denied)+L" denied · "+std::to_wstring(found.incomplete)+L" incomplete";
    if(found.cancelled)text+=L" · Cancelled";
    else if(found.limited)text+=L" · Coverage limited";
@@ -284,9 +294,9 @@ public:
     return false;
    }
    if(plan.size()==1){actionNote_=actionMessage_=L"The current sample shows no descendants. Use End process for the selected process.";return false;}
-   std::wstring review=L"Review "+std::to_wstring(plan.size())+L" processes in child-to-parent order. Unsaved work may be lost.\r\n";
+   std::wstring review=L"Review "+std::to_wstring(plan.size())+L" processes. They end in this order, and unsaved work in them is lost.\r\n";
    for(const auto& item:plan)
-    review+=L"\r\nPID "+std::to_wstring(item.identity.pid)+L" / creation "+std::to_wstring(item.identity.creation)+L"\r\n"+item.path+L"\r\n";
+    review+=L"\r\nPID "+std::to_wstring(item.identity.pid)+L"\r\n"+item.path+L"\r\n";
    if(review.size()>512*1024){actionNote_=actionMessage_=L"The complete tree review exceeds the display limit.";return false;}
    if(!hooks_.confirmTree(startup_ui::safeText(review))||closing_)return false;
    if(busy()){actionNote_=actionMessage_=L"Fixmere Monitor was still reading when End tree was confirmed, so nothing was sent. Try End tree again.";return false;}
@@ -305,8 +315,8 @@ public:
    if(!canEnd())return false;
    const auto target=*selected_;
    const auto path=*chosen()->entry.image.value;
-   const auto prompt=startup_ui::safeText(L"End this process? Unsaved work may be lost.\r\n"+chosen()->entry.snapshotName+
-       L"\r\nPID "+std::to_wstring(target.pid)+L" / creation "+std::to_wstring(target.creation)+L"\r\n"+path);
+   const auto prompt=startup_ui::safeText(L"Unsaved work in it is lost.\r\n\r\n"+chosen()->entry.snapshotName+
+       L"\r\nPID "+std::to_wstring(target.pid)+L"\r\n"+path);
    if(!hooks_.confirm||!hooks_.confirm(prompt)||closing_)return false;
    // A refresh can start while the confirmation is open; say so rather than drop the confirmed request without a word.
    if(busy()){actionNote_=actionMessage_=L"Fixmere Monitor was still reading when End was confirmed, so nothing was sent. Try End process again.";return false;}

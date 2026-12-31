@@ -2,6 +2,7 @@
 from pathlib import Path
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -44,9 +45,7 @@ def stage_pe_payload(runtime, version):
 # A clean public build has no previous release: it starts from the text below and the verified public seed.
 clean = previous is None
 BASE = {'Apps/Legacy/X64/Fixmere-Help.html': 'resources/runtime/Fixmere-Help.html',
-        'Apps/Legacy/X86/Fixmere-Help.html': 'resources/runtime/Fixmere-Help.html',
-        'Apps/Support/DISK-IMAGE-CLONE.md': 'resources/runtime/DISK-IMAGE-CLONE.md',
-        'Apps/Support/WINDOWS-RECOVERY.md': 'resources/runtime/WINDOWS-RECOVERY.md'}
+        'Apps/Legacy/X86/Fixmere-Help.html': 'resources/runtime/Fixmere-Help.html'}
 if clean:
     pinned = public_seed.load()
     seed = public_seed.verify(public_seed.cached_asset(suite / 'build', pinned), pinned, public_seed.folder(pinned, work))
@@ -94,9 +93,9 @@ for file in archive_inputs.rglob('*'):
     if file.is_file():
         added[file.relative_to(archive_inputs).as_posix()] = file
 # New programs (not in the previous release): Fixmere Privacy (the OFGB switches), Fixmere Latency (latency checker), Fixmere Crash Analyzer
-# (crash dumps), Fixmere Sensors (sensors) and Fixmere Uninstaller (program removal).
+# (crash dumps), Fixmere Sensors (sensors), Fixmere Uninstaller (program removal) and Fixmere Apps (app picker).
 for platform in ('X64', 'X86'):
-    for name in ('FixmerePrivacy.exe', 'FixmereLatency.exe', 'FixmereCrashAnalyzer.exe', 'FixmereSensors.exe', 'FixmereUninstaller.exe'):
+    for name in ('FixmerePrivacy.exe', 'FixmereLatency.exe', 'FixmereCrashAnalyzer.exe', 'FixmereSensors.exe', 'FixmereUninstaller.exe', 'FixmereApps.exe'):
         source = work / 'Review/Native' / platform / name
         if not (source.is_file()):
             raise ValueError(source)
@@ -160,6 +159,8 @@ def retired(name):
     low = name.lower()
     parts = low.split('/')
     if low == 'tools/prepare_network_driver_catalog.py' or retired_vendor_path(name):
+        return True
+    if low in ('apps/support/disk-image-clone.md', 'apps/support/windows-recovery.md'):  # outdated since 0.9; the guide covers both tools
         return True
     if 'arm64' in parts or low in ('fixmere-arm64.exe', 'fixmerepe-arm64.exe'):
         return True
@@ -246,6 +247,11 @@ corrections = (
     ('a line in Fixmere-bench-log.csv.', 'a line in Fixmere-activity-log.csv.'),
     ('a customer summary and an optional job number.', 'a customer summary.'),
     ('Repair Fixmere files in Support Tools', 'Repair Fixmere files in Preferences'),
+    ('<p>File Manager provides', '<p>Fixmere Files provides'),
+    ('<p>Disk Image &amp; Clone captures',
+     '<p>The Partitions page in Fixmere Disk creates, resizes, formats and deletes partitions from a plan you review first. Fixmere Disk also captures'),
+    ('Fixmere Home opens Windows Recovery, Fixmere Disk, Fixmere Network and the other tools.</p>',
+     'Fixmere Home opens Windows Recovery, Fixmere Disk, Fixmere Network and the other tools. Fixmere Apps copies WinGet commands that install the programs you tick.</p>'),
     ('Network drivers and Data Recovery unpack on first use.', 'Network drivers unpack on first use.'),
 )
 for platform in ('X64', 'X86'):
@@ -290,6 +296,8 @@ driver_removed, driver_modified = filter_network(runtime, enabled=public)
 removed.update(driver_removed)
 modified = (modified | driver_modified) - removed
 scan_args = ['--public'] if public else []
+if clean and os.environ.get('FIXMERE_LOCAL_TEST') == '1':  # release.ps1 -LocalTest: a contributor has no private term list
+    scan_args.append('--optional')
 subprocess.run([sys.executable, str(Path(__file__).with_name('legacy-scan.py')), str(runtime), *scan_args],
                check=True)
 for name, expected_digest in replacement_digests.items():

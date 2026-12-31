@@ -49,7 +49,7 @@ def windows_targets():
         'Files': ('Fixmere.exe', 'FixmereFiles.exe', 'Archive/7z.dll'),
         'Support': ('FixmereSupport.exe', 'FixmereWindowsRecovery.exe', 'FixmereDisk.exe',
                     'FixmereNetwork.exe', 'FixmereNetworkCatalog.exe', 'FixmereRepair.exe',
-                    'FixmereCleaner.exe', 'FixmerePrivacy.exe', 'FixmereLatency.exe',
+                    'FixmereCleaner.exe', 'FixmereApps.exe', 'FixmerePrivacy.exe', 'FixmereLatency.exe',
                     'FixmereCrashAnalyzer.exe', 'FixmereSensors.exe', 'FixmereUninstaller.exe'),
     }
     return {f'Apps/{group}/{arch}/{name}' for arch in ('X64', 'X86')

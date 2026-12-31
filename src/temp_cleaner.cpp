@@ -18,6 +18,7 @@ static int answer=IDCANCEL,questions=0,lastDefault=0;static std::wstring lastIns
 static HRESULT WINAPI fixtureTaskDialog(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*){++questions;lastDefault=c->nDefaultButton;lastYes=c->pButtons[0].pszButtonText;lastNo=c->pButtons[1].pszButtonText;lastInstruction=c->pszMainInstruction;lastContent=c->pszContent?c->pszContent:L"";lastExpanded=c->pszExpandedInformation?c->pszExpandedInformation:L"";if(pressed)*pressed=answer;return S_OK;}
 #endif
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "grouped_list.hpp"
 #ifdef TEMP_CLEANER_TEST
 [[maybe_unused]] static const bool dialogSeam=(ui::taskDialog=fixtureTaskDialog,true);
@@ -51,12 +52,12 @@ struct Row{Location loc;tempclean::Scan scan{};bool scanned=false;};
 struct App{
  HWND window=nullptr,head=nullptr,sub=nullptr,list=nullptr,text=nullptr,scan=nullptr,show=nullptr,clean=nullptr,open=nullptr,card=nullptr,status=nullptr;
  std::vector<Row> rows;std::vector<size_t> job;std::vector<tempclean::Result> results; // job: the rows the running scan or clean covers; results: finished locations of a clean
- size_t done=0,tallyFiles=0,tallyInUse=0;ULONGLONG tallyBytes=0,tallyFreed=0;
+ size_t done=0;
  bool running=false,cleaning=false,closeAfter=false,loading=false;int seq=0;HANDLE thread=nullptr; // seq: a scan or clean result counts only while it matches
  bool plainScan=false; // the card text is only the scan summary, which repeats the table: the card then stays hidden
  HWND banner=nullptr;std::wstring cleaned;bool cleanSkipped=false; // cleaned: the last clean's result line, shown in the banner until the selection changes
 } app;
-std::atomic<bool> stopWork{false};std::atomic<int> workers{0};
+tempclean::Live live;std::atomic<int> workers{0}; // live: the stop and the counters of the running scan or clean
 // Seams the fixture replaces: the account being cleaned, whether this run is elevated, and how a folder is opened.
 std::wstring realAccount(){wchar_t b[257]{};DWORD n=257;return GetUserNameW(b,&n)?std::wstring(b):std::wstring(L"(unknown)");}
 std::wstring (*accountName)()=realAccount;
@@ -65,9 +66,8 @@ bool (*isAdmin)()=ui::elevated;
 // Only a directory is ever handed to the shell: a file (or anything else) on the way up is skipped, so a TEMP that names a program can never be run (and elevated) by Open folder. Empty = nothing to open.
 std::wstring folderToOpen(std::wstring p){if(p.compare(0,6,L"shell:")==0)return p;
  for(;;){const DWORD a=GetFileAttributesW(p.c_str());if(a!=INVALID_FILE_ATTRIBUTES&&(a&FILE_ATTRIBUTE_DIRECTORY)&&!(a&FILE_ATTRIBUTE_REPARSE_POINT))return p; /* a junction may point at a file, so open its parent instead */const auto cut=p.rfind(L'\\');if(cut==std::wstring::npos)return L"";if(cut<=2){if(p.size()==3)return L"";p.resize(3);continue;}p.resize(cut);}}
-bool realOpen(const std::wstring&target){const std::wstring p=folderToOpen(target);if(p.empty())return false; // shortcut: the folder could be swapped for a file between this check and ShellExecuteExW; the paths come from trusted anchors, so upgrade only if Open folder ever takes user-chosen paths
-
- SHELLEXECUTEINFOW e{sizeof(e)};e.fMask=SEE_MASK_NOASYNC;e.lpVerb=L"open";e.lpFile=p.c_str();e.nShow=SW_SHOWNORMAL;return ShellExecuteExW(&e)!=FALSE;}
+bool realOpen(const std::wstring&target){const std::wstring p=folderToOpen(target);if(p.empty())return false; // shortcut: the folder could be swapped for a file between this check and the open; the paths come from trusted anchors, so upgrade only if Open folder ever takes user-chosen paths
+ return ui::openOutside(app.window,p);}
 bool (*openFolder)(const std::wstring&)=realOpen;
 
 std::wstring separated(size_t n){wchar_t out[48]{};NUMBERFMTW f{0,1,3,const_cast<wchar_t*>(L"."),const_cast<wchar_t*>(L","),1};const std::wstring in=std::to_wstring(n);return GetNumberFormatEx(LOCALE_NAME_USER_DEFAULT,0,in.c_str(),&f,out,48)?out:in;} // 25797 -> 25,797 (the user's own separator)
@@ -92,7 +92,7 @@ std::wstring errorText(const tempclean::Scan&s){if(!s.error||s.error==ERROR_REPA
 std::wstring errorDetail(const tempclean::Scan&s){return s.error&&s.error!=ERROR_REPARSE_POINT_ENCOUNTERED?L" (Windows error "+std::to_wstring(s.error)+L")":L"";}
 std::wstring noteOf(const Row&r){std::wstring n;auto add=[&](const std::wstring&t){if(!t.empty()){if(!n.empty())n+=L"; ";n+=t;}};
  if(r.loc.id==11)add(officeNote);
- if(r.scanned){for(auto&x:r.scan.notes)add(x);add(errorText(r.scan));}else add(r.loc.note);return n;}
+ if(r.scanned){for(auto&x:r.scan.notes)add(x);if(r.scan.recent)add(separated(r.scan.recent)+L" from the last 24 hours kept");add(errorText(r.scan));}else add(r.loc.note);return n;}
 std::wstring detailOf(const Row&r){return noteOf(r)+(r.scanned?errorDetail(r.scan):std::wstring());} // the details pane adds the Windows error the row's short note leaves out
 // A row's note follows its name in the Location column (most rows have none, so a Note column was mostly empty); the label tip shows a long one in full.
 constexpr const wchar_t*noteSeparator=L"  ·  ";
@@ -111,7 +111,7 @@ void sync(){const bool idle=!app.running;const int s=selectedRow();
  const bool ready=canClean();ULONGLONG total=0;size_t files=0;for(auto i:cleanRows()){total+=app.rows[i].scan.bytes;files+=app.rows[i].scan.count;}
  auto lead=[](HWND b,bool on,bool danger){if(on)SetPropW(b,L"FixmerePrimary",(HANDLE)1);else RemovePropW(b,L"FixmerePrimary");if(on&&danger)SetPropW(b,L"FixmereDanger",(HANDLE)1);else RemovePropW(b,L"FixmereDanger");InvalidateRect(b,nullptr,FALSE);};
  lead(app.scan,!ready,false);lead(app.clean,ready,true);SetWindowTextW(app.clean,ready?(L"Clean "+sizeOf(total)).c_str():L"Clean");
- if(app.banner){SetWindowTextW(app.banner,bannerText().c_str());InvalidateRect(app.banner,nullptr,FALSE);} /* the text is for screen readers: the banner is drawn */if(app.banner&&summaryWanted()!=summaryShown)layout();}
+ if(app.banner){const auto said=bannerText();SetWindowTextW(app.banner,said.c_str());ui::named(app.banner,said.c_str()); /* ui::announce left its own name on it */InvalidateRect(app.banner,nullptr,FALSE);} /* the text is for screen readers: the banner is drawn */RECT cleanAt{};GetClientRect(app.clean,&cleanAt); /* "Clean 1.2 GB" needs more room than "Clean" */if(app.banner&&(summaryWanted()!=summaryShown||cleanAt.right<ui::d(ui::fitButton(app.clean))))layout();}
 // After a scan (and until a clean or a new run), the banner is a summary card instead of one line.
 bool summaryWanted(){return !app.running&&app.cleaned.empty()&&cleanable();}
 COLORREF groupColor(int g){if(ui::highContrast)return GetSysColor(COLOR_HIGHLIGHT);static const COLORREF c[]={RGB(27,79,124),RGB(22,122,115),RGB(201,138,18),RGB(91,75,176)};return c[std::clamp(g,0,GroupCount-1)];}
@@ -138,14 +138,16 @@ void drawSummary(HDC dc,RECT r){HBRUSH g=CreateSolidBrush(ui::highContrast?GetSy
 // The banner under the header: what is happening now, or what the last scan or clean found. Count first.
 bool nothingFound=false; // the last scan found no files at all (its empty locations were unticked)
 bool partlyRead=false; // some location of the last scan could not be read in full
+bool keptRecent=false; // the last scan left out Temp files newer than 24 hours
 int bannerTone(){if(app.running)return 0;if(!app.cleaned.empty())return app.cleanSkipped?2:1;return nothingFound&&partlyRead?2:0;} // what can be freed is information, not a warning
 std::uint32_t sessionOff=0; // locations a scan unticked because they were empty: for this window only, never saved as unticked
 std::wstring bannerText(){if(app.running)return app.cleaning?L"Cleaning the ticked locations...":L"Scanning the ticked locations...";if(!app.cleaned.empty())return app.cleaned;
+ bool unscanned=false;const auto ticked=tickedRows();for(auto i:ticked)unscanned|=!app.rows[i].scanned;
+ if(unscanned)return L"Choose Scan to check the ticked locations. Nothing is deleted until you choose Clean.";
  if(nothingFound&&partlyRead)return L"No files found. Some locations could not be checked.";
- if(nothingFound)return L"Nothing to clean. The scanned locations are empty.";
+ if(nothingFound)return keptRecent?L"Nothing to clean. Files from the last 24 hours are kept.":L"Nothing to clean. The scanned locations are empty.";
  if(cleanable()){ULONGLONG total=0;size_t files=0;for(auto i:cleanRows()){total+=app.rows[i].scan.bytes;files+=app.rows[i].scan.count;}return sizeOf(total)+(opts.preview?L" found in ":L" can be freed in ")+separated(files)+(files==1?L" file.":L" files.");}
- for(auto i:tickedRows())if(app.rows[i].scanned)return L"Nothing to clean in the ticked locations.";
- return L"Scanning the ticked locations. Nothing is deleted until you choose Clean.";}
+ return ticked.empty()?L"Tick the locations to check, then choose Scan.":L"Nothing to clean in the ticked locations.";}
 // ---- text ----
 std::wstring scanText(){size_t files=0;ULONGLONG bytes=0;std::wstring lines;
  for(auto i:app.job){const Row&r=app.rows[i];if(!r.scanned)continue;files+=r.scan.count;bytes+=r.scan.bytes;const auto n=detailOf(r);if(!n.empty())lines+=std::wstring(r.loc.name)+L": "+separated(r.scan.count)+(r.scan.count==1?L" file, ":L" files, ")+sizeOf(r.scan.bytes)+L"\r\n    "+n+L"\r\n";}
@@ -167,8 +169,8 @@ std::wstring filesText(const Row&r){if(!r.scanned)return L"Scan first, then choo
 // ---- questions ----
 // Every question is a TaskDialog; the safe choice (Cancel / Keep running) is the default and Esc.
 int ask(const wchar_t*instruction,const wchar_t*content,const std::wstring&expanded,TASKDIALOG_BUTTON yes,const wchar_t*no){return ui::ask(app.window,L"Fixmere Cleaner",instruction,content,expanded,yes,no);}
-bool confirmClose(){const wchar_t*content=app.cleaning?L"The location being cleaned finishes first, later locations do not start, and files already deleted cannot be restored. Choose Keep running to let it finish and see the result.":L"The scan stops after the current location. Nothing is deleted.";
- return ask(L"Stop Fixmere Cleaner and close?",content,L"",{kStop,L"Stop after the current location and close"},L"Keep running")==kStop;}
+bool confirmClose(){const wchar_t*content=app.cleaning?L"The clean stops after the current file (or the Recycle Bin of one drive). Files already deleted cannot be restored. Choose Keep running to let it finish and see the result.":L"The scan stops. Nothing is deleted.";
+ return ask(L"Stop Fixmere Cleaner and close?",content,L"",{kStop,L"Stop and close"},L"Keep running")==kStop;}
 // ---- work (scan and clean run on one worker; results come back as posted messages) ----
 struct Job{HWND window;WPARAM seq;bool clean;std::vector<Location> locs;std::vector<tempclean::Scan> scans;}; // a clean gets each location's own Scan (with its pinned roots), never a new one
 struct ScanMsg{size_t index;tempclean::Scan scan;};
@@ -181,9 +183,11 @@ DWORD WINAPI worker(void*p){std::unique_ptr<Job> j(static_cast<Job*>(p));std::ve
 #ifdef TEMP_CLEANER_TEST
   if(testGate)WaitForSingleObject(testGate,10000);
 #endif
-  if(stopWork)break;
-  if(j->clean){auto*m=new CleanMsg{tempclean::clean(j->locs[i],j->scans[i])};rs.push_back(m->result);if(!PostMessageW(j->window,msgClean,j->seq,reinterpret_cast<LPARAM>(m)))delete m;}
-  else{auto*m=new ScanMsg{i,tempclean::scan(j->locs[i])};if(!PostMessageW(j->window,msgScan,j->seq,reinterpret_cast<LPARAM>(m)))delete m;}}
+  if(live.stop)break;
+  if(j->clean){auto*m=new CleanMsg{tempclean::clean(j->locs[i],j->scans[i],&live)};const auto&r=m->result;
+   if(live.stop&&!r.deleted&&!r.inUse&&!r.refused&&!r.changed){delete m;break;} // stopped before its first file: this location was not cleaned
+   rs.push_back(r);if(!PostMessageW(j->window,msgClean,j->seq,reinterpret_cast<LPARAM>(m)))delete m;}
+  else{auto*m=new ScanMsg{i,tempclean::scan(j->locs[i],&live)};if(m->scan.stopped){delete m;break;}if(!PostMessageW(j->window,msgScan,j->seq,reinterpret_cast<LPARAM>(m)))delete m;}}
  if(j->clean&&!rs.empty())tempclean::logRun(j->locs,rs); // one bench-log row per Clean (also for a stopped one)
 #ifndef TEMP_CLEANER_INERT
  if(com)CoUninitialize();
@@ -191,7 +195,7 @@ DWORD WINAPI worker(void*p){std::unique_ptr<Job> j(static_cast<Job*>(p));std::ve
  PostMessageW(j->window,msgDone,j->seq,0);--workers;return 0;}
 progress_card::Card workCard(){using namespace progress_card;Card c;const size_t total=app.job.size();c.permille=total?int(app.done*1000/total):0;
  c.title=app.done<total?std::wstring(app.cleaning?L"Cleaning ":L"Scanning ")+app.rows[app.job[app.done]].loc.name:std::wstring(L"Finishing");c.detail=L"Location "+std::to_wstring(std::min(app.done+1,total))+L" of "+std::to_wstring(total);
- if(app.cleaning){c.figures.push_back({L"Freed",sizeOf(app.tallyFreed),-1});c.figures.push_back({L"In use",std::to_wstring(app.tallyInUse),-1});}else{c.figures.push_back({L"Files",std::to_wstring(app.tallyFiles),-1});c.figures.push_back({L"Size",sizeOf(app.tallyBytes),-1});}
+ if(app.cleaning){c.figures.push_back({L"Freed",sizeOf(live.bytes),-1});c.figures.push_back({L"In use",std::to_wstring(live.inUse),-1});}else{c.figures.push_back({L"Files",std::to_wstring(live.files),-1});c.figures.push_back({L"Size",sizeOf(live.bytes),-1});}
  for(size_t i=0;i<total;++i){const bool skipped=app.cleaning&&i<app.results.size()&&(app.results[i].inUse||app.results[i].refused||app.results[i].changed);Step s{app.rows[app.job[i]].loc.name,L"",i<app.done?(skipped?Warned:Done):i==app.done?Running:Queued};c.steps.push_back(s);}return c;}
 void showCard(){SetWindowTextW(app.card,progress_card::summary(workCard()).c_str());InvalidateRect(app.card,nullptr,FALSE);}
 // Windows, Browsers, Apps, Review first
@@ -199,29 +203,30 @@ void groupIcons(){grouped::icons(app.list,{{L'\uE713',RGB(0,103,192)},{L'\uE774'
 void layout();
 void startWork(bool clean){if(clean&&opts.preview)return; // second guard, where the delete starts
  const auto idx=clean?cleanRows():tickedRows();if(idx.empty()||app.running)return;
- ++app.seq;stopWork=false;nothingFound=false;app.job=idx;app.done=0;app.results.clear();app.tallyFiles=app.tallyInUse=0;app.tallyBytes=app.tallyFreed=0;app.cleaning=clean;app.running=true;if(!clean)app.cleaned.clear(); /* a new scan replaces the last clean result in the banner */
+ ++app.seq;live.stop=false;live.files=live.inUse=0;live.bytes=0;nothingFound=false;app.job=idx;app.done=0;app.results.clear();app.cleaning=clean;app.running=true;stay_awake::set(true);if(!clean)app.cleaned.clear(); /* a new scan replaces the last clean result in the banner */
  auto*j=new Job{app.window,WPARAM(app.seq),clean,{},{}};for(auto i:idx){j->locs.push_back(app.rows[i].loc);if(clean)j->scans.push_back(app.rows[i].scan);else{app.rows[i].scanned=false;app.rows[i].scan=tempclean::Scan{};fillRow(i);}}
  ShowWindow(app.card,SW_SHOWNA);showCard();layout();setStatus(clean?L"Cleaning. Please wait.":opts.preview?L"Scanning.":L"Scanning. Nothing is deleted.");sync();
  ++workers;app.thread=CreateThread(nullptr,0,worker,j,0,nullptr);
- if(!app.thread){--workers;delete j;app.running=false;ShowWindow(app.card,SW_HIDE);layout();setStatus(L"Fixmere Cleaner could not start the work. Try again.");sync();}}
-void askClean(){if(!canClean())return;const auto idx=cleanRows();std::wstring names,detail;ULONGLONG bytes=0;bool bin=false,office=false;
- for(auto i:idx){const Row&r=app.rows[i];names+=(names.empty()?L"":L", ")+std::wstring(r.loc.name);bytes+=r.scan.bytes;bin=bin||r.loc.recycleBin;office=office||r.loc.id==11;detail+=std::wstring(r.loc.name)+L": "+std::to_wstring(r.scan.count)+L" "+(r.scan.count==1?L"item, ":L"items, ")+sizeOf(r.scan.bytes)+L"\r\n";}
+ if(!app.thread){--workers;delete j;app.running=false;stay_awake::set(false);ShowWindow(app.card,SW_HIDE);layout();setStatus(L"Fixmere Cleaner could not start the work. Try again.");sync();return;}
+ SetTimer(app.window,1,250,nullptr);} // the card follows the counters inside a location
+void askClean(){if(!canClean())return;const auto idx=cleanRows();std::wstring names,detail;ULONGLONG bytes=0;bool bin=false,office=false,temp=false;
+ for(auto i:idx){const Row&r=app.rows[i];names+=(names.empty()?L"":L", ")+std::wstring(r.loc.name);bytes+=r.scan.bytes;bin=bin||r.loc.recycleBin;office=office||r.loc.id==11;temp=temp||tempclean::keepsRecent(r.loc.id);detail+=std::wstring(r.loc.name)+L": "+std::to_wstring(r.scan.count)+L" "+(r.scan.count==1?L"item, ":L"items, ")+sizeOf(r.scan.bytes)+L"\r\n";}
  const std::wstring head=L"Clean "+std::to_wstring(idx.size())+(idx.size()==1?L" location?":L" locations?");
- const std::wstring content=names+L"\n\nAbout "+sizeOf(bytes)+L" will be deleted.\n\nFiles are deleted straight away, not moved to the Recycle Bin, and cannot be restored."+(bin?L" The Recycle Bin on each scanned drive is emptied completely, including anything recycled after the scan, and cannot be brought back.":L"")+L" Files that are in use are skipped."+(office?L"\n\nOffice file cache may hold files waiting to upload.":L"");
+ const std::wstring content=names+L"\n\nAbout "+sizeOf(bytes)+L" will be deleted.\n\nFiles are deleted straight away, not moved to the Recycle Bin, and cannot be restored."+(bin?L" The Recycle Bin on each scanned drive is emptied completely, including anything recycled after the scan, and cannot be brought back.":L"")+L" Files that are in use are skipped."+(temp?L" In the Temp folders, files from the last 24 hours are kept.":L"")+(office?L"\n\nOffice file cache may hold files waiting to upload.":L"");
  if(ask(head.c_str(),content.c_str(),detail,{kClean,L"Clean"},L"Cancel")==kClean)startWork(true);}
 void showText(const std::wstring& t,bool plainScan=false){SetWindowTextW(app.text,t.c_str());app.plainScan=plainScan;}
 bool scanHasNotes(){for(auto i:app.job)if(app.rows[i].scanned&&!detailOf(app.rows[i]).empty())return true;return false;}
-void finishWork(bool current){if(app.thread){WaitForSingleObject(app.thread,5000);CloseHandle(app.thread);app.thread=nullptr;}app.running=false;ShowWindow(app.card,SW_HIDE);
+void finishWork(bool current){if(app.thread){WaitForSingleObject(app.thread,5000);CloseHandle(app.thread);app.thread=nullptr;}KillTimer(app.window,1);app.running=false;stay_awake::set(false);ShowWindow(app.card,SW_HIDE);
  if(!current){showText(L"The selection changed. Choose Scan to check the ticked locations.");setStatus(L"");}
  else if(app.cleaning){const auto done=cleanText();showText(done);app.cleaned=done.substr(0,done.find_first_of(L"\r\n"));size_t skipped=0;for(auto&r:app.results)skipped+=r.inUse+r.refused+r.changed;app.cleanSkipped=skipped>0;if(skipped)app.cleaned+=L" "+std::to_wstring(skipped)+L" skipped: in use, changed or could not be removed.";for(auto&r:app.results)for(size_t i=0;i<app.rows.size();++i)if(app.rows[i].loc.id==r.location){app.rows[i].scanned=false;app.rows[i].scan=tempclean::Scan{};fillRow(i);} // the old scan is spent
   setStatus(L"Done. Scan again to see what is left.");progress_card::flashIfAway(app.window);}
  else{ // a location the scan read in full and found empty is unticked, so the list shows what Clean would act on
-  size_t found=0;partlyRead=false;app.loading=true;for(auto i:app.job){auto&r=app.rows[i];if(!r.scanned)continue;found+=r.scan.count;
+  size_t found=0;partlyRead=keptRecent=false;app.loading=true;for(auto i:app.job){auto&r=app.rows[i];if(!r.scanned)continue;found+=r.scan.count;keptRecent|=r.scan.recent>0;
    const bool readInFull=!r.scan.error&&r.scan.notes.empty()&&r.loc.note.empty();partlyRead|=!readInFull;
    if(!r.scan.count&&readInFull&&ListView_GetCheckState(app.list,int(i))){ListView_SetCheckState(app.list,int(i),FALSE);sessionOff|=tempclean::locationBit(r.loc.id);}}
   app.loading=false;nothingFound=!found;refreshGroups();
-  showText(scanText(),!scanHasNotes());setStatus(canClean()?L"Scan finished. Choose Clean to delete.":opts.preview?L"":L"Scan finished.");progress_card::flashIfAway(app.window);}
- layout();sync();}
+  showText(scanText(),!scanHasNotes());setStatus(canClean()?L"Scan finished.":opts.preview?L"":L"Scan finished.");progress_card::flashIfAway(app.window);}
+ layout();sync();if(current)ui::announce(app.banner,bannerText().c_str());ui::refocus(app.clean);} // everything was disabled during a clean, so the focus was nowhere
 // Ticking or unticking: the scans stay, but Clean needs every ticked location scanned. A scan still running no longer applies (its late results are dropped by seq).
 // Fixmere Cleaner remembers which locations are ticked (0.9.2; Preferences no longer lists them). Another program saving in
 // between reloads the saved values first, so nothing else in the preferences is overwritten.
@@ -244,12 +249,12 @@ static void rememberTicks(){if(opts.preview||!choiceLoaded)return;{std::lock_gua
  tickWake.notify_one();}
 static void finishTicks(){if(!tickWriter.joinable())return;{std::lock_guard<std::mutex> g(tickLock);tickStop=true;}tickWake.notify_one();tickWriter.join();}
 #endif
-void selectionChanged(){if(app.loading||(app.running&&app.cleaning))return;app.cleaned.clear();nothingFound=false;if(app.running){++app.seq;stopWork=true;}refreshGroups();sync();if(!app.running)setStatus(canClean()?L"Ready. Choose Clean to delete the scanned files.":L"Choose Scan to check the ticked locations.");}
+void selectionChanged(){if(app.loading||(app.running&&app.cleaning))return;app.cleaned.clear();nothingFound=false;if(app.running){++app.seq;live.stop=true;}refreshGroups();sync();if(!app.running)setStatus(canClean()?L"Ready. Choose Clean to delete the scanned files.":L"Choose Scan to check the ticked locations.");}
 
 void layout(){if(!app.status)return;RECT r{};GetClientRect(app.window,&r);const int W=MulDiv(r.right,96,int(ui::dpi)),H=MulDiv(r.bottom,96,int(ui::dpi));ui::clearCards(app.window);
  ui::place(ui::brandControl,24,16,40,40);ui::place(app.head,80,12,W-104,34);ui::place(app.sub,80,48,W-104,23);
  const bool roomy=H>=480; // the banner only where it does not push the actions off a small screen; the status line says the same
- summaryShown=summaryWanted();const int bannerH=summaryShown?80:44;ShowWindow(app.banner,roomy?SW_SHOWNA:SW_HIDE);ui::place(app.banner,24,84,W-48,bannerH);
+ summaryShown=summaryWanted();const int bannerH=summaryShown||std::any_of(app.rows.begin(),app.rows.end(),[](const auto&r){return r.scanned;})?80:44; /* once scanned the height stays: ticking a box must not move the rows under the mouse */ShowWindow(app.banner,roomy?SW_SHOWNA:SW_HIDE);ui::place(app.banner,24,84,W-48,bannerH);
  const bool result=app.running||(GetWindowTextLengthW(app.text)>0&&!app.plainScan); // before the first scan the list takes the whole height: the banner already says what to do
  // While work runs the area under the list holds the progress card, as tall as the card needs; otherwise the result text.
  const int resultH=app.running?std::max(88,progress_card::height(workCard(),W-72)+24):88;
@@ -296,16 +301,17 @@ LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   else if(id==idOpen){const int s=selectedRow();if(!app.running&&s>=0){const auto t=openTarget(app.rows[size_t(s)]);if(!t.empty())openFolder(t);}}
   return 0;}
  case msgScan:{std::unique_ptr<ScanMsg> m(reinterpret_cast<ScanMsg*>(lp));
-  if(wp==WPARAM(app.seq)&&app.running&&!app.cleaning&&m->index<app.job.size()){const size_t i=app.job[m->index];auto&r=app.rows[i];r.scan=std::move(m->scan);r.scanned=true;fillRow(i);++app.done;app.tallyFiles+=r.scan.count;app.tallyBytes+=r.scan.bytes;showCard();}return 0;} // a stale result (selection changed, rescan started) is dropped
+  if(wp==WPARAM(app.seq)&&app.running&&!app.cleaning&&m->index<app.job.size()){const size_t i=app.job[m->index];auto&r=app.rows[i];r.scan=std::move(m->scan);r.scanned=true;fillRow(i);++app.done;showCard();}return 0;} // a stale result (selection changed, rescan started) is dropped
  case msgClean:{std::unique_ptr<CleanMsg> m(reinterpret_cast<CleanMsg*>(lp));
-  if(wp==WPARAM(app.seq)&&app.running&&app.cleaning){app.results.push_back(m->result);++app.done;app.tallyFreed+=m->result.freed;app.tallyInUse+=m->result.inUse;showCard();}return 0;}
+  if(wp==WPARAM(app.seq)&&app.running&&app.cleaning){app.results.push_back(m->result);++app.done;showCard();}return 0;}
+ case WM_TIMER:if(wp==1&&app.running)showCard();return 0;
  case msgDone:finishWork(wp==WPARAM(app.seq)&&!app.closeAfter);if(app.closeAfter)DestroyWindow(w);return 0;
  case WM_CLOSE:
   if(app.running){if(app.closeAfter||!confirmClose())return 0; /* already stopping, or Keep running */if(!app.running){DestroyWindow(w);return 0;} /* it finished while asking */
-   app.closeAfter=true;stopWork=true;EnableWindow(app.list,FALSE);setStatus(L"Stopping after the current location, then closing.");return 0;}
+   app.closeAfter=true;live.stop=true;EnableWindow(app.list,FALSE);setStatus(L"Stopping, then closing.");return 0;}
   DestroyWindow(w);return 0;
  case WM_DESTROY:
-  stopWork=true;while(workers>0)Sleep(5); // the worker only touches its own copies; wait so the fixture's fake never changes under it
+  live.stop=true;while(workers>0)Sleep(5); // the worker only touches its own copies; wait so the fixture's fake never changes under it
   finishTicks(); // the last tick is saved before the program ends (the window is already gone)
   ui::cleanup();
 #ifndef TEMP_CLEANER_TEST
@@ -337,6 +343,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){int argc=0;aut
 #endif
 #ifdef TEMP_CLEANER_TEST
 #include <cstdio>
+#pragma comment(lib,"oleacc.lib")
 // Hidden-window fixture over the in-memory fake core (TEMP_CLEANER_INERT): no dialog is shown and no real file, folder, link or Recycle Bin is touched.
 namespace tc=tempclean;
 static int failures=0,logCalls=0;
@@ -435,6 +442,7 @@ static void gatesAndCancel(){fresh();HWND w=open();
  CHECK(tc::fake::changes()==0&&tc::fake::nodes().size()==nodes&&!app.running&&logCalls==0); // Cancel deletes nothing
  tick(3,false);CHECK(IsWindowEnabled(app.clean)&&app.rows[rowOfId(3)].scanned); // unticking keeps the scan and Clean stays available
  tick(11,true);CHECK(!IsWindowEnabled(app.clean)&&app.rows[0].scanned&&cellOf(0,1)==L"3"); // a new tick keeps the old scans but must be scanned first
+ CHECK(has(bannerText(),L"Choose Scan")&&!has(bannerText(),L"Nothing to clean")&&textOf(app.banner)==bannerText()); // and the banner says so
  scanNow();CHECK(GetPropW(app.clean,L"FixmerePrimary")&&GetPropW(app.clean,L"FixmereDanger")&&!GetPropW(app.scan,L"FixmerePrimary")&&has(textOf(app.clean),L"Clean ")&&bannerTone()==0&&has(bannerText(),L"can be freed")); // after a scan the red Clean leads and carries the size
  {LVITEMW gi{};gi.mask=LVIF_GROUPID;gi.iItem=rowOfId(8);CHECK(ListView_GetGroupCount(app.list)==GroupCount&&ListView_GetItem(app.list,&gi)&&gi.iGroupId==ReviewGroup&&groupOf(3)==BrowserGroup);}
  CHECK(IsWindowEnabled(app.clean)&&app.rows[rowOfId(11)].scanned&&cellOf(rowOfId(11),1)==L"1"&&app.rows[rowOfId(11)].loc.defaultOn==false);
@@ -456,7 +464,7 @@ static void cleanUsesItsOwnScan(){fresh();HWND w=open();tick(8,true);scanNow();
 
 static void closeDuringClean(){fresh();HWND w=open();scanNow();testGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);answer=kClean;click(idClean);CHECK(app.running);
  answer=IDCANCEL;int q=questions;SendMessageW(w,WM_CLOSE,0,0);
- CHECK(questions==q+1&&IsWindow(w)&&app.running&&lastDefault==IDCANCEL&&lastYes==L"Stop after the current location and close"&&lastNo==L"Keep running");
+ CHECK(questions==q+1&&IsWindow(w)&&app.running&&lastDefault==IDCANCEL&&lastYes==L"Stop and close"&&lastNo==L"Keep running");
  answer=kStop;SendMessageW(w,WM_CLOSE,0,0);SendMessageW(w,WM_CLOSE,0,0);CHECK(questions==q+2&&IsWindow(w)); // asked once for the stop; a second Close while stopping does not ask again
  SetEvent(testGate);CHECK(until([w]{return !IsWindow(w);})&&tc::fake::changes()==0&&logCalls==0&&questions==q+2); // stopped before the first location started: nothing deleted, nothing logged
  CloseHandle(testGate);testGate=nullptr;
@@ -487,7 +495,7 @@ static void staleScanResultsAreDropped(){fresh();HWND w=open();testGate=CreateEv
  PostMessageW(w,msgScan,WPARAM(first),reinterpret_cast<LPARAM>(new ScanMsg{0,s}));SetEvent(testGate);CHECK(until([]{return workers==0;}));pump();
  CHECK(!app.running&&app.rows[0].scan.count==3&&app.rows[0].scanned);
  CHECK(app.done==app.job.size()); // the stale result was not counted as a finished location
- { size_t real=0;for(auto i:app.job)real+=app.rows[i].scan.count;CHECK(app.tallyFiles==real);} // nor added to the tally
+ { size_t real=0;for(auto i:app.job)real+=app.rows[i].scan.count;CHECK(live.files==real);} // nor added to the tally
  closeNow(w);CloseHandle(testGate);testGate=nullptr;}
 
 static void bannerTellsTheWholeResult(){fresh();HWND w=open();scanNow();CHECK(textOf(app.banner)==bannerText()); // screen readers get the banner
@@ -495,6 +503,8 @@ static void bannerTellsTheWholeResult(){fresh();HWND w=open();scanNow();CHECK(te
  CHECK(has(bannerText(),L"1 skipped")&&bannerTone()==2&&textOf(app.banner)==bannerText()); // busy.tmp was in use: not a clean success
  for(auto i:app.job){auto& r=app.rows[i];r.scanned=true;r.scan=tempclean::Scan{};}app.cleaned.clear();app.cleaning=false;
  finishWork(true);CHECK(has(bannerText(),L"scanned locations are empty"));
+ for(auto i:app.job){auto& r=app.rows[i];r.scanned=true;r.scan=tempclean::Scan{};}app.rows[0].scan.recent=2;
+ finishWork(true);CHECK(has(bannerText(),L"last 24 hours are kept")&&bannerTone()==0&&has(noteOf(app.rows[0]),L"2 from the last 24 hours kept"));
  for(auto i:app.job){auto& r=app.rows[i];r.scanned=true;r.scan=tempclean::Scan{};}app.rows[1].scan.error=ERROR_ACCESS_DENIED;
  finishWork(true);CHECK(!has(bannerText(),L"empty")&&has(bannerText(),L"could not be checked")&&bannerTone()==2);
  closeNow(w);}
@@ -517,7 +527,8 @@ static void showFilesCapsAt500(){fresh();dirs({LA+L"\\Temp\\big"});const std::ws
  const auto t=textOf(app.text);size_t shown=0;for(size_t at=0;(at=t.find(L".tmp  (",at))!=std::wstring::npos;++at)++shown;
  CHECK(shown==500);CHECK(has(t,L"... and 103 more"));CHECK(has(t,L"User Temp")&&tc::fake::changes()==0); // 603 files: 500 listed, then "... and 103 more"
  select(8);click(idShow);CHECK(has(textOf(app.text),L"C:\\")&&has(textOf(app.text),L"1234567 items")&&!has(textOf(app.text),L"more")); // Recycle Bin: one line per drive
- select(11);click(idShow);CHECK(has(textOf(app.text),L"Scan first"));closeNow(w);}
+ select(11);click(idShow);CHECK(has(textOf(app.text),L"Scan first"));
+ for(auto&r:app.rows)tick(r.loc.id,false);CHECK(has(bannerText(),L"Tick the locations")&&!has(bannerText(),L"Scanning"));closeNow(w);}
 
 // A scan that reads a location in full and finds it empty unticks it for this window; the saved choice keeps it, and ticking it again makes it the technician's own.
 static void emptyLocationsUntick(){fresh();tc::fake::nodes().erase(L"C:\\Windows\\Temp\\w.tmp");HWND w=open();
@@ -539,9 +550,33 @@ static void openFolderIsSafe(){fresh();HWND w=open();
  CHECK(folderToOpen(exe)==dir&&folderToOpen(plain)==dir&&folderToOpen(dir)==dir&&folderToOpen(dir+L"\\no\\such\\folder")==dir&&folderToOpen(exe+L"\\child")==dir);
  CHECK(folderToOpen(L"shell:RecycleBinFolder")==L"shell:RecycleBinFolder"&&folderToOpen(L"Z:\\no\\such\\drive\\folder").empty());
  DeleteFileW(exe.c_str());DeleteFileW(plain.c_str());RemoveDirectoryW(dir.c_str());CHECK(GetFileAttributesW(dir.c_str())==INVALID_FILE_ATTRIBUTES);
+ {const auto real=ui::shellRun;static std::wstring file,params;ui::shellRun=[](SHELLEXECUTEINFOW&s){file=s.lpFile?s.lpFile:L"";params=s.lpParameters?s.lpParameters:L"";return true;};
+  const bool admin=ui::elevated();CHECK(realOpen(L"shell:RecycleBinFolder")&&(admin?file==ui::explorerPath()&&params==L"\"shell:RecycleBinFolder\"":file==L"shell:RecycleBinFolder"));
+  file.clear();CHECK(!realOpen(L"Z:\\no\\such\\drive\\folder")&&file.empty());ui::shellRun=real;} // as administrator only Explorer is started
  closeNow(w);}
 
+// The keyboard keeps working: something has the focus while a scan runs, after it and after a clean (which disables everything), and the result is announced once.
+static int heard=0;static void CALLBACK onLive(HWINEVENTHOOK,DWORD,HWND h,LONG,LONG,DWORD,DWORD){if(h==app.banner)++heard;}
+static std::wstring spoken(HWND h){IAccessible*a=nullptr;VARIANT self{};self.vt=VT_I4;BSTR s=nullptr;if(FAILED(AccessibleObjectFromWindow(h,DWORD(OBJID_CLIENT),IID_IAccessible,reinterpret_cast<void**>(&a))))return {};a->get_accName(self,&s);a->Release();std::wstring out=s?s:L"";SysFreeString(s);return out;}
+static void keyboardAndScreenReader(){fresh();HWND w=open();SetWindowPos(w,nullptr,-20000,0,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);SetActiveWindow(w);SetFocus(app.scan);CHECK(GetFocus()==app.scan);
+ const auto hook=SetWinEventHook(0x8019,0x8019,nullptr,onLive,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);
+ testGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);click(idScan);pump();CHECK(app.running&&GetFocus()==app.list);CHECK(spoken(app.banner)==bannerText());
+ heard=0;SetEvent(testGate);CHECK(until([]{return !app.running;}));CHECK(GetFocus()==app.list);CHECK(until([]{return heard>0;}));CHECK(heard==1&&spoken(app.banner)==bannerText()&&has(spoken(app.banner),L"can be freed"));
+ for(HWND from:{app.clean,app.list}){if(!IsWindowEnabled(app.clean))scanNow();SetFocus(from);ResetEvent(testGate);answer=kClean;heard=0;click(idClean);pump();CHECK(app.running&&app.cleaning&&!IsWindowEnabled(app.list));
+  SetEvent(testGate);CHECK(until([]{return !app.running;}));CHECK(GetFocus()&&IsWindowEnabled(GetFocus())&&GetFocus()!=w);CHECK(until([]{return heard>0;})&&has(spoken(app.banner),L"Deleted"));tc::fake::addFile(LA+L"\\Temp\\more.tmp",10);}
+ UnhookWinEvent(hook);closeNow(w);CloseHandle(testGate);testGate=nullptr;}
+// Inside one location the card counts up, and a stop does not wait for the rest of it.
+static void movesAndStopsInsideALocation(){fresh();for(int i=0;i<200;++i)tc::fake::addFile(LA+L"\\Temp\\n"+std::to_wstring(i)+L".tmp",10);HWND w=open();
+ const HANDLE go=CreateEventW(nullptr,TRUE,FALSE,nullptr);static int files;files=0;tc::fake::onFile()=[go]{if(++files==6)WaitForSingleObject(go,10000);};
+ click(idScan);CHECK(until([]{return has(textOf(app.card),L"5");})&&app.done==0&&live.files==5);
+ tick(3,false);SetEvent(go);CHECK(until([]{return workers==0;}));pump();CHECK(files<=7&&!app.running&&!app.rows[0].scanned&&cellOf(0,1).empty()&&app.done==0); // the location that was stopped does not count as scanned
+ tc::fake::onFile()=nullptr;scanNow();CHECK(app.rows[0].scan.count==203&&live.files>=203);
+ ResetEvent(go);files=0;tc::fake::onFile()=[go]{if(++files==6)WaitForSingleObject(go,10000);};answer=kClean;click(idClean);CHECK(until([]{return files==6;}));
+ answer=kStop;SendMessageW(w,WM_CLOSE,0,0);SetEvent(go);CHECK(until([w]{return !IsWindow(w);}));CHECK(files==6&&logCalls==1&&has(lastLogRow,L"User Temp")&&!has(lastLogRow,L"Windows Temp")&&tc::fake::nodes().count(L"C:\\Windows\\Temp\\w.tmp"));
+ const int gone=tc::fake::changes();size_t left=0;for(auto&n:tc::fake::nodes())left+=n.first.rfind(LA+L"\\Temp\\n",0)==0;CHECK(gone>0&&gone<=6&&left>=194);
+ CloseHandle(go);}
+
 int main(){ui::awareness();INITCOMMONCONTROLSEX icc{sizeof(icc),ICC_LISTVIEW_CLASSES|ICC_PROGRESS_CLASS|ICC_STANDARD_CLASSES};InitCommonControlsEx(&icc);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
- tabOrderAndLayout();defaultsAndNotes();savedCleanerDefaults();gatesAndCancel();cleanUsesItsOwnScan();closeDuringClean();previewNeverCleans();staleScanResultsAreDropped();bannerTellsTheWholeResult();adminRightsAndRedirectNotes();showFilesCapsAt500();emptyLocationsUntick();openFolderIsSafe();
+ tabOrderAndLayout();defaultsAndNotes();savedCleanerDefaults();gatesAndCancel();cleanUsesItsOwnScan();closeDuringClean();previewNeverCleans();staleScanResultsAreDropped();bannerTellsTheWholeResult();adminRightsAndRedirectNotes();showFilesCapsAt500();emptyLocationsUntick();openFolderIsSafe();keyboardAndScreenReader();movesAndStopsInsideALocation();
  ui::cleanup();std::printf(failures?"FAIL: %d temp_cleaner ui checks failed\n":"PASS: temp_cleaner ui lifecycle (hidden window, fake core)\n",failures);return failures?1:0;}
 #endif

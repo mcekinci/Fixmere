@@ -86,6 +86,7 @@ static void startCatalog(HWND w,const std::set<std::string>& only={},const Devic
   run->lookup=device!=nullptr;
   run->choosePlace=choosePlace;
   run->worker=std::thread([run,root,arch,ids,only,where]{
+   stay_awake::Scope awake;
    try{
     const auto entries=network_catalog::loadInventory(root);
     if(entries.empty())throw std::runtime_error("The verified Catalog inventory is unavailable.");
@@ -168,7 +169,7 @@ static void searchCatalog(HWND w){
      L"3. Wait for Windows to connect, then choose Check connection.";
   if(ui::ask(w,L"Fixmere Network",L"Get online with your phone",instructions,L"",{IDYES,L"Check connection"},L"Cancel")!=IDYES)return;
   if(!network_catalog::online()){
-   tell(w,TD_INFORMATION_ICON,L"Windows is still offline",L"Check the USB cable and the phone's connection. Try Find a driver online again.");
+   tell(w,TD_INFORMATION_ICON,L"Windows is still offline",L"Check the USB cable and the phone's connection. Try Find online again.");
    return;
   }
  }
@@ -192,7 +193,7 @@ static std::set<std::string> pickPackages(HWND w,const std::vector<network_catal
  dialog.dwCommonButtons=TDCBF_CANCEL_BUTTON;dialog.nDefaultButton=IDCANCEL;
  dialog.pszWindowTitle=L"Fixmere Network";dialog.pszMainInstruction=entries.size()>1?L"Choose drivers to download":L"Choose a driver to download";
  dialog.pszContent=forPack?L"Tick what you want in the offline driver pack. Drivers already on the drive are not downloaded again.":
-  L"After the download, choose Install selected driver to review and confirm installation.";
+  L"After the download, choose Install driver to review and confirm installation.";
  dialog.cButtons=static_cast<UINT>(buttons.size());dialog.pButtons=buttons.data();
  std::vector<int> picked;
  if(entries.size()>1){
@@ -254,6 +255,7 @@ static void pollCatalog(HWND w){
  if(showDownload){
   SetWindowTextW(cancelButton,L"Dismiss");EnableWindow(cancelButton,TRUE);
   if(showPack)renderPack();
+  ui::announce(catalogProgress);
  }
  refreshCommands();showSelection();
  if(result->choosePlace){

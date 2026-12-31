@@ -124,6 +124,7 @@ struct HiveCopy {
    if((d.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))!=FILE_ATTRIBUTE_DIRECTORY||wcslen(d.cFileName)!=51||age(d.ftCreationTime)<3600)continue;
    GUID id{};if(FAILED(IIDFromString(std::wstring(d.cFileName+13).c_str(),&id)))continue;
    const auto folder=root+d.cFileName;
+   privilege(L"SeBackupPrivilege");privilege(L"SeRestorePrivilege");RegUnLoadKeyW(HKEY_LOCAL_MACHINE,d.cFileName); // still loaded after a crash; refused while another tool has it open
    {FileHandle hive{CreateFileW((folder+L"\\Hive").c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
     if(hive.handle==INVALID_HANDLE_VALUE&&GetLastError()!=ERROR_FILE_NOT_FOUND)continue;}
    emptyFolder(folder);
@@ -280,12 +281,13 @@ inline Check crashDumps(const std::wstring&windows){WIN32_FIND_DATAW d{};int cou
 inline Check repairFiles(const std::wstring&windows){const bool templ=fileSize(windows+L"\\System32\\config\\BCD-Template")>0,efi=fileSize(windows+L"\\Boot\\EFI\\bootmgfw.efi")>0,bios=fileSize(windows+L"\\Boot\\PCAT\\bootmgr")>0;
  return templ&&(efi||bios)?Check{L"Boot repair files",L"This Windows has what boot repair needs (BCD template, "+std::wstring(efi?L"UEFI":L"")+(efi&&bios?L" and ":L"")+(bios?L"BIOS":L"")+L" boot manager).",Good}:Check{L"Boot repair files",L"The BCD template or boot manager files are missing, so boot files cannot be rebuilt from this Windows.",Warn};}
 // ---------- boot configuration (bcdedit /enum all /v on a copy of each store) ----------
+// The first line of every entry is its identifier. Only that name is translated ("Bezeichner" on German Windows), so it is read by place.
 struct BcdEntry {std::wstring type,id,description,device,osdevice,path,defaultId,systemroot;};
 inline std::wstring trim(std::wstring s){while(!s.empty()&&iswspace(s.back()))s.pop_back();size_t a=0;while(a<s.size()&&iswspace(s[a]))++a;return s.substr(a);}
 inline std::vector<BcdEntry> parseBcd(const std::wstring&output){std::vector<BcdEntry> list;std::vector<std::wstring> lines;for(size_t at=0;at<=output.size();){auto end=output.find(L'\n',at);if(end==std::wstring::npos)end=output.size();auto line=output.substr(at,end-at);if(!line.empty()&&line.back()==L'\r')line.pop_back();lines.push_back(line);at=end+1;}
  for(size_t i=0;i<lines.size();++i){if(i+1<lines.size()&&lines[i+1].rfind(L"---",0)==0&&!trim(lines[i]).empty()){list.push_back({trim(lines[i])});++i;continue;}if(list.empty()||lines[i].empty()||iswspace(lines[i][0]))continue;
   auto space=lines[i].find(L' ');if(space==std::wstring::npos)continue;auto key=lower(lines[i].substr(0,space));auto value=trim(lines[i].substr(space));auto&e=list.back();
-  if(key==L"identifier")e.id=lower(value);else if(key==L"description")e.description=value;else if(key==L"device")e.device=lower(value);else if(key==L"osdevice")e.osdevice=lower(value);else if(key==L"path")e.path=lower(value);else if(key==L"default")e.defaultId=lower(value);else if(key==L"systemroot")e.systemroot=lower(value);}
+  if(e.id.empty())e.id=lower(value);else if(key==L"description")e.description=value;else if(key==L"device")e.device=lower(value);else if(key==L"osdevice")e.osdevice=lower(value);else if(key==L"path")e.path=lower(value);else if(key==L"default")e.defaultId=lower(value);else if(key==L"systemroot")e.systemroot=lower(value);}
  return list;}
 enum class BcdLocation { SameDisk, OtherDisk, Unknown };
 inline BcdLocation bcdLocation(const RecoveryLayoutDiskIdentity& target,const RecoveryLayoutDiskIdentity& store){

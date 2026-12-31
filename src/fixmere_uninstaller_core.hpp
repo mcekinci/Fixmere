@@ -50,6 +50,7 @@ struct Match {
     Candidate item;
     std::wstring reason;
     bool checked = false;
+    bool suggested = false; // ticked by the scan itself, not by the technician
 };
 
 inline std::wstring trim(const std::wstring& input) {
@@ -401,6 +402,13 @@ inline std::wstring storePackage(const Program& program) {
     return key.substr(6, underscore == std::wstring::npos ? std::wstring::npos : underscore - 6);
 }
 
+// Whole word only: "Trial" but not "Industrial".
+inline bool hasWord(const std::wstring& text, const std::wstring& word) {
+    for (size_t at = 0; (at = text.find(word, at)) != std::wstring::npos; ++at)
+        if ((!at || !std::iswalpha(text[at - 1])) && (at + word.size() == text.size() || !std::iswalpha(text[at + word.size()]))) return true;
+    return false;
+}
+
 inline Signals signalsFor(const Program& program, const Facts& facts, const std::vector<Program>& inventory) {
     Signals s;
     s.broken = program.uninstallerMissing;
@@ -487,7 +495,7 @@ inline Verdict judge(const Program& program, const Signals& s) {
     // started from Start or Explorer, so for software the owner installed only a real last-opened date counts.
     const auto folded = lower(program.name + L" " + program.version);
     if (s.extraLanguage) v.reason = L"Extra Office language the Windows display language does not use";
-    else if (folded.find(L"trial") != std::wstring::npos) v.reason = L"Trial version";
+    else if (hasWord(folded, L"trial")) v.reason = L"Trial version";
     else if (s.openedDaysAgo == -1 && s.cameWithPc) v.reason = L"Came with the PC, no recorded launches";
     else if (s.openedDaysAgo >= 365) v.reason = L"Not opened for over a year";
     if (!v.reason.empty()) v.level = Level::Look;

@@ -91,22 +91,22 @@ rc /nologo /I resources %FIXMERE_IDENTITY_RC% /D FIXMERE_FILES_STARTER /D FIXMER
 if errorlevel 1 exit /b 1
 rc /nologo /I resources %FIXMERE_IDENTITY_RC% /D FIXMERE_PE_STARTER /D FIXMERE_APP_ICON=\"icons/winpe.ico\" /fo build\FastPacked\pe.res resources\root.rc
 if errorlevel 1 exit /b 1
-cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\bootstrap.obj" /Fe"build\FastPacked\Fixmere.exe" src\fast_bootstrap.cpp build\FastPacked\root.res build\FastPacked\payload.res /link /subsystem:windows /manifest:no /dynamicbase /nxcompat
+cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\bootstrap.obj" /Fe"build\FastPacked\Fixmere.exe" src\fast_bootstrap.cpp build\FastPacked\root.res build\FastPacked\payload.res /link /dependentloadflag:0x800 /subsystem:windows /manifest:no /dynamicbase /nxcompat
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_TEST %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\extract-test.obj" /Fe"build\FastPacked\extract-test.exe" src\fast_bootstrap.cpp build\FastPacked\payload.res /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 exit /b 1
-cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /DFAST_FILES %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\files.obj" /Fe"build\FastPacked\File Manager.exe" src\fast_bootstrap.cpp build\FastPacked\files.res build\FastPacked\files-payload.res /link /subsystem:windows /manifest:no
+cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /DFAST_FILES %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\files.obj" /Fe"build\FastPacked\File Manager.exe" src\fast_bootstrap.cpp build\FastPacked\files.res build\FastPacked\files-payload.res /link /dependentloadflag:0x800 /subsystem:windows /manifest:no
 if errorlevel 1 exit /b 1
 rc /nologo /I resources %FIXMERE_IDENTITY_RC% /D FIXMERE_APP_ICON=\"icons/files.ico\" /fo build\FastPacked\companion.res resources\root.rc
 if errorlevel 1 exit /b 1
-link /nologo build\FastPacked\files.obj build\FastPacked\companion.res build\FastPacked\files-payload.res /subsystem:windows /manifest:no /out:"build\FastPacked\Suite Files.exe"
+link /nologo /dependentloadflag:0x800 build\FastPacked\files.obj build\FastPacked\companion.res build\FastPacked\files-payload.res /subsystem:windows /manifest:no /out:"build\FastPacked\Suite Files.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_TEST /DFAST_FILES %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\files-test.obj" /Fe"build\FastPacked\files-extract-test.exe" src\fast_bootstrap.cpp build\FastPacked\files-payload.res /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 exit /b 1
 :build-pe
 call tools\vcvars.cmd amd64 >nul
 if errorlevel 1 exit /b 1
-cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_EXTERNAL_PAYLOAD %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\pe.obj" /Fe"build\FastPacked\Fixmere-PE-x64.exe" src\fast_bootstrap.cpp build\FastPacked\pe.res /link /subsystem:windows /manifest:no /dynamicbase /nxcompat
+cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_EXTERNAL_PAYLOAD %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\pe.obj" /Fe"build\FastPacked\Fixmere-PE-x64.exe" src\fast_bootstrap.cpp build\FastPacked\pe.res /link /dependentloadflag:0x800 /subsystem:windows /manifest:no /dynamicbase /nxcompat
 if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 /wd4191 /DCOMPACT_EXTERNAL_PAYLOAD /DCOMPACT_TEST %FIXMERE_IDENTITY_CL% /I build\FastPacked /Fo"build\FastPacked\pe-test.obj" /Fe"build\FastPacked\pe-extract-test.exe" src\fast_bootstrap.cpp /link /subsystem:console /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 exit /b %errorlevel%

@@ -41,6 +41,21 @@ int wmain(int argc,wchar_t**argv){try{
  }
  check(argc==2,"test workspace argument required");fs::path base=fullPath(argv[1]);const auto parent=base.parent_path();const bool scratch=parent.parent_path().filename()==L"build";
  check((parent.filename()==L"build"||scratch)&&base.filename().wstring().find(L"ImageEngineTests-")==0,"tests must use a dedicated ImageEngineTests-* build workspace");base/=L"Run-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());fs::create_directories(base);
+ {// Live clone, second pass: both disks are read side by side; every failure stops as it did when they were read in turn.
+  constexpr size_t Bytes=5*4*1024*1024;
+  struct Disks {std::vector<BYTE> source=std::vector<BYTE>(Bytes),target=std::vector<BYTE>(Bytes,0x5a);diskclone::State a{"src",0,Bytes,512,512,false,false,true,"MBR"},b{"dst",1,Bytes,512,512,true,false,false,"MBR"};
+   std::atomic<bool> cancel{false},second{false};std::atomic<unsigned> sourceReads{0},targetReads{0};DWORD delay=0;int fault=0;
+   Disks(){for(size_t i=0;i<Bytes;++i)source[i]=BYTE(i*7+i/4096);std::fill_n(source.begin(),512,BYTE(0));source[450]=7;source[454]=8;source[458]=64;source[510]=0x55;source[511]=0xaa;}
+   diskclone::Outcome run(){
+    diskclone::Endpoint s{[this]{return a;},[this](uint64_t at,void*p,size_t n)->size_t{if(second&&n>512){Sleep(delay);if(++sourceReads==2&&fault==1)return 0;}memcpy(p,source.data()+at,n);if(second&&n>512&&fault==2&&at)static_cast<BYTE*>(p)[9]^=1;return n;},nullptr,nullptr},
+     d{[this]{return b;},[this](uint64_t at,void*p,size_t n)->size_t{if(second&&n>512){Sleep(delay);if(++targetReads==2&&fault==3)return n-1;if(targetReads==2&&fault==4)cancel=true;}memcpy(p,target.data()+at,n);if(second&&n>512&&fault==5&&at)static_cast<BYTE*>(p)[9]^=1;return n;},[this](uint64_t at,const void*p,size_t n){memcpy(target.data()+at,p,n);return n;},[this]{second=true;return true;}};
+    return diskclone::clone<Sha256>(s,d,a,b,cancel,[](uint64_t,uint64_t,unsigned){},true);}};
+  {Disks t;t.delay=60;const auto from=GetTickCount64();auto r=t.run();const auto took=GetTickCount64()-from;check(r.success&&t.target==t.source&&t.sourceReads==5&&t.targetReads==5,"a live clone compares every chunk of both disks");
+   check(took<5*2*60,"the second pass takes about as long as the slower disk, not both added");}
+  const wchar_t* said[]{L"Source verification read failed",L"differs from the reviewed source",L"read-back failed or was short",L"Cancelled",L"differs from the reviewed source"};
+  for(int fault=1;fault<=5;++fault){Disks t;t.fault=fault;auto r=t.run();check(!r.success&&r.incomplete&&r.cancelled==(fault==4)&&r.message.find(said[fault-1])!=std::wstring::npos,"a failed second pass keeps its own message and the incomplete warning");}
+  passed("live clone reads both disks at once in its second pass");
+ }
  {
   unsigned reads=0;
   auto raw=[&](uint64_t,void* p,size_t n){memset(p,++reads==1?1:2,n);return n;};
@@ -165,6 +180,34 @@ int wmain(int argc,wchar_t**argv){try{
    h.readAt=[&](HANDLE f,ULONGLONG off,void*b,DWORD n){if(hit(off,n)){SetLastError(ERROR_CRC);return false;}LARGE_INTEGER at{};at.QuadPart=LONGLONG(off);DWORD got=0;return SetFilePointerEx(f,at,nullptr,FILE_BEGIN)&&ReadFile(f,b,n,&got,nullptr)&&got==n;};
    auto r=capture(L"skipbad.wimg",h);const std::vector<std::pair<ULONGLONG,ULONGLONG>> want{{0,512},{Chunk-512,Chunk+512},{len-512,len}};check(r.success&&r.bad==want,"unreadable sectors at the start, across a chunk border and at the end are listed as before");
    Handle f(CreateFileW((base/L"skipbad.wimg").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));auto img=wimg::open(f.h);check(img&&(img->trailer.flags&wimg::UnreadableZeroed),"the image says it is not an exact copy");passed("skip unreadable sectors through the reader thread");}
+  // Skipped sectors survive an interruption: 0 the journal lists them; 1 a journal from before 1.0 does not; 2 Skip is off on resume; 3 one more sector is lost.
+  for(int scenario=0;scenario<4;++scenario){
+   const auto name=L"skip-resume-"+std::to_wstring(scenario)+L".wimg";const auto dst=(base/name).wstring();
+   std::vector<ULONGLONG> bad{512,Chunk+1024,Chunk*4ull+512};auto hit=[&](ULONGLONG from,ULONGLONG n){for(auto s:bad)if(s>=from&&s<from+n)return true;return false;};
+   Hooks h;h.skipBad=true;h.resumable=true;h.sourceId=L"skip fixture";h.journalEvery=1;unsigned writes=0,limit=3; /* the header, chunk 0, chunk 2 (chunk 1 is all zero) */
+   h.read=[&](HANDLE f,void*b,DWORD n,DWORD*got){LARGE_INTEGER z{},cur{};SetFilePointerEx(f,z,&cur,FILE_CURRENT);if(hit(ULONGLONG(cur.QuadPart),n)){SetLastError(ERROR_CRC);return FALSE;}return ReadFile(f,b,n,got,nullptr);};
+   h.readAt=[&](HANDLE f,ULONGLONG off,void*b,DWORD n){if(hit(off,n)){SetLastError(ERROR_CRC);return false;}LARGE_INTEGER at{};at.QuadPart=LONGLONG(off);DWORD got=0;return SetFilePointerEx(f,at,nullptr,FILE_BEGIN)&&ReadFile(f,b,n,&got,nullptr)&&got==n;};
+   h.write=[&](HANDLE f,const void*b,DWORD n,DWORD*got){if(++writes>limit){SetLastError(ERROR_DISK_FULL);return FALSE;}return WriteFile(f,b,n,got,nullptr);};
+   auto first=capture(name,h);Journal j;const BootStores listed{{512,512},{Chunk+1024,512}};
+   check(!first.success&&first.error==ERROR_DISK_FULL&&readJournal(journalPath(dst),j)&&j.chunks.size()>=2&&j.chunks.size()<4&&j.bad==listed,"the journal lists the sectors skipped in its chunks");
+   h.resume=true;writes=0;
+   if(scenario==1){std::istringstream in([&]{auto b=readBytes(journalPath(dst));return std::string(b.begin(),b.end());}());std::vector<BYTE> old;for(std::string line;std::getline(in,line);)if(line.rfind("bad ",0)){old.insert(old.end(),line.begin(),line.end());old.push_back('\n');}writeBytes(journalPath(dst),old);}
+   if(scenario==2)h.skipBad=false;
+   if(scenario==3)bad.push_back(4096);
+   if(scenario>=2){auto kept=capture(name,h);
+    check(!kept.success&&kept.error==ERROR_CRC&&fs::exists(resumePartial(dst))&&fs::exists(journalPath(dst))&&(scenario==3||kept.message.find(L"Tick Skip unreadable sectors")!=std::wstring::npos),"a resume that cannot vouch for the saved part keeps it and says why");continue;}
+   if(scenario==0){bad.erase(bad.begin()); // this sector can be read again; the saved zeros are still a skipped sector
+    limit=0;auto again=capture(name,h);Journal k;check(!again.success&&readJournal(journalPath(dst),k)&&k.chunks.size()==j.chunks.size()&&k.bad==listed,"a second interruption keeps the skipped sectors in the journal");}
+   writes=0;limit=1000;auto done=capture(name,h);const std::vector<std::pair<ULONGLONG,ULONGLONG>> want{{512,1024},{Chunk+1024,Chunk+1536},{Chunk*4ull+512,Chunk*4ull+1024}};
+   if(!done.success)std::wcerr<<done.message<<L"\n";
+   check(done.success&&done.bad==want&&done.message.find(L"3 unreadable sectors")!=std::wstring::npos,"the resumed capture reports the sectors skipped before and after the interruption");
+   Handle f(CreateFileW(dst.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));auto img=wimg::open(f.h);auto expect=d;for(auto&r:want)std::fill(expect.begin()+size_t(r.first),expect.begin()+size_t(r.second),BYTE(0));std::vector<BYTE> back(d.size());
+   check(img&&(img->trailer.flags&wimg::UnreadableZeroed)&&img->read(0,back.data(),back.size())==back.size()&&back==expect,"the resumed image is marked as not exact and holds the readable sectors");
+  }
+  {const auto file=(base/L"cut.journal").wstring();const std::string head="FIXMERE-RESUME 2\nlength "+std::to_string(d.size())+"\n",first="chunk "+std::to_string(wimg::HeaderBytes)+" 10 1 0\n",second="chunk "+std::to_string(wimg::HeaderBytes+10)+" 10 1 0\n";
+   for(const auto& [text,chunks,bad]:{std::tuple<std::string,size_t,size_t>{"bad 512 512\n"+first,1,1},{first+"bad 512 512\n"+second,1,0},{first+"bad 4194304 51",1,0},{first+"bad 4194304 512",1,0},{first+"bad 4194304 18446744073709551104\n"+second,1,0}}){
+    const auto all=head+text;writeBytes(file,std::vector<BYTE>(all.begin(),all.end()));Journal j;check(readJournal(file,j)&&j.chunks.size()==chunks&&j.bad.size()==bad,"a damaged or late line about skipped sectors ends the list before the chunk it belongs to");}}
+  passed("resume keeps the sectors skipped before the interruption, with new and old journals");
   {Hooks h;h.resumable=true;h.sourceId=L"fixture";h.journalEvery=1;unsigned n=0;h.read=[&n](HANDLE f,void*b,DWORD k,DWORD*got){if(++n==4){SetLastError(ERROR_CRC);return FALSE;}return ReadFile(f,b,k,got,nullptr);};
    const auto dst=(base/L"resume.wimg").wstring();auto first=capture(L"resume.wimg",h);Journal j;
    check(!first.success&&first.error==ERROR_CRC&&fs::exists(resumePartial(dst))&&readJournal(journalPath(dst),j)&&!j.chunks.empty()&&j.chunks.size()<3,"a read failure while the reader is ahead keeps a partial whose journal lists only written chunks");
@@ -247,6 +290,8 @@ int wmain(int argc,wchar_t**argv){try{
    auto ve=verifyImage((base/L"empty.img").wstring(),L"",cancel,progress);check(ve.success&&ve.sha256==L"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","standalone verify of an empty file");
    passed("uncached read-back: from the drive when allowed, cache fallback, sharing of the partial, directReader");}}
 
+ {const auto image=(base/L"ref.wimg").wstring(),left=(base/L"ref.vhd.partial").wstring();writeBytes(left,{1,2,3});auto r=exportVhd(image,cancel,progress);
+  check(!r.success&&r.error==ERROR_FILE_EXISTS&&r.message.find(L"ref.vhd.partial")!=std::wstring::npos&&readBytes(left)==std::vector<BYTE>({1,2,3}),"an unfinished VHD export is named, not overwritten");passed("leftover VHD partial is named");}
  const auto rawWithSector=(base/L"capture-geometry.img").wstring();
  check(writeSidecar(rawWithSector,abcResult.sha256,4096),"write captured logical sector metadata");
  const auto geometry=readRawReference(rawWithSector);

@@ -117,8 +117,14 @@ static void showList(int select){
 static void fill(HWND window){
  if(work.valid())return;
  readFailed=false;
- found=hive_chooser::find(L"SAM");showList(0);
- if(!found.empty()){load(window,found[0].hive);return;}
+ const auto shown=shownIndex>=0&&size_t(shownIndex)<found.size()?found[size_t(shownIndex)]:hive_chooser::Found{};
+ found=hive_chooser::find(L"SAM");size_t at=0;
+ if(!shown.hive.empty()&&GetFileAttributesW(shown.hive.c_str())!=INVALID_FILE_ATTRIBUTES){ /* F5 reads the shown Windows again, also one picked by hand */
+  while(at<found.size()&&_wcsicmp(found[at].windows.c_str(),shown.windows.c_str()))++at;
+  if(at==found.size())found.push_back(shown);
+ }
+ showList(int(at));
+ if(!found.empty()){load(window,found[at].hive);return;}
  ListView_DeleteAllItems(rows);accounts.clear();source.clear();InvalidateRect(rows,nullptr,TRUE);
  SetWindowTextW(status,L"Unlock BitLocker if needed and press F5. For a mounted image, choose Another location.");enabled();
 }
@@ -190,7 +196,7 @@ static void finish(HWND window){
   }
  }
  if(operation==Operation::Read){
-  readFailed=error!=ERROR_SUCCESS;
+  readFailed=error!=ERROR_SUCCESS;SendMessageW(rows,LVM_FIRST+84,0,0); /* LVM_RESETEMPTYTEXT: the list keeps its first empty text */
   InvalidateRect(rows,nullptr,TRUE);
  }
  const auto incomplete=std::count_if(accounts.begin(),accounts.end(),[](const auto& a){return a.readError!=0;});
@@ -247,7 +253,7 @@ static LRESULT CALLBACK proc(HWND window,UINT message,WPARAM wp,LPARAM lp){
  case WM_DEVICECHANGE:if(wp==DBT_DEVICEARRIVAL||wp==DBT_DEVICEREMOVECOMPLETE)SetTimer(window,2,1500,nullptr);return TRUE;
  case WM_TIMER:if(wp==2){KillTimer(window,2);if(source.empty())fill(window);return 0;}if(wp==1)finish(window);return 0;
  case WM_NOTIFY:if(reinterpret_cast<NMHDR*>(lp)->hwndFrom==rows&&reinterpret_cast<NMHDR*>(lp)->code==LVN_GETEMPTYMARKUP){ /* the empty table says what to do */
-  auto m=reinterpret_cast<NMLVEMPTYMARKUP*>(lp);m->dwFlags=EMF_CENTERED;wcsncpy_s(m->szMarkup,work.valid()?L"Reading the accounts...":source.empty()?L"Connect the disk with the Windows to repair; it appears here by itself.":readFailed?L"Could not read the account list.":L"No local accounts listed.",_TRUNCATE);return TRUE;}
+  auto m=reinterpret_cast<NMLVEMPTYMARKUP*>(lp);m->dwFlags=EMF_CENTERED;wcsncpy_s(m->szMarkup,work.valid()?L"Reading the accounts...":source.empty()&&!(shownIndex>=0&&size_t(shownIndex)<found.size())?L"Connect the disk with the Windows to repair; it appears here by itself.":readFailed?L"Could not read the account list.":L"No local accounts listed.",_TRUNCATE);return TRUE;}
   if(reinterpret_cast<NMHDR*>(lp)->hwndFrom==rows&&reinterpret_cast<NMHDR*>(lp)->code==LVN_ITEMCHANGED)enabled();return 0;
  case WM_COMMAND:
   if(LOWORD(wp)==5&&HIWORD(wp)==BN_CLICKED){help(window);return 0;}

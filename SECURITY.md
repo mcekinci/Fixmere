@@ -20,7 +20,7 @@ Leave out personal data such as user names, serial numbers and Wi-Fi names.
 
 ## Supported versions
 
-Fixmere is in public beta. Only the latest release gets security fixes.
+Only the latest release gets security fixes.
 
 ## Scope
 

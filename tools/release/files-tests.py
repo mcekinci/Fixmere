@@ -44,5 +44,5 @@ def run(test):
     return code == 0, line if code == 0 else line + '\n' + '\n'.join(line for line in log.splitlines() if not line.startswith('PASS'))[-1500:]
 
 with ThreadPoolExecutor(3) as pool:
-    results = [(print(text, flush=True), ok)[1] for ok, text in pool.map(run, ('archive_ui_tests', 'icon_pixels_test', 'rename_ui_test', 'tools_ui_test', 'archive_engine_tests', 'archive_engine_recovery_tests'))]
+    results = [(print(text, flush=True), ok)[1] for ok, text in pool.map(run, ('archive_ui_tests', 'icon_pixels_test', 'rename_ui_test', 'tools_ui_test', 'archive_engine_tests', 'archive_engine_recovery_tests', 'list_speed_test', 'cloud_folder_test'))]
 sys.exit(not all(results))

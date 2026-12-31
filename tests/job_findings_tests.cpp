@@ -114,6 +114,12 @@ int main(){
  check(exists(otherWrite),"retention preserves noncanonical temporary names");
  check(exists(folderA+L"\\"+f.id+L".json"),"recent finding kept");
 
+ // A job open for over 30 days keeps its name while it still has a finding.
+ {const auto named=folderA+L"\\job.json",emptyFolder=root+L"\\"+std::wstring(32,L'7'),emptyJob=emptyFolder+L"\\job.json";const bool had=exists(named);
+  if(!had)write(named,"{}");age(named,45);CreateDirectoryW(emptyFolder.c_str(),nullptr);write(emptyJob,"{}");age(emptyJob,45);
+  store.prune();check(exists(named),"the job's name stays with its recent finding");check(!exists(emptyJob)&&!exists(emptyFolder),"an old job without findings goes");
+  if(!had)DeleteFileW(named.c_str());}
+
  // Size cap: the oldest go first until 5 MB.
  const auto bulk=root+L"\\"+std::wstring(32,L'9');
  CreateDirectoryW(bulk.c_str(),nullptr);

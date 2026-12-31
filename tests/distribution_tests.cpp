@@ -158,7 +158,8 @@ int wmain(int argc,wchar_t**argv){
    CloseHandle(process.hProcess);
   }
   held.clear();
-  const bool renamed=MoveFileExW(folder.c_str(),moved.c_str(),0)!=FALSE;
+  bool renamed=false; /* a virus scanner can hold the program that just ran for a moment */
+  for(int i=0;i<20&&!(renamed=MoveFileExW(folder.c_str(),moved.c_str(),0)!=FALSE);++i)Sleep(100);
   check(renamed&&MoveFileExW(moved.c_str(),folder.c_str(),0),"ancestor can be renamed again after closing pins");
   write(dependency,"other");
   check(!pin(held),"same-size private dependency change is blocked");
@@ -204,6 +205,9 @@ int wmain(int argc,wchar_t**argv){
   check(GetFileAttributesW((target/L"keep.txt").c_str())!=INVALID_FILE_ATTRIBUTES,"removing a junction root leaves its target untouched");}
  // the old-build sweep leaves a build that is open, and removes it once it is closed
  {auto home=base/L"Home";write(home/L"Runtime-old"/L".fixmere-verified","x");write(home/L"Runtime-old"/L"Apps"/L"tool.exe","x");write(home/L"Runtime-new"/L".fixmere-verified","x");
+  const fs::path session=fs::path(L"Apps")/L"Files"/L"X64"/L"Fixmere.session";write(home/L"Runtime-old"/session,"favorites");write(home/L"Runtime-new"/L"Apps"/L"Files"/L"X64"/L"FixmereFiles.exe","x");write(home/L"Runtime-foreign"/session,"no stamp");
+  runtime_home::carrySession(home.wstring(),L"Runtime-",(home/L"Runtime-new").wstring());check(fs::exists(home/L"Runtime-new"/session)&&fs::file_size(home/L"Runtime-new"/session)==9,"an update takes the tabs and favorites of Files along");
+  write(home/L"Runtime-old"/session,"changed later");runtime_home::carrySession(home.wstring(),L"Runtime-",(home/L"Runtime-new").wstring());check(fs::file_size(home/L"Runtime-new"/session)==9,"and never replaces the ones already there");
   HANDLE open=CreateFileW((home/L"Runtime-old"/L"Apps"/L"tool.exe").c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
   check(runtime_home::inUse((home/L"Runtime-old").wstring())&&!runtime_home::inUse((home/L"Runtime-new").wstring()),"a folder with an open file is in use");
   runtime_home::sweepOld(home.wstring(),L"Runtime-",L"Runtime-new");check(fs::exists(home/L"Runtime-old"/L".fixmere-verified"),"an older build that is open is not deleted");CloseHandle(open);

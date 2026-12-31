@@ -116,7 +116,7 @@ inline void display(State& state){
  for(size_t i=0;i<2;++i){
   const bool available=keys[i]->front()!=0;
   SetWindowTextW(state.values[i],available?(state.revealed?keys[i]->data():L"Hidden"):
-    state.pending.valid()?L"Reading...":state.read?L"Unavailable":L"Not read");
+    state.pending.valid()?L"Reading...":state.read?(i==0?L"No key in the firmware":L"Unavailable"):L"Not read");
   EnableWindow(state.copies[i],available);SendMessageW(state.values[i],WM_SETFONT,WPARAM(available&&state.revealed&&keyFont?keyFont:ui::strong),TRUE);
  }
  EnableWindow(state.reveal,state.keys.firmware.front()||state.keys.installed.front());

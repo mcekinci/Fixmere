@@ -58,7 +58,13 @@ int main() {
         int preferred[]={-1,500};
         auto shortWindow=CalculateWorkspaceLayout(884,580,WorkspaceView::Stacked,0,500,true,true,preferred);
         assert(shortWindow.panes[0].h>=166 && shortWindow.panes[1].h>=166);
+        assert(TransfersPanelHeight(884,1040,true,true)==180 && TransfersPanelHeight(884,1040,false,true)==38 && TransfersPanelHeight(884,580,true,true)==148); // the row of transfer tabs
         assert(!TransfersCompact(700,580) && TransfersPanelHeight(700,580,true)==140 && TransfersPanelHeight(884,1040,true)==140);
+    }
+    { // 1920x1080 at 200%: stacked panes would have no rows left
+        int preferred[]={200,200}; auto low=CalculateWorkspaceLayout(960,462,WorkspaceView::Stacked,0,500,true,true,preferred);
+        assert(!low.stacked && low.panes[0].h==222 && low.panes[1].h==222 && low.panes[0].w>=360 && low.panes[1].w>=360 && low.divider.w==8);
+        assert(CalculateWorkspaceLayout(700,462,WorkspaceView::Stacked,0,500,true,true,preferred).stacked && CalculateWorkspaceLayout(960,580,WorkspaceView::Stacked,0,500,true,true,preferred).stacked);
     }
     assert(ViewContains({10,20,5,6},10,20));
     assert(!ViewContains({10,20,5,6},15,20));

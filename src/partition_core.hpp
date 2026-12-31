@@ -25,6 +25,8 @@ struct Model {std::uint64_t bytes=0;std::uint32_t logical=512;Style style=Style:
 enum class Do {Create,Format,Label,Letter,Shrink,Extend,Delete,Clean,Initialise};
 struct Step {Do what=Do::Create;std::uint64_t start=0,bytes=0;std::wstring fs,label;wchar_t letter=0;Style style=Style::Gpt;};
 
+// Windows itself keeps an empty MBR or GPT on removable disks, also right after a clean: still a disk that can be set up either way.
+inline bool emptyDisk(const Model& m){return m.parts.empty()&&!m.extended;}
 inline std::uint64_t up(std::uint64_t v){return (v+MiB-1)/MiB*MiB;}
 inline std::uint64_t down(std::uint64_t v){return v/MiB*MiB;}
 // Where partitions may stand. The last MiB stays free: GPT keeps its second table there. MBR cannot address more than 2^32 sectors.
@@ -67,7 +69,7 @@ inline std::wstring refuse(const Model& m,const Step& s){
  if(s.what==Do::Clean)return m.running?L"This disk runs Windows now.":L"";
  if(s.what==Do::Initialise){
   if(m.running)return L"This disk runs Windows now.";
-  if(!m.parts.empty()||m.style!=Style::Raw)return L"Only an empty disk can be set up. Clean it first.";
+  if(!emptyDisk(m))return L"Only an empty disk can be set up. Clean it first.";
   return s.style==Style::Raw?L"Choose GPT or MBR.":L"";
  }
  if(m.style==Style::Raw)return L"This disk is not set up yet. Choose GPT or MBR first.";
@@ -152,14 +154,16 @@ inline std::wstring sizeText(std::uint64_t bytes){
  return bytes>=1024*GiB?one(bytes,1024*GiB,L"TB"):bytes>=GiB?one(bytes,GiB,L"GB"):bytes>=MiB?std::to_wstring(bytes/MiB)+L" MB":std::to_wstring(bytes/1024)+L" KB";
 }
 // What a technician types: "500", "500 MB", "1.5 GB", "1,5gb", "2 TB". A bare number is MB. Whole megabytes, rounded down; 0 when it is not a size.
+// "20,000" can mean twenty or twenty thousand, so it is not taken.
 inline std::uint64_t parseSize(const std::wstring& text){
- std::uint64_t whole=0,part=0,scale=1;bool digits=false,point=false;std::wstring unit;
+ std::uint64_t whole=0,part=0,scale=1;int places=0;bool digits=false,point=false;std::wstring unit;
  for(const wchar_t c:text){
   if(c==L' '||c==0xA0)continue;
-  if(c>=L'0'&&c<=L'9'){if(!unit.empty())return 0;digits=true;if(!point){whole=whole*10+static_cast<unsigned>(c-L'0');if(whole>100000000)return 0;}else if(scale<1000){part=part*10+static_cast<unsigned>(c-L'0');scale*=10;}}
+  if(c>=L'0'&&c<=L'9'){if(!unit.empty())return 0;digits=true;places+=point;if(!point){whole=whole*10+static_cast<unsigned>(c-L'0');if(whole>100000000)return 0;}else if(scale<1000){part=part*10+static_cast<unsigned>(c-L'0');scale*=10;}}
   else if((c==L'.'||c==L',')&&!point&&unit.empty())point=true;
   else unit+=c>=L'a'&&c<=L'z'?static_cast<wchar_t>(c-32):c;
  }
+ if(whole&&places==3)return 0;
  const std::uint64_t mb=unit.empty()||unit==L"MB"||unit==L"M"?1:unit==L"GB"||unit==L"G"?1024:unit==L"TB"||unit==L"T"?1024*1024:0;
  return digits?(whole*mb+part*mb/scale)*MiB:0;
 }

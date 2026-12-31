@@ -36,6 +36,9 @@ int main(){
  DeleteFileW(own.c_str());RemoveDirectoryW(root.c_str());DeleteFileW(scratch.c_str());assert(plain.state==verdicts::Signed::Unsigned&&plain.publisher.empty());
  assert(extras::trust(L"").state==verdicts::Signed::Unknown&&extras::trust(std::wstring(temp)+L"fixmere_monitor-missing.exe").state==verdicts::Signed::Unknown);
  extras::Reader reader;reader.read();Sleep(300);const auto reading=reader.read();
+ // The stand-in window Windows shows over a hung one must not count for the program that owns it.
+ for(const wchar_t* kind:{L"Ghost",L"GhostTest"}){WNDCLASSW c{};c.lpfnWndProc=DefWindowProcW;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=kind;RegisterClassW(&c);HWND w=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,kind,L"",WS_POPUP,-32000,-32000,1,1,nullptr,nullptr,c.hInstance,nullptr);assert(w);
+  ShowWindow(w,SW_SHOWNA);const auto seen=reader.read();assert(seen.windowsRead&&seen.windows.count(GetCurrentProcessId())==(std::wstring(kind)==L"Ghost"?0u:1u));DestroyWindow(w);}
  // Live leak and hang inputs: at least this test's own process must be counted and windows must be checked.
  assert(reading.windowsRead&&reading.counts.count(GetCurrentProcessId())&&reading.counts.at(GetCurrentProcessId()).handles>0.f);
  assert(extras::storeOrOwn(L"ChatGPT.exe",L"ChatGPT",L"Codex")==L"ChatGPT"&&extras::storeOrOwn(L"helper.exe",L"ChatGPT",L"Helper")==L"Helper"&&extras::storeOrOwn(L"codex.exe",L"ChatGPT",L"")==L"ChatGPT"&&extras::storeOrOwn(L"x.exe",L"",L"X")==L"X");
@@ -48,5 +51,7 @@ int main(){
   <<" crash log read="<<reading.crashesRead<<" programs with crashes="<<reading.crashes.size()<<"\n";
  // The Application log is readable without administrator rights; print what it holds so a live check can be compared with Event Viewer.
  assert(reading.crashesRead);
+ // Windows 10 and 11 both give the program first and the module fourth: a crash without a module means the place is wrong.
+ {int crashes=0,named=0;for(const auto& [program,c]:reading.crashes)if(c.crashes){++crashes;named+=!c.module.empty()&&c.module.find(L'.')!=std::wstring::npos;}assert(named*2>=crashes);}
  for(const auto& [program,c]:reading.crashes)std::wcout<<L"  "<<program<<L": "<<c.crashes<<L" crashes"<<(c.module.empty()?L"":L" in "+c.module)<<L", "<<c.hangs<<L" closed while hung\n";
 }

@@ -3,6 +3,13 @@
 #include <string>
 #include <vector>
 namespace report_io {
+// Progress lines end in a lone carriage return; an edit box needs a full line end or they run together.
+inline std::wstring Lines(const std::wstring& text){
+ std::wstring out;out.reserve(text.size());
+ for(size_t i=0;i<text.size();++i){if(text[i]!=L'\r'){out+=text[i];continue;}
+  while(i+1<text.size()&&text[i+1]==L'\r')++i;out+=L"\r\n";if(i+1<text.size()&&text[i+1]==L'\n')++i;}
+ return out;
+}
 inline std::wstring Tail(const std::wstring& path){
  HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
  if(h==INVALID_HANDLE_VALUE)return L"Waiting for tool output...";
@@ -19,10 +26,10 @@ inline std::wstring Tail(const std::wstring& path){
  if(!read)return L"Tool output could not be read.";if(!got)return L"Waiting for tool output...";
  if(le||be){std::wstring out;out.reserve(got/2);for(DWORD i=0;i+1<got;i+=2)out+=wchar_t(le?data[i]|data[i+1]<<8:data[i]<<8|data[i+1]);
   if(start>bom&&!out.empty()&&out.front()>=0xdc00&&out.front()<=0xdfff)out.erase(0,1);
-  if(!out.empty()&&out.back()>=0xd800&&out.back()<=0xdbff)out.pop_back();return out;
+  if(!out.empty()&&out.back()>=0xd800&&out.back()<=0xdbff)out.pop_back();return Lines(out);
  }
  unsigned skip=0;if(start>bom)while(skip<got&&(data[skip]&0xc0)==0x80)++skip;
- for(unsigned trim=0;trim<4&&trim+skip<got;++trim){int bytes=got-skip-trim;int chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char*)data.data()+skip,bytes,nullptr,0);if(chars){std::wstring out(chars,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char*)data.data()+skip,bytes,out.data(),chars);return out;}}
+ for(unsigned trim=0;trim<4&&trim+skip<got;++trim){int bytes=got-skip-trim;int chars=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char*)data.data()+skip,bytes,nullptr,0);if(chars){std::wstring out(chars,L'\0');MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,(char*)data.data()+skip,bytes,out.data(),chars);return Lines(out);}}
  return L"Output encoding is unavailable. Open the original output file to inspect its preserved bytes.";
 }
 struct Outcome {bool finished=false,persisted=false;DWORD code=0;std::wstring text;};

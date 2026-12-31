@@ -211,5 +211,26 @@ static void rewrittenFileIsSkipped(){
   CHECK(result.deleted==2&&result.changed==1&&exists(A.c_str()));
  }
 }
-int main(){rewrittenFileIsSkipped();replacedFileIsSkipped();anchorsComeFromTheHookNotTheEnvironment();userTempMustEqualOrBeInsideATempFolder();junctionAnchorEmptiesItsLocations();redirectedAboveBaseIsSkipped();shortNameOfProtectedFolderIsSkipped();userTempMustBeInLocalAppDataOrWindowsTemp();linkedLocationScansAsZero();rootSwappedAfterScanDeletesNothing();shallowRootIsRefused();realRootFormIsNormalised();unsafeEnvPathsAreDropped();locationsMatchPlan();scanIsReadOnly();reparsePointsNeverFollowed();pathThatLeftItsLocationIsRefused();inUseFilesAreSkippedNotFatal();rootNeverDeleted();emptyRecycleBinIsQuiet();summaryCountsAndBenchLogColumns();
+static void freshTempFilesAreKept(){fresh();buildTree();const LONGLONG now=fake::now(),hour=36000000000LL;const std::wstring D=std::wstring(ROOT)+L"\\sub\\d.tmp",E=std::wstring(ROOT)+L"\\e.tmp";
+ fake::addFile(D,50);fake::addFile(E,60);auto&n=fake::nodes();
+ n[A].lastWrite=now-hour;                                 // written an hour ago
+ n[B].lastWrite=now-hour*24*400;n[B].created=now-hour*23; // unpacked today: old write time, new file
+ n[C].lastWrite=n[C].created=now-hour*25;                 // a day old: goes
+ n[D].lastWrite=now+hour*24*30;                           // wrong clock: not fresh
+ n[E].lastWrite=now+hour/60;                              // a minute ahead: fresh
+ const auto all=scan(tempLoc());CHECK(all.count==5&&all.recent==0); // any other location is not limited
+ const Location temp{2,L"Windows Temp",ROOT};const auto s=scan(temp);CHECK(s.count==2&&s.recent==3&&s.bytes==350&&s.notes.empty()&&!s.error);
+ const auto r=clean(temp,s);CHECK(r.deleted==2&&exists(A.c_str())&&exists(B.c_str())&&exists(E.c_str())&&!exists(C.c_str())&&!exists(D.c_str()));}
+// Stop is read before every file, also inside one location, and the counters move with every file.
+static void stopInsideALocation(){fresh();fake::addDir(ROOT);for(int i=0;i<1000;++i)fake::addFile(std::wstring(ROOT)+L"\\"+std::to_wstring(i)+L".tmp",10);
+ Live live;int files=0;fake::onFile()=[&]{if(++files==10)live.stop=true;};
+ const auto cut=scan(tempLoc(),&live);CHECK(cut.stopped&&files==10&&live.files==10&&live.bytes==100&&fake::changes()==0);
+ fake::onFile()=nullptr;Live whole;const auto s=scan(tempLoc(),&whole);CHECK(!s.stopped&&s.count==1000&&whole.files==1000&&whole.bytes==10000);
+ fake::nodes()[s.files[0].path].inUse=true;
+ Live work;files=0;fake::onFile()=[&]{if(++files==10)work.stop=true;};
+ const auto r=clean(tempLoc(),s,&work);CHECK(r.deleted==9&&r.inUse==1&&r.freed==90&&fake::changes()==9&&fake::nodes().size()==992); // 991 files and the folder
+ CHECK(work.files==9&&work.inUse==1&&work.bytes==90);
+ fresh();fake::drives()={L"C:\\",L"D:\\"};fake::bins()={{L"C:\\",{5,1}},{L"D:\\",{7,2}}};Location bin{8,L"Recycle Bin",L"C:\\|D:\\",true};const auto b=scan(bin);
+ Live stopped;stopped.stop=true;CHECK(b.count==3&&scan(bin,&stopped).stopped&&clean(bin,b,&stopped).deleted==0&&fake::emptyCalls()==0);}
+int main(){stopInsideALocation();freshTempFilesAreKept();rewrittenFileIsSkipped();replacedFileIsSkipped();anchorsComeFromTheHookNotTheEnvironment();userTempMustEqualOrBeInsideATempFolder();junctionAnchorEmptiesItsLocations();redirectedAboveBaseIsSkipped();shortNameOfProtectedFolderIsSkipped();userTempMustBeInLocalAppDataOrWindowsTemp();linkedLocationScansAsZero();rootSwappedAfterScanDeletesNothing();shallowRootIsRefused();realRootFormIsNormalised();unsafeEnvPathsAreDropped();locationsMatchPlan();scanIsReadOnly();reparsePointsNeverFollowed();pathThatLeftItsLocationIsRefused();inUseFilesAreSkippedNotFatal();rootNeverDeleted();emptyRecycleBinIsQuiet();summaryCountsAndBenchLogColumns();
  std::printf("%d checks, %d failures\n",checks,failures);return failures?1:0;}

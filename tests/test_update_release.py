@@ -23,6 +23,7 @@ with tempfile.TemporaryDirectory(dir=signer.parent) as scratch:
     archive = root / 'Fixmere-Suite-9.zip'
     with zipfile.ZipFile(archive, 'x', zipfile.ZIP_DEFLATED) as z:
         z.writestr('Fixmere.exe', 'new')
+        z.writestr('File Manager.exe', 'suite files')
         z.writestr('Apps/file.txt', 'tool')
     with zipfile.ZipFile(root / 'Fixmere-File-Manager-9.zip', 'x') as z:
         z.writestr('File Manager.exe', 'new files')

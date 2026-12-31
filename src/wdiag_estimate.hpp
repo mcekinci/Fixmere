@@ -12,9 +12,8 @@ enum class DiskProtocol {Other,Ata,Nvme};
 struct DiskFacts {uint64_t bytes;DiskProtocol protocol;bool ssd=false;};
 constexpr uint64_t QuickReadBytes=1ull<<30;
 std::vector<DiskFacts> readDisks(); // Protocol probing for elevated storage estimates.
-struct Facts {unsigned cores=4;double ramGb=8;std::vector<DiskFacts> disks;double diskMbPerSec=150;};
+struct Facts {double ramGb=8;std::vector<DiskFacts> disks;double diskMbPerSec=150;};
 inline Facts readFacts(std::vector<DiskFacts> disks={}){Facts f;
- SYSTEM_INFO si{};GetNativeSystemInfo(&si);f.cores=(std::max<unsigned>)(1,si.dwNumberOfProcessors);
  MEMORYSTATUSEX m{sizeof(m)};if(GlobalMemoryStatusEx(&m))f.ramGb=double(m.ullTotalPhys)/(1024.0*1024*1024);
  f.disks=std::move(disks);return f;}
 inline double storageSeconds(const Facts& f,bool thorough){
@@ -41,8 +40,8 @@ inline double storageSeconds(const Facts& f,bool thorough){
 }
 inline double seconds(face::ProfileId id,const Facts& f){using P=face::ProfileId;
  switch(id){
- case P::CpuQuick:return 20+2.0*f.cores;
- case P::CpuThorough:return 120+15.0*f.cores;
+ case P::CpuQuick:return 30; // every processor is loaded at once, for a fixed time
+ case P::CpuThorough:return 300;
  case P::RamQuick:return 25+1.5*f.ramGb;
  case P::RamThorough:return 60+11*0.5*f.ramGb*1.6; // 11 patterns over half of memory
  case P::HddQuick:return storageSeconds(f,false);

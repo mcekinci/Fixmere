@@ -350,6 +350,34 @@ int main(){try{
   checkUi(fixture::clipboard.find(L"front.wimg")==0&&fixture::clipboard.find(L"Disk SHA-256: ab")!=std::wstring::npos,"Copy details puts the name and SHA-256 on the clipboard");
   fixture::clipboard.clear();imageEntries[0].info.header.version=3;SendMessageW(host,WM_COMMAND,MAKEWPARAM(137,BN_CLICKED),0);
   checkUi(fixture::clipboard.find(L"Data SHA-256 (free space not included): ab")!=std::wstring::npos&&fixture::clipboard.find(L"Disk SHA-256")==std::wstring::npos,"a version-3 image says Data SHA-256");imageEntries.clear();}
+ checkUi(catalogue::matches(L"Werkstatt \u00D6ZT\u00DCRK 7.wimg",L"\u00F6zt\u00FCrk")&&!catalogue::matches(L"OZTURK",L"\u00F6zt\u00FCrk"),"the image search ignores the case of every letter");
+ {// A network folder that does not answer: the images on this PC are listed at once, and the later rows disturb nothing.
+  const auto root=fixtureRoot/L"Archive",here=root/L"M-local",share=root/L"A-share";fs::create_directories(here);fs::create_directories(share);
+  const auto put=[](const fs::path&file){std::vector<uint8_t> out;wimg::Writer writer([&](const void*p,size_t n){auto b=static_cast<const uint8_t*>(p);out.insert(out.end(),b,b+n);},4096,512,L"fixture");const std::vector<uint8_t> disk(4096,7);writer.add(disk.data(),disk.size());uint8_t sha[32]{};writer.finish(sha,0);std::ofstream(file.c_str(),std::ios::binary).write(reinterpret_cast<const char*>(out.data()),std::streamsize(out.size()));};
+  for(int i=0;i<60;++i)put(here/(L"local"+std::to_wstring(100+i)+L".wimg"));for(int i=0;i<5;++i)put(share/(L"share"+std::to_wstring(i)+L".wimg"));
+  static HANDLE gate;gate=CreateEventW(nullptr,TRUE,FALSE,nullptr);const auto readImage=catalogue::reader;catalogue::reader=[](const std::wstring&path,wimg::Summary&out){if(path.find(L"A-share")!=std::wstring::npos)WaitForSingleObject(gate,30000);return catalogue::readFile(path,out);};
+  onNetwork=[](const std::wstring&f){return f.find(L"A-share")!=std::wstring::npos;};
+  chooseOperation(host,4);imageEntries.clear();collapsedFolders.clear();SetWindowTextW(sourceBox,L"");saveFolders({share.wstring(),here.wstring()});refreshImages();
+  const auto until=GetTickCount64()+5000;while(imageEntries.empty()&&GetTickCount64()<until){SendMessageW(host,WM_TIMER,3,0);Sleep(1);}
+  checkUi(imageScan&&!imageScan->done&&imageEntries.size()==60&&statusHeadline==L"Reading network folders..."&&text(sourceBox).empty(),"local images are listed while the share is still silent, and none is chosen for the technician");
+  ListView_SetItemState(imagesList,50,LVIS_SELECTED,LVIS_SELECTED);const auto picked=text(sourceBox);checkUi(picked.find(L"M-local")!=std::wstring::npos,"a listed local image can be chosen meanwhile");
+  MoveWindow(imagesList,0,0,ui::d(700),ui::d(200),FALSE);ListView_EnsureVisible(imagesList,0,FALSE);ListView_EnsureVisible(imagesList,30,FALSE);const int topBefore=ListView_GetTopIndex(imagesList);const auto topImage=imageEntries[size_t(imageRowParam(topBefore))].path;
+  SetEvent(gate);const auto end=GetTickCount64()+5000;while(imageScan&&GetTickCount64()<end){finishImageScan(host);Sleep(1);}
+  checkUi(!imageScan&&imageEntries.size()==65&&text(sourceBox)==picked,"the images of the share join the list and the chosen image stays chosen");
+  checkUi(topBefore>0&&ListView_GetTopIndex(imagesList)==topBefore+6&&imageEntries[size_t(imageRowParam(ListView_GetTopIndex(imagesList)))].path==topImage,"the list does not jump when rows are added above");
+  ResetEvent(gate);catalogue::cache().clear();refreshImages(); /* cleared first: the worker reads this list */
+  {const auto stop=GetTickCount64()+5000;while(imageScan&&!imageScan->localReady&&!imageScan->done&&GetTickCount64()<stop)Sleep(1);}finishImageScan(host);checkUi(imageEntries.size()==65,"on a refresh the images of a silent share stay listed");
+  SetEvent(gate);while(imageScan)finishImageScan(host);CloseHandle(gate);catalogue::reader=readImage;onNetwork=networkPath;
+  checkUi(networkPath(L"\\\\server\\share\\x")&&networkPath(L"\\\\?\\UNC\\server\\share")&&!networkPath(L"C:\\Images")&&!networkPath(L"\\\\?\\C:\\Images"),"shares are told from local folders");
+  saveFolders({});SetWindowTextW(sourceBox,L"");imageEntries.clear();fillImagesList();imageLayout(host);}
+ {// The keyboard follows a job: Stop while it runs, the result button after it, and the result is announced.
+  chooseOperation(host,2);SetActiveWindow(host);const HWND startButton=GetDlgItem(host,105);EnableWindow(startButton,TRUE);SetFocus(startButton);checkUi(GetFocus()==startButton&&GetActiveWindow()==host,"focus fixture");
+  static int announced;announced=0;const auto hook=SetWinEventHook(0x8019,0x8019,GetModuleHandleW(nullptr),[](HWINEVENTHOOK,DWORD,HWND control,LONG,LONG,DWORD,DWORD){if(control==statusBox)++announced;},GetCurrentProcessId(),0,WINEVENT_INCONTEXT);
+  job=std::make_unique<Job>();job->result.success=false;job->result.message=L"fixture";jobImage.clear();jobStarted(host);
+  const auto drain=[]{MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE))DispatchMessageW(&m);};
+  checkUi(GetFocus()==GetDlgItem(host,106),"a started job gives the focus to Stop");drain();checkUi(GetFocus()==GetDlgItem(host,106),"and Stop keeps it");
+  job->done=true;SendMessageW(host,WM_APP+1,0,0);drain();checkUi(GetFocus()==GetDlgItem(host,142),"a finished job gives the focus to Done");checkUi(announced==1,"the result is announced once");
+  if(hook)UnhookWinEvent(hook);resultShown=false;SetFocus(nullptr);imageLayout(host);}
  {chooseOperation(host,2);imageEntries.clear();ImageEntry e;e.folder=L"C:\\A";e.name=L"front-bus-4521-2026.wimg";e.path=L"C:\\A\\front-bus-4521-2026.wimg";wcscpy_s(e.info.header.comment,L"a comment that takes the rest");imageEntries.push_back(e);e.name=L"b.wimg";e.path=L"C:\\A\\b.wimg";imageEntries.push_back(e);collapsedFolders.clear();fillImagesList();
   RECT rc{};GetClientRect(imagesList,&rc);int total=0;for(int c=0;c<5;++c)total+=ListView_GetColumnWidth(imagesList,c);
   checkUi(rc.right>ui::d(400)&&ListView_GetColumnWidth(imagesList,0)>=ListView_GetStringWidth(imagesList,L"front-bus-4521-2026.wimg")&&ListView_GetColumnWidth(imagesList,1)<ListView_GetColumnWidth(imagesList,4)&&total<=rc.right&&total>=rc.right-1,"image columns fit their content, the last fills the rest, nothing scrolls sideways");
@@ -360,6 +388,15 @@ int main(){try{
   auto sd=fixed;sd.path=L"\\\\?\\card";sd.model=L"SD fixture";sd.bus=L"SD";sd.state.number=3;sd.state.bytes=7948206080ull;fakeDisks={fixed};readHardware=+[]{return fakeDisks;};listOffline(host);waitHardware(host);fakeDisks={fixed,sd};devicesChanged(host);waitHardware(host);
   checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==1&&statusHeadline.rfind(L"New card: Disk 3",0)==0&&!job,"a card that arrives is selected for capture; nothing starts");
   fakeDisks={fixed};devicesChanged(host);waitHardware(host);checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==0&&hardwareDisks.size()==1,"a card that leaves drops out of the list");
+  // Capture next card: this PC's own disk is never left chosen in the card's place.
+  jobDisk=sd;jobHasDisk=true;waitingCard=false;SendMessageW(host,WM_COMMAND,MAKEWPARAM(147,BN_CLICKED),0);waitHardware(host);
+  checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==CB_ERR&&statusHeadline==L"Insert the next card"&&!IsWindowEnabled(GetDlgItem(host,105)),"waiting for the next card leaves no disk chosen");
+  fakeDisks={fixed,sd};devicesChanged(host);waitHardware(host);checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==1&&statusHeadline.rfind(L"New card: Disk 3",0)==0&&!waitingCard,"the next card is selected when it arrives");
+  // Another card in the same reader has the same path and disk number.
+  auto other=sd;other.state.bytes*=2;fakeDisks={fixed,other};devicesChanged(host);waitHardware(host);checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==1&&statusHeadline.rfind(L"New card: Disk 3",0)==0,"a swapped card counts as a new one");
+  chooseOperation(host,4);restoreStep=1;listOffline(host);waitHardware(host);SendMessageW(targetCombo,CB_SETCURSEL,1,0);auto swapped=other;swapped.bus=L"SATA";swapped.state.identity="another disk";fakeDisks={fixed,swapped};listOffline(host);waitHardware(host);
+  checkUi(SendMessageW(targetCombo,CB_GETCURSEL,0,0)==CB_ERR,"a disk swapped during the scan does not stay the destination");restoreStep=0;chooseOperation(host,1);waitHardware(host);
+  checkUi(live::widen(live::narrow(L"D:\\S\u0131cherung \u00FCber"))==L"D:\\S\u0131cherung \u00FCber"&&live::widen("caf\xE9").size()==4,"error texts keep the letters of a folder name");
   chooseOperation(host,3);auto spare=sd;spare.path=L"\\\\?\\spare";spare.state.number=4;fakeDisks={fixed,sd,spare};listOffline(host);waitHardware(host);SendMessageW(diskCombo,CB_SETCURSEL,1,0);SendMessageW(targetCombo,CB_SETCURSEL,2,0);
   SendMessageW(host,WM_COMMAND,MAKEWPARAM(112,BN_CLICKED),0);waitHardware(host);checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==1&&SendMessageW(targetCombo,CB_GETCURSEL,0,0)==2,"switching Live keeps the chosen clone source and destination");
   fakeDisks={fixed,spare};listOffline(host);waitHardware(host);checkUi(SendMessageW(diskCombo,CB_GETCURSEL,0,0)==0&&SendMessageW(targetCombo,CB_GETCURSEL,0,0)==1,"a chosen source that disappears falls back to the first disk; the destination follows its disk");readHardware=+[]{return std::vector<physical::Disk>{};};}
@@ -392,8 +429,8 @@ int main(){try{
  {chooseOperation(host,1);jobImage.clear();SetWindowTextW(GetDlgItem(host,205),L"IVN-4521-{SEQ}");const unsigned before=captureSequence;wchar_t next[16];swprintf_s(next,L"-%03u.wimg",before+1);
   job=std::make_unique<Job>();job->result.success=true;job->done=true;SendMessageW(host,WM_APP+1,0,0);auto name=text(destinationBox);
   checkUi(captureSequence==before+1&&name.size()>9&&name.substr(name.size()-9)==next,"the next card is numbered {SEQ}+1");
-  SendMessageW(host,WM_COMMAND,MAKEWPARAM(147,BN_CLICKED),0);checkUi(!resultShown&&statusHeadline==L"Insert the next card"&&text(GetDlgItem(host,205))==L"IVN-4521-{SEQ}","Capture next card keeps the pattern and waits for the card");SetWindowTextW(GetDlgItem(host,205),L"{ID}-{NAME}-{DATE}-{TIME}");}
- {jobImage.clear();keepAwake=recordAwake;job=std::make_unique<Job>();jobStarted(host);checkUi(lastAwake==(ES_CONTINUOUS|ES_SYSTEM_REQUIRED),"the PC stays awake while a job runs");
+  SendMessageW(host,WM_COMMAND,MAKEWPARAM(147,BN_CLICKED),0);waitHardware(host);checkUi(!resultShown&&statusHeadline==L"Insert the next card"&&text(GetDlgItem(host,205))==L"IVN-4521-{SEQ}","Capture next card keeps the pattern and waits for the card");SetWindowTextW(GetDlgItem(host,205),L"{ID}-{NAME}-{DATE}-{TIME}");}
+ {jobImage.clear();keepAwake=recordAwake;job=std::make_unique<Job>();jobStarted(host);checkUi(lastAwake==(ES_CONTINUOUS|ES_SYSTEM_REQUIRED),"the PC stays awake while a job runs");checkUi(!SendMessageW(host,WM_QUERYENDSESSION,0,0),"Windows asks before it shuts down during a job");
   job->result.success=true;job->done=true;SendMessageW(host,WM_APP+1,0,0);checkUi(lastAwake==ES_CONTINUOUS,"and may sleep again once it ends");keepAwake=SetThreadExecutionState;}
  {chooseOperation(host,2);auto root=fs::path(fullPath(L"build"))/(L"UiReport-"+std::to_wstring(GetCurrentProcessId()));fs::create_directories(root);jobImage=(root/L"card.wimg").wstring();
   Handle folder;pinReportFolder(folder,jobImage);

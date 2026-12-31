@@ -37,6 +37,7 @@ static void reviewNamesEveryChange(){fresh();fake::services()[L"Spooler"]=2;
  CHECK(has(text,L"Mixed"));CHECK(has(text,L"Set HKLM\\SOFTWARE\\T\\v = 1"));CHECK(has(text,L"Service Spooler: start type Automatic -> Manual"));
  CHECK(has(text,L"Run: ipconfig /flushdns"));CHECK(has(text,L"Can be undone: no"));
  Fix g{9001,L"Reg",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1}}};CHECK(has(review({&g}),L"Can be undone: yes"));
+ {Fix a{9014,L"Net",L"",{{StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" winsock reset"},{StepKind::ServiceControl,L"W32Time",L"stop"}}},b{9001,L"Store",L"",{{StepKind::Command,L"\"%SystemRoot%\\System32\\wsreset.exe\""}}};CHECK(has(review({&a}),L"this PC")&&has(review({&b}),L"Windows account")&&!has(review({&a}),L"deletes files"));}
  Fix pc{9003,L"Pc",L"",{{StepKind::RegistrySet,L"HKLM\\T",L"v",1}}};CHECK(review({&pc}).rfind(L"Applies to this PC",0)==0&&!has(review({&pc}),L"Windows account")&&has(review({&pc,&g}),L"Applies to Windows account")); // a machine setting names no account
  Fix h{9002,L"Opt",L"",{{StepKind::RegistrySet,L"HKCU\\T",L"v",1,L"",1}}};CHECK(!has(review({&h}),L"HKCU\\T")&&has(review({&h},1),L"HKCU\\T"));
  Fix k{9009,L"Del",L"",{{StepKind::Command,L"x",L"",0,L"",2}}};CHECK(has(review({&k},2),L"(cannot be undone)")&&!has(review({&k},1),L"Run: x"));}
@@ -200,7 +201,11 @@ static void stopThenStartUndo(){fresh();fake::serviceStates()[L"Spooler"]=SERVIC
 static void stopTimeoutStopsTheFix(){fresh();fake::serviceStates()[L"Spooler"]=SERVICE_RUNNING;fake::hangingServices().insert(L"Spooler");fake::files()[L"C:\\Fake\\Spool\\a.spl"]="x";
  Fix f{9052,L"Spool",L"",{{StepKind::ServiceControl,L"Spooler",L"stop"},{StepKind::FileOp,L"C:\\Fake\\Spool",L"deleteContents"}}};std::vector<journal::Entry> session;
  const auto o=run(f,session);CHECK(!o.ok&&o.error==ERROR_SERVICE_REQUEST_TIMEOUT&&o.stepsRun==0&&has(o.failedStep,L"Stop service Spooler"));
- CHECK(fake::files().count(L"C:\\Fake\\Spool\\a.spl")==1&&session.empty()&&fake::serviceStates()[L"Spooler"]==SERVICE_RUNNING);}
+ CHECK(fake::files().count(L"C:\\Fake\\Spool\\a.spl")==1&&session.empty()&&fake::serviceStates()[L"Spooler"]==SERVICE_STOP_PENDING);
+ // The stop was sent, so it still ends later: the fix starts the service again, and Undo has nothing to stop.
+ fake::serviceStates()[L"Spooler"]=SERVICE_RUNNING;f.steps.push_back({StepKind::ServiceControl,L"Spooler",L"start"});
+ const auto again=run(f,session);bool told=false;for(auto&n:again.notes)told=told||has(n,L"still ran: Start service Spooler");
+ CHECK(!again.ok&&told&&session.empty()&&fake::serviceStates()[L"Spooler"]==SERVICE_RUNNING);}
 
 // Windows rebuilds a renamed SoftwareDistribution/catroot2 once its service starts again: Undo all must still finish.
 static void renameUndoAfterRebuild(){fresh();fake::serviceStates()[L"wuauserv"]=SERVICE_RUNNING;fake::files()[L"C:\\Fake\\SD\\x"]="old";
@@ -256,7 +261,7 @@ static void ffsRowsMatchChecklist(){fresh();
  expectStep(p,0,StepKind::ServiceControl,L"Spooler",L"stop");expectStep(p,1,StepKind::FileOp,L"%SystemRoot%\\System32\\spool\\PRINTERS",L"deleteContents");expectStep(p,2,StepKind::ServiceControl,L"Spooler",L"start");
  const auto*t=findP(9014);CHECK(t&&t->steps.size()==3&&std::wstring(t->name)==L"Reset TCP/IP only");expectStep(t,0,StepKind::Command,L"\"%SystemRoot%\\System32\\ipconfig.exe\" /release");expectStep(t,1,StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" int ip reset");expectStep(t,2,StepKind::Command,L"\"%SystemRoot%\\System32\\ipconfig.exe\" /renew");
  const auto*w=findP(9015);CHECK(w&&w->steps.size()==1&&std::wstring(w->name)==L"Reset Winsock only");expectStep(w,0,StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" winsock reset");
- CHECK(t&&w&&std::wstring(t->summary)==L"Restart Windows to finish."&&std::wstring(w->summary)==L"Restart Windows to finish.");
+ CHECK(t&&w&&has(t->summary,L"TCP/IP settings")&&has(t->summary,L"Restart Windows to finish.")&&has(w->summary,L"Resets Winsock")&&has(w->summary,L"Restart Windows to finish."));
  const auto*m=findP(9017);CHECK(m&&m->steps.size()==4&&std::wstring(m->name)==L"Windows Installer (MSI) Fix");
  expectStep(m,0,StepKind::ServiceControl,L"msiserver",L"stop");expectStep(m,1,StepKind::Command,L"\"%SystemRoot%\\System32\\msiexec.exe\" /unreg");expectStep(m,2,StepKind::Command,L"\"%SystemRoot%\\System32\\msiexec.exe\" /regserver");expectStep(m,3,StepKind::ServiceStartType,L"msiserver");CHECK(m&&m->steps[3].data==SERVICE_DEMAND_START);
  CHECK(findP(3391)&&std::wstring(findP(3391)->group)==L"Repairs"&&std::wstring(findP(2961)->group)==L"Display"&&findP(9006)&&std::wstring(findP(9006)->group)==L"FFS"&&!findP(9004)&&!findP(9013));}
@@ -284,6 +289,29 @@ static void filterScanIgnoresCaseAndAutocheck(){fresh();seedService(L"Ntfs");
  seedClass(L"{A}",L"UpperFilters",{L"NTFS",L"AutoCheck",L"autocheck"});seedClass(L"{B}",L"LowerFilters",{L"ntfs"});
  CHECK(filterSteps().empty());}
 
+// regedit stores an emptied list as one zero (2 bytes). One such class must not stop the check of all the others.
+static void filterScanAcceptsEmptyList(){fresh();seedService(L"volsnap");
+ Val empty;empty.type=REG_MULTI_SZ;empty.bytes.assign(2,'\0');fake::keys()[CLS+L"{A}"][L"UpperFilters"]=empty;
+ seedClass(L"{B}",L"UpperFilters",{L"GoneDriver",L"volsnap"});
+ CHECK(!scanFilters().error&&scanFilters().steps.size()==1&&checkFix(*findP(9006)).health==Health::Problem);
+ std::vector<journal::Entry> s;CHECK(run(*findP(9006),s).ok&&checkFix(*findP(9006)).health==Health::Healthy);
+ const std::wstring one(L"volsnap\0",8);Val single;single.type=REG_MULTI_SZ;single.bytes.assign(reinterpret_cast<const char*>(one.data()),16);
+ fake::keys()[CLS+L"{A}"][L"UpperFilters"]=single;CHECK(!scanFilters().error); // the list's own end is missing
+ single.bytes.resize(14);fake::keys()[CLS+L"{A}"][L"UpperFilters"]=single;CHECK(scanFilters().error==ERROR_INVALID_DATA);} // a name cut short is still refused
+// netsh int ip reset ends with 1 on every Windows 10 and 11: Windows refuses one protected key, the rest is reset.
+static void tcpResetSucceedsWithExitOne(){fresh();std::wstring said;for(int i=0;i<20;++i)said+=L"Resetting , OK!\r\n";
+ fake::outputs().push_back({L"int ip reset",{{said+L"Resetting , failed.\r\nAccess is denied.\r\nRestart the computer to complete this action.\r\n"},1,nullptr}});
+ std::vector<journal::Entry> s;auto o=run(*findP(9014),s);CHECK(o.ok&&o.stepsRun==3&&o.notes.size()==1&&has(resultText(*findP(9014),o),L"done, 3 steps. Restart needed"));
+ fresh();s.clear();fake::outputs().push_back({L"int ip reset",{{L"The requested operation requires elevation.\r\n"},1,nullptr}});
+ o=run(*findP(9014),s);CHECK(!o.ok&&o.error==1);}
+// Windows 11 starts Network Location Awareness when needed; Windows 10 starts it with Windows. Both are defaults.
+static void networkLocationManualIsDefault(){fresh();for(auto&s:findP(3393)->steps)fake::services()[s.target]=s.data;fake::services()[L"NlaSvc"]=SERVICE_DEMAND_START;
+ std::vector<journal::Entry> s;CHECK(has(review({findP(3393)}),L"NlaSvc: start type Manual, already a Windows default")&&run(*findP(3393),s).ok&&s.empty()&&fake::services()[L"NlaSvc"]==SERVICE_DEMAND_START);
+ fake::services()[L"NlaSvc"]=SERVICE_DISABLED;CHECK(checkFix(*findP(3393)).health==Health::Problem&&run(*findP(3393),s).ok&&fake::services()[L"NlaSvc"]==SERVICE_AUTO_START);}
+// Text without its closing zero keeps its last letter; text with no bytes at all is empty.
+static void registryTextWithoutTerminator(){Val v=szVal(L"exefile");v.bytes.resize(v.bytes.size()-2);CHECK(valText(v)==L"exefile");v.bytes.clear();CHECK(valText(v).empty());
+ fresh();fake::keys()[L"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\a.exe"][L"Debugger"]=v;CHECK(hijacks().empty());}
+static void hostsWithByteOrderMark(){fresh();fake::files()[sysPath(L"%SystemRoot%\\System32\\drivers\\etc\\hosts")]="\xEF\xBB\xBF# Copyright\r\n# x\r\n";CHECK(checkFix(*findP(9008)).health==Health::Healthy);}
 static void noInvalidFiltersCannotRun(){fresh();seedService(L"volsnap");seedClass(L"{A}",L"UpperFilters",{L"volsnap"});
  const auto*f=findP(9006);CHECK(f&&f->steps.empty()&&!runnable(*f)&&has(review({f}),L"All driver classes have valid upper and lower filters."));
  CHECK(!runnable(*findP(2961))&&runnable(*findP(9001)));}
@@ -570,7 +598,14 @@ static void desktopFollowsKnownFolder(){fresh();fake::desktopText()=L"C:\\Profil
  const auto*f=find(3287);CHECK(f&&has(review({f},1),L"C:\\Profiles\\Test\\OneDrive\\Desktop\\new.txt")&&!has(review({f},1),L"old.txt"));std::vector<journal::Entry> s;
  CHECK(run(*f,s,1).ok&&fake::attrs()[L"C:\\Profiles\\Test\\OneDrive\\Desktop\\new.txt"]==FILE_ATTRIBUTE_NORMAL&&fake::attrs()[L"C:\\Profiles\\Test\\Desktop\\old.txt"]==FILE_ATTRIBUTE_HIDDEN);
  fresh();fake::desktopText()=L"D:\\Desk";fake::attrs()[L"D:\\Desk\\x.txt"]=FILE_ATTRIBUTE_HIDDEN;CHECK(!safeDir(expand(L"%DESKTOP%"))&&has(review({find(3287)},1),L"Skipped: this is not a safe folder path"));
- s.clear();CHECK(run(*find(3287),s,1).ok&&fake::attrs()[L"D:\\Desk\\x.txt"]==FILE_ATTRIBUTE_HIDDEN);}
+ s.clear();CHECK(run(*find(3287),s,1).ok&&fake::attrs()[L"D:\\Desk\\x.txt"]==FILE_ATTRIBUTE_HIDDEN);
+ // Documents, Downloads, Pictures, Music and Videos follow the same rule.
+ for(auto&u:userFolders){fresh();const std::wstring home=L"C:\\Profiles\\Test\\",moved=home+L"OneDrive\\"+u.name;
+  fake::movedFolders()[u.name]=moved;fake::attrs()[moved+L"\\new.txt"]=fake::attrs()[home+u.name+L"\\old.txt"]=FILE_ATTRIBUTE_HIDDEN;
+  s.clear();CHECK(run(*find(3287),s,1).ok&&fake::attrs()[moved+L"\\new.txt"]==FILE_ATTRIBUTE_NORMAL&&fake::attrs()[home+u.name+L"\\old.txt"]==FILE_ATTRIBUTE_HIDDEN);
+  fresh();fake::movedFolders()[u.name]=L"D:\\Data";fake::attrs()[L"D:\\Data\\x.txt"]=FILE_ATTRIBUTE_HIDDEN;
+  s.clear();CHECK(run(*find(3287),s,1).ok&&fake::attrs()[L"D:\\Data\\x.txt"]==FILE_ATTRIBUTE_HIDDEN);}
+ fresh();fake::screenUser()=L"Pat";CHECK(perAccount(*find(3287))&&has(checkFix(*find(3287)).why,L"not to Pat"));}
 // File Association Fix repairs the machine registration only: a per-user choice is reported, never deleted; Explorer hears about the change and its Undo.
 static void associationsKeepUserChoice(){fresh();const std::wstring choice=L"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.reg\\UserChoice";
  fake::keys()[choice][L"ProgId"]=szVal(L"Notepad++.reg");const auto*f=find(3289);
@@ -653,7 +688,7 @@ static void removeTree(const std::wstring&d){WIN32_FIND_DATAW f{};HANDLE h=FindF
  const auto p=d+L"\\"+n;if(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)removeTree(p);else DeleteFileW(p.c_str());}while(FindNextFileW(h,&f));FindClose(h);}RemoveDirectoryW(d.c_str());}
 static std::shared_ptr<Run> newRunFor(std::uint64_t ms=job_findings::detail::nowMs()){auto r=std::make_shared<Run>();r->id=job_findings::detail::newId();r->createdMs=ms;return r;}
 static void recordsRoundTrip(){
- auto r=newRunFor();r->pe=true;r->from=std::wstring(32,L'a');
+ auto r=newRunFor();r->pe=true;r->from=std::wstring(32,L'a');r->job=std::wstring(32,L'b');
  fixmere_repair_undo::FixRun f;f.id=9008;f.name=L"Hosts File Reset";f.check=L"Worth a look.\tTabs % and\r\nnew lines";f.ran=f.ok=f.restart=true;f.result=L"done, 2 steps";f.notes={L"skipped (protected): BFE"};r->fixes.push_back(f);
  auto reg=std::make_shared<Change>();reg->fix=9008;reg->kind=Kind::Registry;reg->what=L"Set HKCU\\T\\v = 1";reg->target=L"HKCU\\T";reg->name=L"v%\t";reg->before={true,REG_DWORD,std::string("\0\1\2\3",4)};reg->after={true,REG_SZ,"x"};r->changes.push_back(reg);
  auto del=std::make_shared<Change>();del->kind=Kind::RegistryDeleted;del->state=State::Pending;del->target=L"HKCU\\D";del->values={{L"a",{true,REG_DWORD,"1234"}},{L"",{true,REG_SZ,""}}};r->changes.push_back(del);
@@ -661,7 +696,8 @@ static void recordsRoundTrip(){
  auto fc=std::make_shared<Change>();fc->kind=Kind::File;fc->target=L"C:\\hosts";fc->file=std::make_shared<FileChange>();fc->file->existed=true;fc->file->version.nFileIndexLow=7;fc->file->version.dwVolumeSerialNumber=99;fc->file->beforeVersion.nFileIndexHigh=3;
  fc->file->metadata.LastWriteTime.QuadPart=123456789;fc->file->metadata.FileAttributes=0x20;r->changes.push_back(fc);
  Run back;CHECK(fixmere_repair_undo::parse(fixmere_repair_undo::serialise(*r),back));
- CHECK(back.id==r->id&&back.createdMs==r->createdMs&&back.pe&&back.from==r->from&&!back.damaged);
+ CHECK(back.id==r->id&&back.createdMs==r->createdMs&&back.pe&&back.from==r->from&&back.job==r->job&&!back.damaged);
+ {const auto id=std::string(32,'1');for(const char*end:{"","\t"}){Run old;CHECK(fixmere_repair_undo::parse("Fixmere Repair undo 1\nrun\t"+id+"\t5\t0\t"+end+"\n",old)&&!old.damaged&&old.job.empty());}} // saved before the job was kept
  CHECK(back.fixes.size()==1&&back.fixes[0].check==f.check&&back.fixes[0].restart&&back.fixes[0].notes==f.notes&&back.fixes[0].result==f.result);
  CHECK(back.changes.size()==4&&back.changes[0]->name==L"v%\t"&&back.changes[0]->before.bytes==reg->before.bytes&&back.changes[0]->after.type==REG_SZ&&back.changes[0]->fix==9008);
  CHECK(back.changes[1]->state==State::Pending&&back.changes[1]->values.size()==2&&back.changes[1]->values[0].second.bytes=="1234"&&back.changes[1]->values[1].second.present);
@@ -777,9 +813,15 @@ static void repairText(){
  CHECK(sfr::lastPercent(L"[==========                 18.4%                          ]")==184&&sfr::lastPercent(L"Verification 45% complete.")==450);
  CHECK(sfr::lastPercent(L"[=====100.0%=====]\r\nThe restore operation completed successfully.")==1000&&sfr::lastPercent(L"no progress yet")==-1&&sfr::lastPercent(L"%")==-1&&sfr::lastPercent(L"5.%")==50);
  CHECK(sfr::lastPercent(L"\u00dcberpr\u00fcfung 45 % abgeschlossen.")==450&&sfr::lastPercent(L"V\u00e9rification 100\u00a0% termin\u00e9e.")==1000&&sfr::lastPercent(L"12,5\u202f%")==125&&sfr::lastPercent(L"a %")==-1);
+ // Turkish writes the sign first; Russian, Greek or Chinese text is UTF-16 with few zero bytes.
+ CHECK(sfr::lastPercent(L"Do\u011frulama %45 tamamland\u0131.")==450&&sfr::lastPercent(L"Do\u011frulama %45 tamamland\u0131.\r\nDo\u011frulama %100 tamamland\u0131.")==1000&&sfr::lastPercent(L"10% %")==100&&sfr::lastPercent(L"45% 7")==450);
+ const std::wstring russian=L"\u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430\u0432\u0441\u0435\u0445\u0441\u0438\u0441\u0442\u0435\u043c\u043d\u044b\u0445 100% \u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u0430\u0444\u0430\u0439\u043b\u043e\u0432.";
+ const auto read=sfr::decode(std::string(reinterpret_cast<const char*>(russian.data()),russian.size()*2));CHECK(read==russian&&sfr::lastPercent(read)==1000);
  const std::wstring wim=L"Deployment Image Servicing and Management tool\r\nVersion: 10.0.26100.1\r\n\r\nDetails for image : D:\\sources\\install.wim\r\n\r\nIndex : 6\r\nName : Windows 11 Pro\r\nEdition : Professional\r\nVersion : 10.0.22631\r\n";
  CHECK(sfr::field(wim,L"Edition")==L"Professional"&&sfr::field(wim,L"Version")==L"10.0.22631"&&sfr::field(wim,L"Current Edition").empty()); // DISM's own Version: comes first; the image's is last
  CHECK(sfr::build(L"10.0.22631.2861")==L"10.0.22631"&&sfr::build(L"10.0.22631")==L"10.0.22631");
+ CHECK(sfr::mediaBuild(L"10.0.19045.3803")==L"10.0.19041"&&sfr::mediaBuild(L"10.0.19041")==L"10.0.19041"&&sfr::mediaBuild(L"10.0.22631")==L"10.0.22621"&&sfr::mediaBuild(L"10.0.26200.1")==L"10.0.26100"&&sfr::mediaBuild(L"10.0.26300")==L"10.0.26100");
+ for(auto own:{L"10.0.19044.1",L"10.0.22000",L"10.0.22621",L"10.0.26100",L"10.0.17763",L"10.0.28000"})CHECK(sfr::mediaBuild(own)==(std::wstring(own)==L"10.0.19044.1"?L"10.0.19041":own));
  CHECK(sfr::needsMedia(0x800F081F)&&sfr::needsMedia(0x800F0906)&&!sfr::needsMedia(0)&&!sfr::needsMedia(ERROR_ACCESS_DENIED));
  CHECK(sfr::sourceSpec(L"D:\\sources\\install.wim",6)==L"WIM:D:\\sources\\install.wim:6"&&sfr::sourceSpec(L"E:\\sources\\install.ESD",1)==L"ESD:E:\\sources\\install.ESD:1");
  const std::string wide("V\0e\0r\0i\0f\0y\0 \0004\0005\0%\0",20);CHECK(sfr::decode(wide)==L"Verify 45%"&&sfr::decode("12.5%")==L"12.5%");
@@ -835,6 +877,20 @@ static void repairNeedsMedia(){fresh();cleanRepair();const Fix f=repairFix();
  fake::outputs().push_back({L"/Index:1",{{L"Version: 10.0.26100.1\r\nEdition : Professional\r\nVersion : 10.0.26100\r\n"},0,nullptr}});
  fake::outputs().push_back({L"/Index:2",{{L""},87,nullptr}});
  o=run(f,session);CHECK(!o.ok&&has(o.detail,L"is not Professional 10.0.22631")&&ranWith(L"/RestoreHealth")==0&&ranWith(L"/Get-WimInfo")==2);
+ // Windows 10 22H2 is an enablement package: its media says 19041. The same files, so it fits; another edition or Windows does not.
+ const struct{const wchar_t*edition,*version;bool fits;}media[]={{L"Professional",L"10.0.19041",true},{L"Core",L"10.0.19041",false},{L"Professional",L"10.0.22621",false}};
+ for(auto&m:media){
+  fresh();repair::useMedia=true;fake::files()[L"E:\\sources\\install.wim"]="wim";
+  fake::outputs().push_back({L"/Get-CurrentEdition",{{L"Image Version: 10.0.19045.3803\r\nCurrent Edition : Professional\r\n"},0,nullptr}});
+  fake::outputs().push_back({L"/Index:1",{{std::wstring(L"Edition : ")+m.edition+L"\r\nVersion : "+m.version+L"\r\n"},0,nullptr}});
+  fake::outputs().push_back({L"/Index:2",{{L""},87,nullptr}});
+  o=run(f,session);CHECK((ranWith(L"/RestoreHealth")==1)==m.fits&&has(o.detail,L"is not Professional 10.0.19045")!=m.fits);
+ }
+ // Media that is too slow is not called another version
+ fresh();repair::useMedia=true;fake::files()[L"E:\\sources\\install.wim"]="wim";
+ fake::outputs().push_back({L"/Get-CurrentEdition",{{L"Image Version: 10.0.22631.2861\r\nCurrent Edition : Professional\r\n"},0,nullptr}});
+ fake::outputs().push_back({L"/Index:1",{{L""},ERROR_TIMEOUT,nullptr}});
+ o=run(f,session);CHECK(!o.ok&&has(o.detail,L"did not finish reading E:\\sources\\install.wim")&&!has(o.detail,L"is not Professional")&&ranWith(L"/RestoreHealth")==0);
  // The second image matches: DISM uses it, then SFC runs
  fresh();repair::useMedia=true;fake::files()[L"E:\\sources\\install.wim"]="wim";
  fake::outputs().push_back({L"/Get-CurrentEdition",{{L"Image Version: 10.0.22631.2861\r\nCurrent Edition : Professional\r\n"},0,nullptr}});
@@ -935,6 +991,17 @@ static void hiveMountsAreOwned(){fresh();
  CHECK(offline::open(L"D:\\Windows")==ERROR_ACCESS_DENIED&&!offline::state().on&&fake::hives()==std::vector<std::wstring>{foreign});
  CHECK(offline::open(L"D:\\Windows")==0&&offline::state().softwareMount!=before&&fake::hives().size()==3);
  CHECK(offline::close()==0&&fake::hives()==std::vector<std::wstring>{foreign});}
+// Windows Update stops by itself when idle: that change is already undone, and the older ones still go back.
+static void undoServiceAlreadyBack(){fresh();fake::serviceStates()[L"wuauserv"]=SERVICE_STOPPED;
+ Change c;c.kind=Kind::ServiceState;c.target=L"wuauserv";c.oldNumber=SERVICE_STOPPED;c.newNumber=SERVICE_RUNNING;
+ CHECK(putBack(c)==0&&has(c.note,L"already back")&&fake::serviceStates()[L"wuauserv"]==SERVICE_STOPPED);
+ fake::serviceStates()[L"wuauserv"]=SERVICE_RUNNING;CHECK(putBack(c)==0&&fake::serviceStates()[L"wuauserv"]==SERVICE_STOPPED);
+ fake::serviceStates()[L"wuauserv"]=SERVICE_STOP_PENDING;CHECK(putBack(c)==1);}
+// The clock is corrected after a repair: by years in either direction.
+static void undoAfterClockChange(){const auto now=job_findings::detail::nowMs();constexpr std::uint64_t year=365ull*86400000;
+ auto r=newRunFor(now);r->changes.push_back(change(Kind::RegistryDeleted,L"x"));r->changes[0]->state=ChangeState::Done;
+ CHECK(fixmere_repair_undo::undoable(*r,now-2*year)&&!fixmere_repair_undo::undoable(*r,now+2*year));
+ r->startedTick=GetTickCount64();CHECK(fixmere_repair_undo::undoable(*r,now+2*year)&&fixmere_repair_undo::undoable(*r,now-2*year));}
 static void undoAgeLimit(){fresh();fixmere_repair_undo::Store store;store.clear();
  const auto now=job_findings::detail::nowMs();constexpr std::uint64_t day=86400000;
  auto r=newRunFor(now-29*day);auto c=std::make_shared<Change>();c->kind=Kind::RegistryDeleted;
@@ -962,9 +1029,10 @@ static void bluetoothAndAudio(){fresh();fake::services()[L"bthserv"]=SERVICE_DIS
 static void cameraMicPrivacy(){fresh();const auto*f=findP(9045);const std::wstring cs=L"\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\",pol=L"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\AppPrivacy";
  fake::keys()[L"HKLM"+cs+L"webcam"][L"Value"]=sz(L"Allow");CHECK(checkFix(*f).health==Health::Healthy);
  fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"]=sz(L"Deny");fake::keys()[pol][L"LetAppsAccessCamera"]=fake::dword(2);
- CHECK(checkFix(*f).health==Health::Problem&&has(checkFix(*f).why,L"\"Deny\""));
+ CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"\"Deny\"")&&has(checkFix(*f).why,L"on purpose")); // someone's own privacy choice: never part of Fix recommended
  std::vector<journal::Entry> s;CHECK(run(*f,s).ok&&valText(fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"])==L"Allow"&&fake::keys()[pol].empty()&&checkFix(*f).health==Health::Healthy);
- CHECK(undoAll(s)==0&&valText(fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"])==L"Deny"&&regDword(pol.c_str(),L"LetAppsAccessCamera")==2);}
+ CHECK(undoAll(s)==0&&valText(fake::keys()[L"HKCU"+cs+L"microphone"][L"Value"])==L"Deny"&&regDword(pol.c_str(),L"LetAppsAccessCamera")==2);
+ fresh();fake::keys()[pol][L"LetAppsAccessCamera"]=fake::dword(1);CHECK(checkFix(*f).health==Health::Healthy);} // 1 allows every app: nothing is blocked
 static void c3Flags(){fresh();const std::set<unsigned> restart{9037u,kProfileFix,9040u};
  for(unsigned id:{9033u,9034u,9035u,9036u,9037u,kProfileFix,9039u,9040u,kGroupPolicyFix}){auto f=findP(id);CHECK(f&&f->hideInPe&&!f->policy&&f->restartNeeded==(restart.count(id)==1));}
  CHECK(scanned(kProfileFix)&&perAccount(*findP(9034))&&perAccount(*findP(9037))&&!perAccount(*findP(9036))&&undoable(*findP(9040))&&undoable(*findP(kGroupPolicyFix))&&!undoable(*findP(9037))&&!undoable(*findP(kProfileFix))&&!undoable(*findP(kSafeModeFix))&&undoable(*findP(kHijackFix)));}
@@ -1083,6 +1151,10 @@ static void stuckInSafeMode(){fresh();const auto*f=findP(kSafeModeFix);
  Fix plan=*f;plan.steps=scan(f->id);CHECK(plan.steps.size()==2&&has(plan.steps[0].target,L"bcdedit.exe\" /deletevalue {current} safeboot")&&has(plan.steps[1].target,L"/deletevalue {current} safebootalternateshell"));
  fake::commands().clear();std::vector<journal::Entry> session;CHECK(run(plan,session).ok&&fake::commands().size()==2&&!undoable(plan));
  fresh();fake::outputs().push_back({L"/enum {current}",{{L"identifier              {current}\r\ndescription             Windows 11\r\n"},0,nullptr}});CHECK(checkFix(*f).health==Health::Healthy&&scan(f->id).empty());
+ Fix none=*f;const auto shown=review({&none});CHECK(has(shown,L"No Safe Mode setting was found")&&!has(shown,L"Can be undone: yes"));
+ fresh();CHECK(checkFix(*f).health==Health::Unknown); // no text at all is not "healthy"
+ /* the real pipe: a short command that ends while we wait keeps its text */
+ size_t kept=0;for(int i=0;i<150;++i)kept+=has(sys::stream(L"cmd.exe /d /c echo waymere",{},15000).output,L"waymere");CHECK(kept==150);
  fresh();fake::outputs().push_back({L"/enum {current}",{{L"The boot configuration data store could not be opened."},1,nullptr}});CHECK(checkFix(*f).health==Health::Unknown&&scan(f->id).empty());}
 static void checkDiskNextStart(){fresh();const auto*f=findP(kCheckDiskFix);const std::wstring key=L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager";
  fake::keys()[key][L"BootExecute"]=stepVal({StepKind::RegistrySet,L"",L"",0,L"autocheck autochk *|avscan /boot",0,REG_MULTI_SZ});
@@ -1102,6 +1174,9 @@ static void unblockTools(){fresh();const auto*f=findP(9024);const std::wstring h
  fake::domain()=true;CHECK(checkFix(*f).health==Health::Warning&&has(checkFix(*f).why,L"in a domain"));fake::domain()=false;
  std::vector<journal::Entry> session;CHECK(run(*f,session).ok&&fake::keys()[hkcu].empty()&&fake::keys()[cmd].empty()&&checkFix(*f).health==Health::Healthy);
  fake::screenUser()=L"Pat";{const auto c=checkFix(*f);CHECK(c.health==Health::Warning&&has(c.why,L"apply to Technician, the account Fixmere Repair runs as, not to Pat"));} // elevated for another account: no false OK
+ fake::screenUser()=L"OFFICE\\technician";CHECK(has(checkFix(*f).why,L"apply to PC\\Technician, the account Fixmere Repair runs as, not to OFFICE\\technician")); // the same name in a domain is another account
+ fake::screenUser()=L"OFFICE\\Pat";CHECK(has(checkFix(*f).why,L"apply to Technician, the account Fixmere Repair runs as, not to Pat."));
+ fake::screenUser()=L"pc\\technician";CHECK(checkFix(*f).health==Health::Healthy);
  fake::screenUser()=L"technician";CHECK(checkFix(*f).health==Health::Healthy&&checkFix(*findP(9025)).health==Health::Healthy);fake::screenUser().clear(); // same account; 9025 has no HKCU step
  CHECK(undoAll(session)==0&&regDword(hkcu.c_str(),L"DisableRegistryTools")==1&&regDword(cmd.c_str(),L"DisableCMD")==2&&fake::keys()[hkcu].count(L"DisableTaskMgr"));}
 static void defenderLeftovers(){fresh();const auto*f=findP(9025);const std::wstring def=L"HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows Defender";
@@ -1154,7 +1229,7 @@ static void crashSetup(){
  mode=dwordVal(7);CHECK(!matchesReview(f)&&!run(f,session).ok&&session.empty());
  fakeCapacity={};
 }
-int main(){crashSetup();offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();associationsClearOwnChoice();fixesClearTheirOwnWarning();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
+int main(){crashSetup();offlineWindows();savedRunMatchesInstallation();hiveMountsAreOwned();undoAgeLimit();undoServiceAlreadyBack();undoAfterClockChange();c4Flags();ghostScan();bluetoothAndAudio();cameraMicPrivacy();c3Flags();wmiRepair();storeFixes();searchIndexRebuild();iconCacheAtRestart();temporaryProfile();timeSync();pageFileReset();groupPolicyReset();c2Flags();proxyReset();dnsAndNcsi();firewallReset();bitsAndDeliveryOptimization();c1Flags();fastStartupOff();stuckInSafeMode();checkDiskNextStart();unblockTools();defenderLeftovers();imageHijack();winlogonRestore();repairText();repairOnline();repairNeedsMedia();repairOffline();repairStopsAndFailures();recordsRoundTrip();undoAfterClosing();undoRefusesLaterChange();undoRefusesRecreatedValue();pendingRecords();fileUndoAcrossSavedRuns();storeKeepsThirtyDays();successiveFileUndo();fileUndoOnScratch();guardedFilePublication();undoRefusesChangedRegistryValue();desktopFollowsKnownFolder();associationsKeepUserChoice();associationsClearOwnChoice();fixesClearTheirOwnWarning();commandFailureKeepsOutput();attributeContainmentUsesNormalizedBoundaries();attributeParentSwapIsRefused();undoBackupLivesInMemory();expandIsStrict();attributeWalkRefusesRedirectedRoot();startThatStaysStoppedFails();commandsUseFullPaths();userFoldersIgnoreEnvironment();nativePathNeedsLeftBoundary();pendingServiceIsPolled();reviewWarnsOfRunningDependents();reviewSaysMissingHostsCopyIsSkipped();windowsFolderIgnoresEnvironment();ffsRowsMatchChecklist();combinationsConcatenate();filterScanFindsInvalid();filterScanIgnoresCaseAndAutocheck();noInvalidFiltersCannotRun();filterScanAcceptsEmptyList();tcpResetSucceedsWithExitOne();networkLocationManualIsDefault();registryTextWithoutTerminator();hostsWithByteOrderMark();hostsResetBacksUpThenWrites();renameTwiceUsesNextFreeName();hostsBackupNeverOverwritten();hostsResetWithNoHostsFile();spoolerCleanupStopsDeletesStarts();restartNeededFlagged();noLeaveOutItems();
  catalogMatchesChecklist();reviewNamesEveryChange();runJournalsBeforeChange();failureStopsAndUndoesOnlyRun();commandMarkedPermanent();benchLogLine();optionalStepsSkippedUnlessChosen();affectedCountAndAttributeUndo();hiddenSubfoldersAreUnhidden();undoRestoresEveryKind();protectedServiceIsSkippedNotFailed();fileWriteUndoUsesBackupCopy();nativePathMapsSystem32WhenWow64();quotedSystem32CommandMapped();deleteValidatesAllDirsFirst();deleteRefusesUnsafeTargets();reviewListsFilesThatWouldChange();
  presetsExact();unsupportedRefusedBeforeChange();revertsWithoutInput();keepCancels();keepPersists();
  stopThenStartUndo();stopTimeoutStopsTheFix();renameUndoAfterRebuild();failedStepStillRestartsServices();alreadyStoppedRecordsNothing();missingServiceSkippedWithNote();copyStepUndo();subkeysFromFake();

@@ -376,9 +376,10 @@ public:
    discoverMemory(500,GetTickCount64());return;
   }
   if(vendor==temps::Other){notes.push_back(L"Memory temperature: this processor's memory bus is not supported");return;}
-  if(!smbDevice.open()||!smbDevice.load(folder+(vendor==temps::Intel?L"SmbusI801.bin":L"SmbusPIIX4.bin"))){
+  const auto module=folder+(vendor==temps::Intel?L"SmbusI801.bin":L"SmbusPIIX4.bin");
+  if(!smbDevice.open()||!smbDevice.load(module)){
    smbDevice.close();
-   notes.push_back(L"Memory temperature: PawnIO found no memory bus it supports on this chipset");return;
+   notes.push_back(L"Memory temperature: "+(GetFileAttributesW(module.c_str())==INVALID_FILE_ATTRIBUTES?temps::loadFailure(module):std::wstring(L"PawnIO found no memory bus it supports on this chipset")));return;
   }
   bus=smbus(smbDevice);
   smb.emplace(L"Global\\Access_SMBUS.HTP.Method");

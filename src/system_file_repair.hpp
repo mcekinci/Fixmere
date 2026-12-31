@@ -35,16 +35,17 @@ inline bool needsMedia(DWORD code){return code==0x800F081F||code==0x800F0906||co
 // SFC writes UTF-16 when its output goes to a pipe, DISM the console code page.
 inline std::wstring decode(const std::string& bytes){
  size_t zeros=0;for(size_t i=1;i<bytes.size();i+=2)if(!bytes[i])++zeros;
- if(bytes.size()>=2&&zeros*4>=bytes.size()){std::wstring w(bytes.size()/2,L'\0');memcpy(w.data(),bytes.data(),w.size()*2);return w;}
+ if(zeros){ /* text in a code page has no zero byte; the spaces, digits and line ends of UTF-16 have one in every alphabet */std::wstring w(bytes.size()/2,L'\0');memcpy(w.data(),bytes.data(),w.size()*2);return w;}
  const int n=MultiByteToWideChar(CP_OEMCP,0,bytes.data(),int(bytes.size()),nullptr,0);std::wstring out(size_t(n>0?n:0),L'\0');
  if(n>0)MultiByteToWideChar(CP_OEMCP,0,bytes.data(),int(bytes.size()),out.data(),n);return out;}
 // The last "18.4%", "45%" or "45 %" in a piece of output, as permille; -1 when there is none. SFC has no /English:
-// German and French Windows put a (non-breaking) space before the %, and some write a decimal comma.
+// German and French Windows put a (non-breaking) space before the %, some write a decimal comma, and Turkish puts the % first ("%45").
 inline int lastPercent(const std::wstring& text){
  for(size_t p=text.size();p-->0;){
   if(text[p]!=L'%')continue;
   size_t e=p;while(e>0&&(text[e-1]==L' '||text[e-1]==L'\u00A0'||text[e-1]==L'\u202F'))--e;
   size_t b=e;while(b>0&&(iswdigit(text[b-1])||text[b-1]==L'.'||text[b-1]==L','))--b;
+  if(b==e){b=p+1;e=b;while(e<text.size()&&iswdigit(text[e]))++e;if(e==text.size())continue;} /* a number at the very end may still be coming in */
   if(b==e||!iswdigit(text[b]))continue;
   std::wstring number=text.substr(b,e-b);std::replace(number.begin(),number.end(),L',',L'.');
   const double v=_wtof(number.c_str());
@@ -64,6 +65,14 @@ inline std::wstring field(const std::wstring& text,const wchar_t* label){
  return found;}
 // "10.0.22631.2861" and "10.0.22631" are the same build: the media must match it.
 inline std::wstring build(const std::wstring& version){size_t dots=0,i=0;for(;i<version.size();++i)if(version[i]==L'.'&&++dots==3)break;return version.substr(0,i);}
+
+// The build the installation media of a Windows version carries. 19042-19045, 22631 and 26200/26300 are enablement packages: the
+// same component store as the version before them, so media can name either build.
+inline std::wstring mediaBuild(const std::wstring& version){
+ const auto own=build(version);
+ if(own==L"10.0.19042"||own==L"10.0.19043"||own==L"10.0.19044"||own==L"10.0.19045")return L"10.0.19041";
+ if(own==L"10.0.22631")return L"10.0.22621";
+ return own==L"10.0.26200"||own==L"10.0.26300"?L"10.0.26100":own;}
 
 // What SFC did, read from the CBS.log lines it wrote in this run.
 struct Scan{std::vector<std::wstring> repaired,failed;bool verified=false;};

@@ -5,7 +5,9 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include "filesystem_root.hpp"
+#include "cloud_files.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <map>
 #include <string>
@@ -16,34 +18,37 @@ namespace checksum_list {
 enum class Kind { Missing, Changed, Extra, Unreadable };
 struct Problem { std::wstring relative; Kind kind; DWORD error; };
 struct Result { unsigned files=0; ULONGLONG bytes=0; std::vector<Problem> problems; bool canceled=false,listFailed=false; DWORD listError=0; size_t listErrorLine=0; };
+// How far a run is, for a window that watches from another thread.
+struct Live { std::atomic<unsigned> files{0}; std::atomic<ULONGLONG> bytes{0}; };
 inline std::wstring listPath(std::wstring folder){const bool root=IsFilesystemRoot(folder);while(!folder.empty()&&(folder.back()==L'\\'||folder.back()==L'/'))folder.pop_back();
  return root?folder+L"\\checksums.sha256":folder+L".sha256";}
 // Lowercase hex SHA-256 of a file's data; false (with the Windows error set) when it cannot be read.
-inline bool hashFile(const std::wstring&path,std::wstring&hex,const volatile LONG*cancel,ULONGLONG&bytes){
+inline bool hashFile(const std::wstring&path,std::wstring&hex,const volatile LONG*cancel,ULONGLONG&bytes,Live*live=nullptr){
  HANDLE f=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);if(f==INVALID_HANDLE_VALUE)return false;
  BCRYPT_ALG_HANDLE alg=nullptr;BCRYPT_HASH_HANDLE h=nullptr;bool ok=BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0&&BCryptCreateHash(alg,&h,nullptr,0,nullptr,0,0)>=0;
  std::vector<BYTE> buffer(1<<20);DWORD got=0,error=ok?0:ERROR_NOT_SUPPORTED;
- while(ok){if(cancel&&*cancel){ok=false;error=ERROR_CANCELLED;break;}if(!ReadFile(f,buffer.data(),DWORD(buffer.size()),&got,nullptr)){ok=false;error=GetLastError();break;}if(!got)break;bytes+=got;if(BCryptHashData(h,buffer.data(),got,0)<0){ok=false;error=ERROR_NOT_SUPPORTED;}}
+ while(ok){if(cancel&&*cancel){ok=false;error=ERROR_CANCELLED;break;}if(!ReadFile(f,buffer.data(),DWORD(buffer.size()),&got,nullptr)){ok=false;error=GetLastError();break;}if(!got)break;bytes+=got;if(live)live->bytes+=got;if(BCryptHashData(h,buffer.data(),got,0)<0){ok=false;error=ERROR_NOT_SUPPORTED;}}
  BYTE digest[32]{};if(ok)ok=BCryptFinishHash(h,digest,32,0)>=0;
  if(h)BCryptDestroyHash(h);if(alg)BCryptCloseAlgorithmProvider(alg,0);CloseHandle(f);
  if(!ok){SetLastError(error?error:ERROR_NOT_SUPPORTED);return false;}
+ if(live)++live->files;
  static const wchar_t digits[]=L"0123456789abcdef";hex.clear();for(BYTE b:digest){hex+=digits[b>>4];hex+=digits[b&15];}return true;}
 // Every file under root (relative paths, links skipped), except the list itself. Unreadable folders become problems.
 inline void files(const std::wstring&root,const std::wstring&relative,const std::wstring&skip,std::vector<std::wstring>&out,Result&r,const volatile LONG*cancel,unsigned depth=0){
  if(cancel&&*cancel)return;if(depth>256){r.problems.push_back({relative,Kind::Unreadable,ERROR_DIRECTORY});return;}const auto dir=relative.empty()?root:root+L"\\"+relative;WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((dir+L"\\*").c_str(),&d);
  if(f==INVALID_HANDLE_VALUE){if(GetLastError()!=ERROR_FILE_NOT_FOUND)r.problems.push_back({relative,Kind::Unreadable,GetLastError()});return;}
- do{if(cancel&&*cancel){FindClose(f);return;}const std::wstring n=d.cFileName;if(n==L"."||n==L".."||(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))continue;const auto rel=relative.empty()?n:relative+L"\\"+n;
+ do{if(cancel&&*cancel){FindClose(f);return;}const std::wstring n=d.cFileName;if(n==L"."||n==L".."||(FoundAttributes((root+L"\\"+(relative.empty()?n:relative+L"\\"+n)).c_str(),d)&FILE_ATTRIBUTE_REPARSE_POINT))continue;const auto rel=relative.empty()?n:relative+L"\\"+n;
   if(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)files(root,rel,skip,out,r,cancel,depth+1);else if(_wcsicmp((root+L"\\"+rel).c_str(),skip.c_str()))out.push_back(rel);}while(FindNextFileW(f,&d));
  const DWORD error=GetLastError();FindClose(f);if(error!=ERROR_NO_MORE_FILES)r.problems.push_back({relative,Kind::Unreadable,error});}
 inline std::string utf8(const std::wstring&w){std::string s(size_t(WideCharToMultiByte(CP_UTF8,0,w.c_str(),int(w.size()),nullptr,0,nullptr,nullptr)),'\0');WideCharToMultiByte(CP_UTF8,0,w.c_str(),int(w.size()),s.data(),int(s.size()),nullptr,nullptr);return s;}
 inline std::wstring wide(const std::string&s){std::wstring w(size_t(MultiByteToWideChar(CP_UTF8,0,s.c_str(),int(s.size()),nullptr,0)),L'\0');MultiByteToWideChar(CP_UTF8,0,s.c_str(),int(s.size()),w.data(),int(w.size()));return w;}
 inline std::wstring trimmed(std::wstring folder){while(folder.size()>3&&(folder.back()==L'\\'||folder.back()==L'/'))folder.pop_back();if(folder.size()==3&&folder.back()==L'\\')folder.pop_back();return folder;}
 // Written to a side file and swapped in, so an interrupted run never leaves half a list.
-inline Result create(const std::wstring&folder,const volatile LONG*cancel=nullptr,bool replace=false){Result r;const auto root=trimmed(folder),list=listPath(folder);std::vector<std::wstring> all;files(root,L"",list,all,r,cancel);
+inline Result create(const std::wstring&folder,const volatile LONG*cancel=nullptr,bool replace=false,Live*live=nullptr){Result r;const auto root=trimmed(folder),list=listPath(folder);std::vector<std::wstring> all;files(root,L"",list,all,r,cancel);
  if(cancel&&*cancel){r.canceled=true;return r;}
  if(!r.problems.empty()){r.listFailed=true;r.listError=r.problems.front().error;return r;}
  std::sort(all.begin(),all.end(),[](const std::wstring&a,const std::wstring&b){return _wcsicmp(a.c_str(),b.c_str())<0;});std::string text;
- for(auto&rel:all){if(cancel&&*cancel){r.canceled=true;return r;}std::wstring hex;if(!hashFile(root+L"\\"+rel,hex,cancel,r.bytes)){if(cancel&&*cancel){r.canceled=true;return r;}r.problems.push_back({rel,Kind::Unreadable,GetLastError()});continue;}
+ for(auto&rel:all){if(cancel&&*cancel){r.canceled=true;return r;}std::wstring hex;if(!hashFile(root+L"\\"+rel,hex,cancel,r.bytes,live)){if(cancel&&*cancel){r.canceled=true;return r;}r.problems.push_back({rel,Kind::Unreadable,GetLastError()});continue;}
   auto slash=rel;std::replace(slash.begin(),slash.end(),L'\\',L'/');text+=utf8(hex)+" *"+utf8(slash)+"\n";++r.files;}
  if(cancel&&*cancel){r.canceled=true;return r;}
  if(!r.problems.empty()){r.listFailed=true;r.listError=r.problems.front().error;return r;}
@@ -104,7 +109,7 @@ inline size_t parse(const std::string& text,Entries& entries) {
  return 0;
 }
 
-inline Result verify(const std::wstring&folder,const volatile LONG*cancel=nullptr){
+inline Result verify(const std::wstring&folder,const volatile LONG*cancel=nullptr,Live*live=nullptr){
  Result r;
  const auto root=trimmed(folder),list=listPath(folder);
  HANDLE h=CreateFileW(list.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
@@ -141,7 +146,7 @@ inline Result verify(const std::wstring&folder,const volatile LONG*cancel=nullpt
   const auto want=it->second;
   expected.erase(it);
   std::wstring hex;
-  if(!hashFile(root+L"\\"+rel,hex,cancel,r.bytes)){
+  if(!hashFile(root+L"\\"+rel,hex,cancel,r.bytes,live)){
    if(cancel&&*cancel){r.canceled=true;return r;}
    r.problems.push_back({rel,Kind::Unreadable,GetLastError()});
    continue;

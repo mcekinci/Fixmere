@@ -19,6 +19,7 @@ inline const Drive* sameDrive(const std::vector<Drive>& all,const Drive& d){for(
 inline bool matches(const Model& want,const Model& got){
  const auto near8=[](std::uint64_t a,std::uint64_t b){return (a>b?a-b:b-a)<=8*MiB;};
  const auto count=[](const Model& m){return std::count_if(m.parts.begin(),m.parts.end(),[](const Block& b){return b.kind!=Kind::Msr;});}; /* whether Windows adds its reserve depends on the kind of disk */
+ if(want.style==Style::Raw)return emptyDisk(got);
  if(want.style!=got.style||count(want)!=count(got))return false;
  for(const auto& w:want.parts){if(w.kind==Kind::Msr)continue;const auto g=std::find_if(got.parts.begin(),got.parts.end(),[&](const Block& b){return w.kind==b.kind&&near8(w.start,b.start);});if(g==got.parts.end()||!near8(w.length,g->length)||(w.kind==Kind::Data&&(w.fs!=g->fs||w.letter!=g->letter)))return false;}
  return true;
@@ -93,6 +94,12 @@ inline bool inUse(const disk::Place& at){
 }
 inline std::wstring busy(const Block& b){return name(b)+L" is in use. Close programs and folders that are open on it, then try again.";}
 inline std::wstring taken(wchar_t letter){return letter&&(GetLogicalDrives()&(1u<<(letter-L'A')))?std::wstring(L"The letter ")+letter+L": is in use.":std::wstring();}
+// A removable disk keeps its letter while it has no partitions, and the next partition gets it back.
+inline bool keptLetter(unsigned number,wchar_t letter){
+ if(!letter)return false;
+ const wchar_t device[]={L'\\',L'\\',L'.',L'\\',letter,L':',0};physical::Handle h(CreateFileW(device,0,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));
+ STORAGE_DEVICE_NUMBER n{};DWORD got=0;return h.valid()&&physical::ctl(h.h,IOCTL_STORAGE_GET_DEVICE_NUMBER,nullptr,0,&n,sizeof(n),got)&&got>=sizeof(n)&&n.DeviceType==FILE_DEVICE_DISK&&n.DeviceNumber==number;
+}
 inline std::wstring setLetter(const disk::Place& at,wchar_t old,wchar_t next){
  if(old){const wchar_t root[]={old,L':',L'\\',0};disk::Place p;const wchar_t device[]={L'\\',L'\\',L'.',L'\\',old,L':',0};if(!disk::placeOf(device,p)||p!=at)return std::wstring(L"The letter ")+old+L": now belongs to something else.";if(!DeleteVolumeMountPointW(root))return failure(HRESULT_FROM_WIN32(GetLastError()),L"remove the drive letter");}
  if(!next)return {};
@@ -110,7 +117,7 @@ inline std::wstring windows(const Drive& d,const Step& s){
  const auto same=physical::inspect(hold.h,physical::diskPath(d.number),true,true);if(physical::wide(same.state.identity)!=d.identity||physical::wide(same.state.layoutIdentity)!=d.layout)return L"The disk changed a moment ago. Refresh and plan again.";
  const auto* p=partAt(d.now,s.start);const disk::Place at{d.number,s.start};
  if(s.what==Do::Label){const auto volume=volumeName(at);return volume.empty()?L"Windows does not show this partition.":SetVolumeLabelW(volume.c_str(),s.label.c_str())?L"":failure(HRESULT_FROM_WIN32(GetLastError()),L"change the name");}
- if(s.what==Do::Letter||s.what==Do::Create)if(const auto why=taken(s.letter);!why.empty())return why; /* before anything is removed or made */
+ if(s.what==Do::Letter||(s.what==Do::Create&&!(d.now.parts.empty()&&keptLetter(d.number,s.letter))))if(const auto why=taken(s.letter);!why.empty())return why; /* before anything is removed or made */
  if(s.what==Do::Letter)return inUse(at)?busy(*p):setLetter(at,p->letter,s.letter);
  if((s.what==Do::Delete||s.what==Do::Format)&&inUse(at))return busy(*p);
  if(s.what==Do::Clean)for(const auto& b:d.now.parts)if(inUse({d.number,b.start}))return busy(b);
@@ -118,24 +125,32 @@ inline std::wstring windows(const Drive& d,const Step& s){
  P<IVdsDisk> disk;VDS_DISK_PROP prop{};if(!service.disk(d.number,disk,prop))return L"Windows' disk service does not list this disk.";
  P<IVdsAdvancedDisk> advanced;P<IVdsAsync> job;
  if(s.what==Do::Initialise){
+  if(d.now.style==s.style)return {}; /* the empty table Windows made itself */
   const auto style=s.style==Style::Mbr?VDS_PST_MBR:VDS_PST_GPT;P<IVdsPack> pack;
   if(SUCCEEDED(disk->GetPack(pack.put()))&&pack){h=disk->ConvertStyle(style);return FAILED(h)?failure(h,L"set up the disk"):L"";} /* removable disks already belong to a pack */
   P<IVdsSwProvider> provider;if(!service.basic(provider))return L"Windows' disk service has no provider for basic disks.";
   h=provider->CreatePack(pack.put());if(SUCCEEDED(h))h=pack->AddDisk(prop.id,style,FALSE);return FAILED(h)?failure(h,L"set up the disk"):L"";
  }
  h=disk.as(advanced);if(FAILED(h))return failure(h,L"open the disk for changes");
- if(s.what==Do::Clean){h=wait(advanced->Clean(TRUE,TRUE,FALSE,job.put()),job);return FAILED(h)?failure(h,L"clean the disk"):L"";}
+ if(s.what==Do::Clean){
+  h=wait(advanced->Clean(TRUE,TRUE,FALSE,job.put()),job);
+  /* On a USB stick Windows removes the partitions, mounts what is left and then refuses its own next write. The second time it is done. */
+  if(h==E_ACCESSDENIED||h==HRESULT(VDS_E_ACCESS_DENIED)){Sleep(1000);service.svc->Refresh();h=wait(advanced->Clean(TRUE,TRUE,FALSE,job.put()),job);}
+  return FAILED(h)?failure(h,L"clean the disk"):L"";
+ }
  if(s.what==Do::Delete){h=advanced->DeletePartition(s.start,FALSE,p->kind!=Kind::Data);return FAILED(h)?failure(h,L"delete the partition"):L"";}
  if(s.what==Do::Create){
   CREATE_PARTITION_PARAMETERS q{};if(d.now.style==Style::Gpt){q.style=VDS_PST_GPT;q.GptPartInfo.partitionType={0xebd0a0a2,0xb9e5,0x4433,{0x87,0xc0,0x68,0xb6,0xb7,0x26,0x99,0xc7}};if(FAILED(CoCreateGuid(&q.GptPartInfo.partitionId)))return L"Windows could not make an identity for the partition.";wcscpy_s(q.GptPartInfo.name,L"Basic data partition");}else{q.style=VDS_PST_MBR;q.MbrPartInfo.partitionType=s.fs==L"FAT32"?BYTE(0x0c):BYTE(0x07);}
   h=wait(advanced->CreatePartition(s.start,s.bytes,&q,job.put()),job);if(FAILED(h))return failure(h,L"make the partition");
  }
- P<IVdsVolume> volume;if(!service.volume(prop.id,s.start,volume))return L"Windows did not show the partition in time.";
+ P<IVdsVolume> volume;const auto made=[&](std::wstring why){return s.what==Do::Create?std::move(why)+L" The new partition was made, but it is not ready. Format or delete it.":std::move(why);};
+ if(!service.volume(prop.id,s.start,volume))return made(L"Windows did not show the partition in time.");
  if(s.what==Do::Create||s.what==Do::Format){
-  P<IVdsVolumeMF2> format;h=volume.as(format);auto type=s.fs,label=s.label;if(SUCCEEDED(h))h=wait(format->FormatEx(type.data(),0,0,label.data(),FALSE,TRUE,FALSE,job.put()),job);if(FAILED(h))return failure(h,L"format it");
+  P<IVdsVolumeMF2> format;h=volume.as(format);auto type=s.fs,label=s.label;if(SUCCEEDED(h))h=wait(format->FormatEx(type.data(),0,0,label.data(),FALSE,TRUE,FALSE,job.put()),job);if(FAILED(h))return made(failure(h,L"format it"));
   if(s.what==Do::Format)return {};
   const auto root=volumeName(at,20);if(root.empty())return L"Windows did not show the new partition in time.";
-  const auto given=letterOf(root);return given==s.letter?L"":setLetter(at,given,s.letter); /* Windows may have given it a letter by itself */
+  const auto given=letterOf(root);if(given==s.letter)return {}; /* Windows may have given it a letter by itself */
+  const auto why=setLetter(at,given,s.letter);return why.empty()?why:why+L" The new partition was made and formatted.";
  }
  if(s.what==Do::Shrink){P<IVdsVolumeShrink> shrink;h=volume.as(shrink);if(SUCCEEDED(h))h=wait(shrink->Shrink(s.bytes,s.bytes,job.put()),job);return FAILED(h)?failure(h,L"shrink it"):L"";}
  VDS_INPUT_DISK more{};more.diskId=prop.id;more.ullSize=s.bytes;h=wait(volume->Extend(&more,1,job.put()),job);return FAILED(h)?failure(h,L"grow it"):L"";

@@ -8,21 +8,53 @@ struct Service {
     HWND window;
     HANDLE wake[2],thread[2];
     SizeRequest* pending[2];
-    volatile LONG generation[2],completed[2],active[2],stopping;
+    volatile LONG generation[2],completed[2],active[2],stopping,gentle,held;
 } service={};
 struct Scan {
     unsigned pane;
     LONG generation;
-    DWORD started;
-    uint64_t bytes,entries,limit;
-    bool partial,canceled,test;
+    DWORD shown;
+    uint64_t bytes;
+    bool partial,canceled,link,test;
+    const SizeRequest* request;
+    const wchar_t* name;
+    SizeBatch** batch;
 };
+void SendBatch(SizeBatch*& batch,bool finished) {
+    if (!batch) return;
+    batch->finished=finished;
+    if (!PostMessageW(service.window,WM_SIZE_BATCH,0,reinterpret_cast<LPARAM>(batch))) Release(batch);
+    batch=nullptr;
+}
+SizeBatch* NewBatch(const SizeRequest* request) {
+    auto batch=static_cast<SizeBatch*>(Allocate(sizeof(SizeBatch)));
+    if (batch) { batch->pane=request->pane; batch->generation=request->generation; }
+    return batch;
+}
+// A big folder on a slow drive takes minutes. The finished folders before it and its count so far are shown every second.
+void ShowProgress(Scan& s) {
+    if (!s.batch || !*s.batch || GetTickCount()-s.shown<1000) return;
+    auto& result=(*s.batch)->results[(*s.batch)->count++]; CopyText(result.name,260,s.name);
+    result.bytes=s.bytes; result.state=FolderSizeState::Pending;
+    SendBatch(*s.batch,false); *s.batch=NewBatch(s.request); s.shown=GetTickCount();
+}
+// A junction or symbolic link points at data that is counted where it really is. Other reparse points (cloud, deduplicated) hold data of their own.
+bool IsLink(DWORD attributes,DWORD tag) { return (attributes&FILE_ATTRIBUTE_REPARSE_POINT) && (tag&0x20000000); }
+// While files are copied, counting only uses what the copy leaves of the drive.
+void MatchPriority(bool counting) {
+    static thread_local bool gentle=false; const bool wanted=counting && InterlockedCompareExchange(&service.gentle,0,0);
+    if (gentle!=wanted && SetThreadPriority(GetCurrentThread(),wanted ? THREAD_MODE_BACKGROUND_BEGIN : THREAD_MODE_BACKGROUND_END)) gentle=wanted;
+}
 bool KeepScanning(Scan& s) {
+    if (!s.test) MatchPriority(true);
+    // A transfer looks through its own files first. Both at once took it twenty times as long.
+    while (!s.test && InterlockedCompareExchange(&service.held,0,0) && !InterlockedCompareExchange(&service.stopping,0,0) &&
+        InterlockedCompareExchange(&service.generation[s.pane],0,0)==s.generation) Sleep(20);
     if (!s.test && (InterlockedCompareExchange(&service.stopping,0,0) ||
         InterlockedCompareExchange(&service.generation[s.pane],0,0)!=s.generation)) {
         s.canceled=true; return false;
     }
-    if (s.entries>=s.limit || GetTickCount()-s.started>30000) { s.partial=true; return false; }
+    ShowProgress(s);
     return true;
 }
 void ScanDirectory(Scan& s,const wchar_t* path,unsigned depth) {
@@ -30,22 +62,23 @@ void ScanDirectory(Scan& s,const wchar_t* path,unsigned depth) {
     if (depth>128) { s.partial=true; return; }
     HANDLE pin=CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,
         nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-    BY_HANDLE_FILE_INFORMATION info={};
-    if (pin==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(pin,&info) ||
-        (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || !(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) {
+    BY_HANDLE_FILE_INFORMATION info={}; FILE_ATTRIBUTE_TAG_INFO tag={};
+    const bool opened=pin!=INVALID_HANDLE_VALUE && GetFileInformationByHandle(pin,&info) && (info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) &&
+        (!(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) || GetFileInformationByHandleEx(pin,FileAttributeTagInfo,&tag,sizeof(tag)));
+    if (opened && IsLink(info.dwFileAttributes,tag.ReparseTag)) { CloseHandle(pin); s.link=!depth; return; }
+    if (!opened) {
         if (pin!=INVALID_HANDLE_VALUE) CloseHandle(pin);
         s.partial=true; return;
     }
     auto pattern=Join(path,L"*"); WIN32_FIND_DATAW data={};
-    HANDLE find=pattern ? FindFirstFileW(pattern,&data) : INVALID_HANDLE_VALUE;
+    HANDLE find=pattern ? FindFirstFileExW(pattern,FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH) : INVALID_HANDLE_VALUE;
     DWORD error=pattern ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY; Release(pattern);
     if (find==INVALID_HANDLE_VALUE) { if (error!=ERROR_FILE_NOT_FOUND) s.partial=true; }
     else {
         for (;;) {
             if (!KeepScanning(s)) break;
             if (!Equal(data.cFileName,L".") && !Equal(data.cFileName,L"..")) {
-                ++s.entries;
-                if (data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) s.partial=true;
+                if (IsLink(data.dwFileAttributes,data.dwReserved0)) {}
                 else if (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) {
                     auto child=Join(path,data.cFileName);
                     if (child) ScanDirectory(s,child,depth+1); else s.partial=true;
@@ -58,17 +91,6 @@ void ScanDirectory(Scan& s,const wchar_t* path,unsigned depth) {
     }
     CloseHandle(pin);
 }
-void SendBatch(SizeBatch*& batch,bool finished) {
-    if (!batch) return;
-    batch->finished=finished;
-    if (!PostMessageW(service.window,WM_SIZE_BATCH,0,reinterpret_cast<LPARAM>(batch))) Release(batch);
-    batch=nullptr;
-}
-SizeBatch* NewBatch(const SizeRequest* request) {
-    auto batch=static_cast<SizeBatch*>(Allocate(sizeof(SizeBatch)));
-    if (batch) { batch->pane=request->pane; batch->generation=request->generation; }
-    return batch;
-}
 DWORD WINAPI Worker(void* parameter) {
     unsigned pane=static_cast<unsigned>(reinterpret_cast<ULONG_PTR>(parameter));
     for (;;) {
@@ -79,23 +101,23 @@ DWORD WINAPI Worker(void* parameter) {
         if (request) InterlockedExchange(&service.active[pane],1);
         LeaveCriticalSection(&service.lock);
         if (!request) continue;
-        auto batch=NewBatch(request); uint64_t totalEntries=0; DWORD lastBatch=GetTickCount();
+        auto batch=NewBatch(request); DWORD lastBatch=GetTickCount();
         auto resolved=request->canonical ? nullptr : CanonicalDirectory(request->root);
         const auto root=request->canonical ? request->root : resolved;
         for (auto item=root ? request->first : nullptr;item && batch;item=item->next) {
-            Scan scan={}; scan.pane=pane; scan.generation=request->generation; scan.started=GetTickCount();
-            scan.limit=totalEntries<1000000 ? (1000000-totalEntries<200000 ? 1000000-totalEntries : 200000) : 0;
+            Scan scan={}; scan.pane=pane; scan.generation=request->generation; scan.shown=GetTickCount();
+            scan.request=request; scan.name=item->name; scan.batch=&batch;
             auto path=Join(root,item->name);
             if (path) ScanDirectory(scan,path,0); else scan.partial=true;
-            Release(path); totalEntries+=scan.entries;
-            if (scan.canceled) break;
+            Release(path);
+            if (scan.canceled || !batch) break;
             auto& result=batch->results[batch->count++]; CopyText(result.name,260,item->name);
-            result.bytes=scan.bytes; result.state=scan.partial ? FolderSizeState::Partial : FolderSizeState::Complete;
+            result.bytes=scan.bytes; result.state=scan.link ? FolderSizeState::NotScanned : scan.partial ? FolderSizeState::Partial : FolderSizeState::Complete;
             if (batch->count==32 || GetTickCount()-lastBatch>=250) {
                 SendBatch(batch,false); batch=NewBatch(request); lastBatch=GetTickCount();
             }
         }
-        SendBatch(batch,true);
+        MatchPriority(false); SendBatch(batch,true);
         InterlockedExchange(&service.completed[pane],request->generation);
         Release(resolved); FreeSizeRequest(request);
         InterlockedExchange(&service.active[pane],0);
@@ -123,6 +145,8 @@ bool StartSizeService(HWND window) {
     }
     return true;
 }
+void HoldSizeScans(bool hold) { hold ? InterlockedIncrement(&service.held) : InterlockedDecrement(&service.held); }
+void GentleSizeScans(bool gentle) { InterlockedExchange(&service.gentle,gentle); }
 void CancelSizeScan(unsigned pane) {
     if (!service.initialized || pane>1) return;
     EnterCriticalSection(&service.lock);
@@ -182,10 +206,15 @@ bool TestFolderSizes(const wchar_t* fixtureRoot) {
         if (h!=INVALID_HANDLE_VALUE) CloseHandle(h);
     }
     if (ok) {
-        Scan scan={}; scan.test=true; scan.started=GetTickCount(); scan.limit=200000;
-        ScanDirectory(scan,root,0); ok=scan.bytes==37 && !scan.partial && !scan.canceled;
-        Scan limited={}; limited.test=true; limited.started=GetTickCount(); limited.limit=1;
-        ScanDirectory(limited,root,0); ok=ok && limited.partial && limited.bytes<=37;
+        // A link inside the folder is neither counted twice nor a reason to call the size incomplete.
+        auto link=Join(root,L"link"); const bool linked=link && CreateSymbolicLinkW(link,child,SYMBOLIC_LINK_FLAG_DIRECTORY);
+        Scan scan={}; scan.test=true;
+        ScanDirectory(scan,root,0); ok=scan.bytes==37 && !scan.partial && !scan.canceled && !scan.link;
+        if (linked) { Scan target={}; target.test=true; ScanDirectory(target,link,0); ok=ok && target.link && !target.bytes && !target.partial; RemoveDirectoryW(link); }
+        Release(link);
+        auto gone=Join(root,L"missing"); Scan missing={}; missing.test=true;
+        if (gone) ScanDirectory(missing,gone,0);
+        ok=ok && missing.partial; Release(gone);
     }
     Release(root); Release(child); Release(file); return ok;
 }

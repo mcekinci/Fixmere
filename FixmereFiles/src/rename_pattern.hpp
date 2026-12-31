@@ -3,11 +3,14 @@
 // [N] the name without its extension, [E] the extension (without the dot), [C] a counter, [C3] the counter padded to 3
 // digits. Find / replace (any case) then runs on the result. Trailing dots and spaces are dropped, as Windows would.
 #include <windows.h>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 namespace rename_pattern {
 struct Planned { std::wstring from,to; const wchar_t* problem; };
 inline bool same(const std::wstring&a,const std::wstring&b){return CompareStringOrdinal(a.c_str(),int(a.size()),b.c_str(),int(b.size()),TRUE)==CSTR_EQUAL;}
+struct Order{bool operator()(const std::wstring&a,const std::wstring&b)const{return CompareStringOrdinal(a.c_str(),int(a.size()),b.c_str(),int(b.size()),TRUE)==CSTR_LESS_THAN;}};
 inline std::wstring make(const std::wstring&pattern,const std::wstring&name,unsigned counter,const std::wstring&find=L"",const std::wstring&replace=L""){
  const auto dot=name.find_last_of(L'.');const bool hasExt=dot!=std::wstring::npos&&dot>0;
  const std::wstring base=hasExt?name.substr(0,dot):name,ext=hasExt?name.substr(dot+1):L"";std::wstring out;
@@ -25,10 +28,11 @@ inline std::wstring make(const std::wstring&pattern,const std::wstring&name,unsi
 // names: the selected items, in display order; others: every other name in the folder.
 inline std::vector<Planned> plan(const std::vector<std::wstring>&names,const std::vector<std::wstring>&others,const std::wstring&pattern,const std::wstring&find,const std::wstring&replace,unsigned start,bool(*valid)(const wchar_t*)){
  std::vector<Planned> out;for(size_t i=0;i<names.size();++i)out.push_back({names[i],make(pattern,names[i],start+unsigned(i),find,replace),nullptr});
- for(size_t i=0;i<out.size();++i){auto&p=out[i];
+ std::map<std::wstring,unsigned,Order> uses;for(auto&p:out)++uses[p.to];const std::set<std::wstring,Order> taken(others.begin(),others.end());
+ for(auto&p:out){
   if(!valid(p.to.c_str())){p.problem=L"Not a valid file name";continue;}
-  for(size_t k=0;k<out.size()&&!p.problem;++k)if(k!=i&&same(out[k].to,p.to))p.problem=L"Two items would get this name";
-  for(auto&o:others)if(!p.problem&&same(o,p.to))p.problem=L"Another item already has this name";}
+  if(uses[p.to]>1)p.problem=L"Two items would get this name";
+  else if(taken.count(p.to))p.problem=L"Another item already has this name";}
  return out;}
 inline bool ready(const std::vector<Planned>&plan){bool change=false;for(auto&p:plan){if(p.problem)return false;change|=p.from!=p.to;}return change;}
 }

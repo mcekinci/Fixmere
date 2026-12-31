@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 #include "bench_log.hpp"
+#include "../FixmereFiles/src/cloud_files.hpp"
 #include "job_findings.hpp"
 #include "path_rules.hpp"
 #include "recovery_journal.hpp"
@@ -49,6 +50,8 @@ using FileChange=fixmere_repair_undo::FileChange; // also the Undo record of a f
 enum class StepKind{RegistrySet,RegistryDelete,ServiceStartType,Command,FileAttributes,FileOp,ServiceControl,SystemFileRepair,SaveCopy,ProfileGuard,StoreRegister};
 // SaveCopy: before a change that cannot be undone, runs target with %SAVED% = value (a file name) in the Undo run's folder; extra says how to put it back. A failed save stops the fix.
 // Command: value "nothing to undo" marks a command that leaves nothing to put back (a cache flush); extra, when set, says why a command cannot be undone.
+// Command data 1 (netsh int ip reset): exit code 1 after the whole list of resets is success. Windows always refuses one protected key.
+// ServiceStartType value "or manual": Manual is a default too (NlaSvc: Automatic in Windows 10, Manual in Windows 11), so it is left alone.
 // SystemFileRepair: DISM RestoreHealth, then SFC, on fixes::repair::target (see systemFileRepair). Cannot be undone.
 // ServiceControl: target = service name, value = stop | start. Waits up to 30 s (ruling R5) for the wanted state; a service already there is left alone.
 // FileOp copy: target = source file, extra = destination file (an existing destination is backed up first). data bit 1 = a missing source is skipped with a note; bit 2 = the destination takes the first free name (name, name-2, ...).
@@ -68,6 +71,9 @@ struct Fix{unsigned id;const wchar_t*name;const wchar_t*summary;std::vector<Step
 struct Outcome{unsigned id;bool ok;size_t stepsRun;DWORD error;std::wstring failedStep;std::vector<std::wstring> notes;std::wstring detail;bool incomplete=false;}; // notes: steps skipped on purpose, e.g. "skipped (protected): BFE"; detail: why a command step failed (exit code and its last output)
 // A command: the exit code (or the launch error when it never started) and the end of what it printed.
 struct RunResult{DWORD code=0;bool started=true;std::wstring output;};
+// The other folders of the account that OneDrive or the person can move; each is asked from Windows like the Desktop. name: the folder under the profile when it was not moved.
+struct UserFolder{const wchar_t*var;const KNOWNFOLDERID*id;const wchar_t*name;};
+inline const UserFolder userFolders[]={{L"%DOCUMENTS%",&FOLDERID_Documents,L"Documents"},{L"%DOWNLOADS%",&FOLDERID_Downloads,L"Downloads"},{L"%PICTURES%",&FOLDERID_Pictures,L"Pictures"},{L"%MUSIC%",&FOLDERID_Music,L"Music"},{L"%VIDEOS%",&FOLDERID_Videos,L"Videos"}};
 using pathrules::safeDir; // delete-target rule, shared with Fixmere Cleaner (path_rules.hpp)
 namespace sys{inline std::wstring windowsDir();inline std::wstring profileDir();inline std::wstring roamingDir();inline std::wstring programDataDir();inline std::wstring desktopDir();}
 namespace fake{inline std::wstring windowsDir();inline std::wstring profileDir();inline std::wstring roamingDir();inline std::wstring programDataDir();inline std::wstring desktopDir();}
@@ -95,12 +101,16 @@ inline Val multiSzVal(const std::vector<std::wstring>&names){std::wstring w;for(
 inline std::vector<std::wstring> multiSzNames(const Val&v){std::vector<std::wstring> out;if(v.type!=REG_MULTI_SZ)return out;std::wstring w(reinterpret_cast<const wchar_t*>(v.bytes.data()),v.bytes.size()/sizeof(wchar_t));
  for(size_t at=0;at<w.size()&&w[at];){const auto end=w.find(L'\0',at);out.push_back(w.substr(at,end==std::wstring::npos?end:end-at));if(end==std::wstring::npos)break;at=end+1;}return out;}
 inline bool validMultiSz(const Val& v){
- if(v.type!=REG_MULTI_SZ||v.bytes.size()<2*sizeof(wchar_t)||v.bytes.size()%sizeof(wchar_t))return false;
- return multiSzVal(multiSzNames(v)).bytes==v.bytes;
+ if(v.type!=REG_MULTI_SZ||v.bytes.size()%sizeof(wchar_t))return false;
+ std::wstring w(reinterpret_cast<const wchar_t*>(v.bytes.data()),v.bytes.size()/sizeof(wchar_t));
+ if(w.empty())return true;
+ if(w.back())return false;
+ while(!w.empty()&&!w.back())w.pop_back(); // regedit stores an emptied list as a single zero, and some setups leave out the list's own end
+ return w.empty()||(w.front()&&w.find(std::wstring(2,L'\0'))==w.npos);
 }
 inline std::wstring valText(const Val&v,bool paging=false){if(v.type==REG_MULTI_SZ){std::wstring t;for(auto&n:multiSzNames(v))t+=(t.empty()?L"":L", ")+(paging?crash_dump::pagingText(n):n);return t.empty()?L"(empty list)":t;}
  if(v.type==REG_DWORD&&v.bytes.size()==4){DWORD d=0;memcpy(&d,v.bytes.data(),4);return std::to_wstring(d);}
- if((v.type==REG_SZ||v.type==REG_EXPAND_SZ)&&v.bytes.size()>=sizeof(wchar_t))return std::wstring(reinterpret_cast<const wchar_t*>(v.bytes.data()),v.bytes.size()/sizeof(wchar_t)-1);return L"(other data)";}
+ if(v.type==REG_SZ||v.type==REG_EXPAND_SZ){std::wstring t(reinterpret_cast<const wchar_t*>(v.bytes.data()),v.bytes.size()/sizeof(wchar_t));if(!t.empty()&&!t.back())t.pop_back();return t;}return L"(other data)";}
 
 // ---- real system access ----
 namespace sys {
@@ -192,7 +202,9 @@ inline std::wstring programDataDir(){std::wstring out;PWSTR pd=nullptr;if(SUCCEE
  const auto win=windowsDir();const auto cut=out.rfind(L'\\');return cut==2&&out.size()>3&&!win.empty()&&towlower(out[0])==towlower(win[0])?out:std::wstring();}
 // The Desktop known folder (it may be redirected, for example into OneDrive), trusted only as a folder inside this account's profile.
 inline std::wstring insideProfile(const std::wstring&path,const std::wstring&profile){return !profile.empty()&&path.size()>profile.size()+1&&_wcsnicmp(path.c_str(),profile.c_str(),profile.size())==0&&path[profile.size()]==L'\\'?path:std::wstring();}
-inline std::wstring desktopDir(){std::wstring out;PWSTR d=nullptr;if(SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop,0,nullptr,&d))&&d)out=d;CoTaskMemFree(d);return insideProfile(out,profileDir());}
+inline std::wstring accountFolder(REFKNOWNFOLDERID id){std::wstring out;PWSTR d=nullptr;if(SUCCEEDED(SHGetKnownFolderPath(id,0,nullptr,&d))&&d)out=d;CoTaskMemFree(d);return insideProfile(out,profileDir());}
+inline std::wstring desktopDir(){return accountFolder(FOLDERID_Desktop);}
+inline std::wstring userFolder(const UserFolder&f){return accountFolder(*f.id);}
 // Runs a command with its output captured through a pipe that is read until the command closes it, so a chatty command cannot block on a full pipe.
 // Only the last 2,000 characters are kept (SFC's UTF-16 or the console code page). onText, when set, sees the newest output as it arrives.
 inline RunResult stream(const std::wstring&cmd,const std::function<void(const std::wstring&)>&onText,DWORD timeoutMs=INFINITE){RunResult r;SECURITY_ATTRIBUTES sa{sizeof(sa),nullptr,TRUE};HANDLE rd=nullptr,wr=nullptr;
@@ -209,7 +221,9 @@ inline RunResult stream(const std::wstring&cmd,const std::function<void(const st
   if(timeoutMs!=INFINITE){
    if(GetTickCount64()>=deadline){timedOut=true;break;}
    if(!PeekNamedPipe(rd,nullptr,0,nullptr,&available,nullptr))break;
-   if(!available){if(WaitForSingleObject(pi.hProcess,20)==WAIT_OBJECT_0)break;continue;}
+   /* a short command can write and end during the wait: look once more before leaving */
+   if(!available&&WaitForSingleObject(pi.hProcess,20)==WAIT_OBJECT_0&&!(PeekNamedPipe(rd,nullptr,0,nullptr,&available,nullptr)&&available))break;
+   if(!available)continue;
   }
   if(!ReadFile(rd,buf,(std::min)(available,DWORD(sizeof(buf))),&got,nullptr)||!got)break;
   bytes.append(buf,got);if(bytes.size()>2*keep)bytes.erase(0,(bytes.size()-keep)&~size_t(1)); // an even cut keeps UTF-16 aligned
@@ -228,11 +242,18 @@ inline RunResult stream(const std::wstring&cmd,const std::function<void(const st
  r.output=sfr::decode(bytes);if(r.output.size()>2000)r.output.erase(0,r.output.size()-2000);
  return r;}
 inline RunResult run(const std::wstring&cmd){return stream(cmd,{});}
-inline RunResult readCommand(const std::wstring&cmd){return stream(cmd,{},15000);}
+inline RunResult readCommand(const std::wstring&cmd,DWORD timeoutMs=15000){return stream(cmd,{},timeoutMs);}
 // The account signed in at the screen, and the one Fixmere Repair runs as (they differ when an administrator elevated for a standard user).
-inline std::wstring consoleUser(){const DWORD id=WTSGetActiveConsoleSessionId();LPWSTR name=nullptr;DWORD n=0;std::wstring out;
- if(id!=0xFFFFFFFF&&WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,id,WTSUserName,&name,&n)&&name)out=name;if(name)WTSFreeMemory(name);return out;}
-inline std::wstring ownUser(){wchar_t b[257]{};DWORD n=257;return GetUserNameW(b,&n)?std::wstring(b):std::wstring();}
+// Both as DOMAIN\name. The screen is this session's, so over Remote Desktop it is the person connected, not the one at the PC itself.
+inline std::wstring consoleUser(){const auto ask=[](WTS_INFO_CLASS what){LPWSTR text=nullptr;DWORD n=0;std::wstring out;
+  if(WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,WTS_CURRENT_SESSION,what,&text,&n)&&text)out=text;if(text)WTSFreeMemory(text);return out;};
+ const auto name=ask(WTSUserName),domain=ask(WTSDomainName);
+ return name.empty()||domain.empty()||_wcsicmp(domain.c_str(),L"MicrosoftAccount")==0?name:domain+L"\\"+name;} // a Microsoft account is a local account under its own name
+inline std::wstring ownUser(){wchar_t b[257]{};DWORD n=257;if(!GetUserNameW(b,&n))return {};
+ HANDLE token=nullptr;if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return b;
+ alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};DWORD bytes=0;const BOOL read=GetTokenInformation(token,TokenUser,user,sizeof(user),&bytes);CloseHandle(token);
+ wchar_t name[257]{},domain[257]{};DWORD nameSize=257,domainSize=257;SID_NAME_USE use{};
+ return read&&LookupAccountSidW(nullptr,reinterpret_cast<TOKEN_USER*>(user)->User.Sid,name,&nameSize,domain,&domainSize,&use)&&domain[0]?std::wstring(domain)+L"\\"+name:std::wstring(b);}
 inline std::vector<Ghost> ghosts(){std::vector<Ghost> out;HDEVINFO set=SetupDiGetClassDevsW(nullptr,nullptr,nullptr,DIGCF_ALLCLASSES);if(set==INVALID_HANDLE_VALUE)return out;
  SP_DEVINFO_DATA d{};d.cbSize=sizeof(d);
  for(DWORD i=0;SetupDiEnumDeviceInfo(set,i,&d);++i){ULONG status=0,problem=0;if(CM_Get_DevNode_Status(&status,&problem,d.DevInst,0)!=CR_NO_SUCH_DEVINST)continue; // connected now
@@ -265,7 +286,7 @@ inline std::vector<std::wstring> windowsInstalls(){const UINT old=SetErrorMode(S
 // Tells Explorer that file associations changed, so icons and Open actions follow the repair (and its Undo) at once.
 inline void assocChanged(){SHChangeNotify(SHCNE_ASSOCCHANGED,SHCNF_IDLIST,nullptr,nullptr);}
 inline DWORD attrList(const std::wstring&dir,std::vector<Item>&out){WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((dir+L"\\*").c_str(),&d);if(f==INVALID_HANDLE_VALUE){const DWORD e=GetLastError();return e==ERROR_FILE_NOT_FOUND||e==ERROR_PATH_NOT_FOUND?0:e;}DWORD result=0;
- do{const std::wstring n=d.cFileName;if(n==L"."||n==L"..")continue;const auto p=dir+L"\\"+n;out.push_back({p,d.dwFileAttributes});if((d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&!(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))result=attrList(p,out)?result?result:ERROR_ACCESS_DENIED:result;}while(FindNextFileW(f,&d));FindClose(f);return result;}
+ do{const std::wstring n=d.cFileName;if(n==L"."||n==L"..")continue;const auto p=dir+L"\\"+n;if(CloudTag(d.dwReserved0)&&(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))d.dwFileAttributes&=~FILE_ATTRIBUTE_REPARSE_POINT; /* OneDrive is no link */out.push_back({p,d.dwFileAttributes});if((d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)&&!(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))result=attrList(p,out)?result?result:ERROR_ACCESS_DENIED:result;}while(FindNextFileW(f,&d));FindClose(f);return result;}
 inline HANDLE attrOpen(const std::wstring&path){return CreateFileW(path.c_str(),FILE_WRITE_ATTRIBUTES|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr);}
 inline DWORD attrFinal(HANDLE h,std::wstring&path){path.assign(512,L'\0');DWORD n=GetFinalPathNameByHandleW(h,path.data(),DWORD(path.size()),VOLUME_NAME_DOS|FILE_NAME_NORMALIZED);if(n>=path.size()){path.resize(size_t(n)+1);n=GetFinalPathNameByHandleW(h,path.data(),DWORD(path.size()),VOLUME_NAME_DOS|FILE_NAME_NORMALIZED);}if(!n)return GetLastError();if(n>=path.size())return ERROR_INSUFFICIENT_BUFFER;path.resize(n);return 0;}
 inline DWORD attrWrite(HANDLE h,DWORD attrs){FILE_BASIC_INFO info{};if(!GetFileInformationByHandleEx(h,FileBasicInfo,&info,sizeof(info)))return GetLastError();if(info.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)return ERROR_REPARSE_POINT_ENCOUNTERED;
@@ -518,7 +539,7 @@ inline std::vector<std::wstring>&commands(){static std::vector<std::wstring> v;r
 inline int&failAt(){static int n=0;return n;}   // the Nth changing call (1-based) fails with access denied; 0 = never
 inline int&calls(){static int n=0;return n;}
 inline std::map<std::wstring,DWORD>&serviceStates(){static std::map<std::wstring,DWORD> m;return m;} // service name -> SERVICE_RUNNING / SERVICE_STOPPED; absent = not installed
-inline std::set<std::wstring>&hangingServices(){static std::set<std::wstring> s;return s;}   // stop/start never completes: control returns ERROR_SERVICE_REQUEST_TIMEOUT at once
+inline std::set<std::wstring>&hangingServices(){static std::set<std::wstring> s;return s;}   // a stop is sent but does not finish in time: control returns ERROR_SERVICE_REQUEST_TIMEOUT at once
 inline std::wstring windowsDir(){return L"C:\\Windows";}   // fixed, whatever %SystemRoot% says
 inline std::set<std::wstring>&redirectedRoots(){static std::set<std::wstring> s;return s;} // folders that are links / redirected: the attribute walk refuses them
 inline bool&anchorsTrusted(){static bool t=true;return t;} // false: the profile / ProgramData anchors are not trusted (they come back empty)
@@ -530,6 +551,8 @@ inline std::wstring roamingDir(){return anchorsTrusted()?profileText()+L"\\AppDa
 inline std::wstring programDataDir(){return anchorsTrusted()?std::wstring(L"C:\\ProgramData"):std::wstring();}
 inline std::wstring&desktopText(){static std::wstring d;return d;} // empty: the Desktop under the profile; set to a redirected Desktop, or "" with anchorsTrusted() false
 inline std::wstring desktopDir(){return ::fixes::sys::insideProfile(desktopText().empty()?profileText()+L"\\Desktop":desktopText(),profileDir());}
+inline std::map<std::wstring,std::wstring>&movedFolders(){static std::map<std::wstring,std::wstring> m;return m;} // UserFolder name -> where it was moved
+inline std::wstring userFolder(const UserFolder&f){const auto m=movedFolders().find(f.name);return ::fixes::sys::insideProfile(m==movedFolders().end()?profileText()+L"\\"+f.name:m->second,profileDir());}
 inline std::wstring&runOutput(){static std::wstring s;return s;} // what a failing command printed
 struct Scripted{std::vector<std::wstring> chunks;DWORD code=0;std::function<void()> during;}; // during: runs after each piece (a test acts mid-command)
 inline std::vector<std::pair<std::wstring,Scripted>>&outputs(){static std::vector<std::pair<std::wstring,Scripted>> v;return v;} // first key contained in a command wins
@@ -538,7 +561,7 @@ inline bool&domain(){static bool d=false;return d;} // the PC is in a domain
 inline std::vector<std::wstring>&hives(){static std::vector<std::wstring> v;return v;} // loaded hives as "name=file"
 inline std::vector<Ghost>&ghostList(){static std::vector<Ghost> v;return v;} // disconnected devices Windows remembers
 inline std::vector<std::wstring>&restartDeletes(){static std::vector<std::wstring> v;return v;} // files marked to be deleted at the next start
-inline std::wstring&screenUser(){static std::wstring u;return u;} // empty: the same account as Fixmere Repair
+inline std::wstring&screenUser(){static std::wstring u;return u;} // "DOMAIN\\name" or a name alone; empty: the same account as Fixmere Repair
 inline int&assocNotices(){static int n=0;return n;}            // Explorer association refreshes sent
 inline void assocChanged(){++assocNotices();}
 inline std::map<std::wstring,std::vector<std::wstring>>&dependents(){static std::map<std::wstring,std::vector<std::wstring>> m;return m;} // service -> services that depend on it (counted when they are running)
@@ -553,7 +576,7 @@ inline HANDLE&regGate(){static HANDLE h=nullptr;return h;}   // when set, regSub
 inline std::map<std::wstring,std::wstring>&attributeRedirects(){static std::map<std::wstring,std::wstring> m;return m;} // parent swaps observed only when an item is opened after enumeration
 inline std::map<std::wstring,DWORD>& fileIdentities(){static std::map<std::wstring,DWORD> values;return values;}
 inline std::function<void()>& beforeUnload(){static std::function<void()> callback;return callback;}
-inline void reset(){beforeUnload()={};outputs().clear();temporarySid().clear();installs().clear();domain()=false;hives().clear();ghostList().clear();restartDeletes().clear();screenUser().clear();fileIdentities().clear();desktopText().clear();runOutput().clear();assocNotices()=0;attributeRedirects().clear();attrGate()=nullptr;regGate()=nullptr;attrError()=0;keys().clear();services().clear();serviceStates().clear();dependents().clear();redirectedRoots().clear();anchorsTrusted()=true;profileText()=L"C:\\Profiles\\Test";hangingServices().clear();attrs().clear();files().clear();commands().clear();protectedServices().clear();displayModes().clear();displayCurrent().clear();displayApplies()=0;displayPersists()=0;failAt()=0;calls()=0;}
+inline void reset(){beforeUnload()={};outputs().clear();temporarySid().clear();installs().clear();domain()=false;hives().clear();ghostList().clear();restartDeletes().clear();screenUser().clear();fileIdentities().clear();desktopText().clear();movedFolders().clear();runOutput().clear();assocNotices()=0;attributeRedirects().clear();attrGate()=nullptr;regGate()=nullptr;attrError()=0;keys().clear();services().clear();serviceStates().clear();dependents().clear();redirectedRoots().clear();anchorsTrusted()=true;profileText()=L"C:\\Profiles\\Test";hangingServices().clear();attrs().clear();files().clear();commands().clear();protectedServices().clear();displayModes().clear();displayCurrent().clear();displayApplies()=0;displayPersists()=0;failAt()=0;calls()=0;}
 inline Val dword(DWORD d){return dwordVal(d);}
 inline bool fail(){++calls();return failAt()&&calls()==failAt();}
 inline bool under(const std::wstring&p,const std::wstring&dir){return p.size()>dir.size()&&p.compare(0,dir.size(),dir)==0&&p[dir.size()]==L'\\';}
@@ -577,7 +600,7 @@ inline DWORD svcState(const std::wstring&name,DWORD&state){auto i=serviceStates(
 inline DWORD svcControl(const std::wstring&name,bool start,DWORD,DWORD* previous=nullptr,DWORD expected=0){
  auto i=serviceStates().find(name);if(i==serviceStates().end())return ERROR_SERVICE_DOES_NOT_EXIST;
  if(expected&&i->second!=expected)return ERROR_REVISION_MISMATCH;
- if(hangingServices().count(name))return ERROR_SERVICE_REQUEST_TIMEOUT;
+ if(!start&&hangingServices().count(name)){if(previous)*previous=i->second;i->second=SERVICE_STOP_PENDING;return ERROR_SERVICE_REQUEST_TIMEOUT;}
  const DWORD want=start?SERVICE_RUNNING:SERVICE_STOPPED;
  if(i->second==want)return 0;
  if(fail())return ERROR_ACCESS_DENIED;
@@ -588,7 +611,7 @@ inline DWORD svcGet(const std::wstring&name,DWORD&start){auto i=services().find(
 inline DWORD svcSet(const std::wstring&name,DWORD start){if(protectedServices().count(name))return ERROR_ACCESS_DENIED;if(fail())return ERROR_ACCESS_DENIED;auto i=services().find(name);if(i==services().end())return ERROR_SERVICE_DOES_NOT_EXIST;i->second=start;return 0;}
 inline RunResult run(const std::wstring&cmd){RunResult r;if(fail()){r.code=ERROR_ACCESS_DENIED;r.output=runOutput();return r;}commands().push_back(cmd);
  for(auto&o:outputs())if(cmd.find(o.first)!=std::wstring::npos){r.code=o.second.code;for(auto&c:o.second.chunks)r.output+=c;break;}return r;}
-inline RunResult readCommand(const std::wstring& cmd){
+inline RunResult readCommand(const std::wstring& cmd,DWORD=15000){
  for(auto& entry:outputs())if(cmd.find(entry.first)!=cmd.npos){if(entry.second.during)entry.second.during();break;}
  return run(cmd);
 }
@@ -602,7 +625,7 @@ inline std::vector<std::wstring> mediaFiles(){std::vector<std::wstring> out;for(
 inline std::vector<std::wstring> windowsInstalls(){return installs();}
 inline bool domainJoined(){return domain();}
 inline std::wstring consoleUser(){return screenUser();}
-inline std::wstring ownUser(){return L"Technician";}
+inline std::wstring ownUser(){return L"PC\\Technician";}
 inline std::vector<Ghost> ghosts(){return ghostList();}
 inline DWORD attrList(const std::wstring&dir,std::vector<Item>&out){if(HANDLE g=attrGate())WaitForSingleObject(g,10000);for(auto&p:attrs())if(under(p.first,dir))out.push_back({p.first,p.second});return attrError();}
 inline HANDLE attrOpen(const std::wstring&path){std::wstring resolved=path;for(auto&r:attributeRedirects())if(under(path,r.first))resolved=r.second+path.substr(r.first.size());if(!attrs().count(resolved)){SetLastError(ERROR_FILE_NOT_FOUND);return INVALID_HANDLE_VALUE;}return new std::wstring(resolved);}
@@ -805,7 +828,7 @@ struct ServiceRow{const wchar_t*name;DWORD start;bool networking;}; // start: 2 
 inline const ServiceRow serviceTable[]={ // Windows 10/11 defaults (assumed; compare with a clean image before shipping). Networking rows are also 3393.
  {L"BFE",2,true},{L"mpssvc",2,true},{L"Dhcp",2,true},{L"Dnscache",2,true},{L"nsi",2,true},{L"NlaSvc",2,true},{L"netprofm",3,true},{L"Netman",3,true},{L"iphlpsvc",2,true},{L"LanmanWorkstation",2,true},{L"LanmanServer",2,true},{L"lmhosts",3,true},{L"Wcmsvc",2,true},{L"RasMan",3,true},
  {L"EventLog",2,false},{L"Winmgmt",2,false},{L"Schedule",2,false},{L"ProfSvc",2,false},{L"Themes",2,false},{L"AudioSrv",2,false},{L"AudioEndpointBuilder",2,false},{L"CryptSvc",2,false},{L"Spooler",2,false},{L"UserManager",2,false},{L"msiserver",3,false},{L"wuauserv",3,false},{L"TrustedInstaller",3,false},{L"BITS",2,false}};
-inline Fix servicesFix(unsigned id,const wchar_t*name,const wchar_t*summary,bool networkingOnly){Fix f{id,name,summary,{}};for(auto&r:serviceTable)if(r.networking||!networkingOnly)f.steps.push_back({StepKind::ServiceStartType,r.name,L"",r.start});return f;}
+inline Fix servicesFix(unsigned id,const wchar_t*name,const wchar_t*summary,bool networkingOnly){Fix f{id,name,summary,{}};for(auto&r:serviceTable)if(r.networking||!networkingOnly)f.steps.push_back({StepKind::ServiceStartType,r.name,std::wstring_view(r.name)==L"NlaSvc"?L"or manual":L"",r.start});return f;}
 inline std::vector<Fix> buildCatalog(){std::vector<Fix> c;
  // The PC-wide registration. This account's own choice is reported, and removed only when asked (ownChoices).
  {Fix f{3289,L"File Association Fix",L"Repairs file associations for com, exe, bat, pif, scr and reg files.",{}};const wchar_t*ext[]={L"com",L"exe",L"bat",L"pif",L"scr",L"reg"};
@@ -814,7 +837,7 @@ inline std::vector<Fix> buildCatalog(){std::vector<Fix> c;
   for(size_t i=0;i<6;++i)f.steps.push_back({StepKind::RegistrySet,std::wstring(L"HKLM\\SOFTWARE\\Classes\\")+ext[i]+L"file\\shell\\open\\command",L"",0,cmd[i]});
   c.push_back(std::move(f));}
  {Fix f{3287,L"Reset File Attributes",L"Clears Hidden and System on files in your user folders and Start Menu (off unless you choose it).",{}};
-  const wchar_t*dirs[]={L"%DESKTOP%",L"%USERPROFILE%\\Documents",L"%USERPROFILE%\\Downloads",L"%USERPROFILE%\\Pictures",L"%USERPROFILE%\\Music",L"%USERPROFILE%\\Videos",L"%APPDATA%\\Microsoft\\Windows\\Start Menu",L"%ProgramData%\\Microsoft\\Windows\\Start Menu"};
+  const wchar_t*dirs[]={L"%DESKTOP%",L"%DOCUMENTS%",L"%DOWNLOADS%",L"%PICTURES%",L"%MUSIC%",L"%VIDEOS%",L"%APPDATA%\\Microsoft\\Windows\\Start Menu",L"%ProgramData%\\Microsoft\\Windows\\Start Menu"};
   for(auto d:dirs)f.steps.push_back({StepKind::FileAttributes,d,L"clear Hidden and System; keep ReadOnly",FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM,L"",1});
   f.steps.push_back({StepKind::FileOp,L"%SystemRoot%|%SystemRoot%\\System32",L"delete",0,L"cmd.com|netstat.com|ping.com|regedt32.com|regedit.com|taskkill.com|tasklist.com|tracert.com",2});
   c.push_back(std::move(f));}
@@ -829,8 +852,8 @@ inline std::vector<Fix> buildCatalog(){std::vector<Fix> c;
  const Fix upd{9002,L"Windows Update Fix",L"Renames the SoftwareDistribution folder so Windows Update rebuilds it.",{stop(L"wuauserv"),stop(L"bits"),{StepKind::FileOp,L"%SystemRoot%\\SoftwareDistribution",L"rename",0,L"SoftwareDistribution.old"},start(L"bits"),start(L"wuauserv")},ffs};
  const Fix hosts{9008,L"Hosts File Reset",L"Backs up the hosts file, then writes the Windows default.",{{StepKind::FileOp,sys+L"\\drivers\\etc\\hosts",L"copy",3,sys+L"\\drivers\\etc\\hosts.fixmere-backup"},{StepKind::FileOp,sys+L"\\drivers\\etc\\hosts",L"write",0,
   L"# Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n# This is a sample HOSTS file used by Microsoft TCP/IP for Windows.\r\n#\r\n# localhost name resolution is handled within DNS itself.\r\n#\t127.0.0.1       localhost\r\n#\t::1             localhost\r\n"}},ffs};
- const Fix tcp{9014,L"Reset TCP/IP only",L"Restart Windows to finish.",{{StepKind::Command,L"\"%SystemRoot%\\System32\\ipconfig.exe\" /release"},{StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" int ip reset"},{StepKind::Command,L"\"%SystemRoot%\\System32\\ipconfig.exe\" /renew"}},ffs,true};
- const Fix wsock{9015,L"Reset Winsock only",L"Restart Windows to finish.",{{StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" winsock reset"}},ffs,true};
+ const Fix tcp{9014,L"Reset TCP/IP only",L"Resets the TCP/IP settings and asks for a new network address. Restart Windows to finish.",{{StepKind::Command,L"\"%SystemRoot%\\System32\\ipconfig.exe\" /release"},{StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" int ip reset",L"",1},{StepKind::Command,L"\"%SystemRoot%\\System32\\ipconfig.exe\" /renew"}},ffs,true};
+ const Fix wsock{9015,L"Reset Winsock only",L"Resets Winsock, the part of Windows that programs use to reach the network. Restart Windows to finish.",{{StepKind::Command,L"\"%SystemRoot%\\System32\\netsh.exe\" winsock reset"}},ffs,true};
  c.push_back(crypt);c.push_back(upd);c.push_back(join(9003,L"Cryptographic Services/SSL/Windows Update Combination Fix",L"Runs the Cryptographic Services/SSL Fix, then the Windows Update Fix.",{&crypt,&upd}));
  c.push_back({9006,L"Invalid Upper/Lower Filter Driver Fix",L"Removes filter driver names that have no matching service (found when you open Review).",{},ffs});
  c.push_back(hosts);
@@ -978,13 +1001,16 @@ inline std::optional<Fix> findFix(unsigned id){for(auto&f:catalog())if(f.id==id)
 inline bool runnable(const Fix&f){return !f.steps.empty();}
 
 // ---- helpers ----
-// %SystemRoot%, %windir%, %USERPROFILE%, %APPDATA%, %ProgramData% and %DESKTOP% (the Desktop known folder, only inside the profile) come from the system anchors above, never from environment text. An anchor that is not trusted becomes
+// %SystemRoot%, %windir%, %USERPROFILE%, %APPDATA%, %ProgramData%, %DESKTOP% and the userFolders (known folders, only inside the profile) come from the system anchors above, never from environment text. An anchor that is not trusted becomes
 // an unset variable name, which stays literal and names no folder. The catalog uses no other variable.
 inline std::wstring expand(const std::wstring&s){if(s.find(L'%')==std::wstring::npos)return s;
  const std::wstring none=L"\\\\?\\Fixmere-untrusted-folder:";auto pick=[&](std::wstring v){return v.empty()?none:v;}; // not a drive or UNC path: safeDir refuses it and no API opens it
  const struct{const wchar_t*var;std::wstring value;}table[]={{L"%SystemRoot%",pick(windowsDir())},{L"%windir%",pick(windowsDir())},{L"%USERPROFILE%",pick(FIX_SYS_ANCHOR(profileDir))},{L"%APPDATA%",pick(FIX_SYS_ANCHOR(roamingDir))},{L"%ProgramData%",pick(FIX_SYS_ANCHOR(programDataDir))},{L"%DESKTOP%",pick(FIX_SYS_ANCHOR(desktopDir))}};
  std::wstring out; // one left-to-right pass: a replaced value is never scanned again, and no other variable is ever expanded from the environment
- for(size_t i=0;i<s.size();){if(s[i]==L'%'){const size_t j=s.find(L'%',i+1);bool hit=false;if(j!=std::wstring::npos)for(auto&row:table)if(wcslen(row.var)==j-i+1&&_wcsnicmp(s.c_str()+i,row.var,j-i+1)==0){out+=row.value;i=j+1;hit=true;break;}if(hit)continue;}out+=s[i++];}
+ for(size_t i=0;i<s.size();){if(s[i]==L'%'){const size_t j=s.find(L'%',i+1);bool hit=false;const auto is=[&](const wchar_t*var){return j!=std::wstring::npos&&wcslen(var)==j-i+1&&_wcsnicmp(s.c_str()+i,var,j-i+1)==0;};
+   for(auto&row:table)if(is(row.var)){out+=row.value;hit=true;break;}
+   if(!hit)for(auto&folder:userFolders)if(is(folder.var)){out+=pick(FIX_SYS_NS::userFolder(folder));hit=true;break;}
+   if(hit){i=j+1;continue;}}out+=s[i++];}
  return out;}
 inline std::vector<std::wstring> split(const std::wstring&s){std::vector<std::wstring> out;size_t at=0;for(;;){const auto cut=s.find(L'|',at);out.push_back(s.substr(at,cut==std::wstring::npos?cut:cut-at));if(cut==std::wstring::npos)return out;at=cut+1;}}
 // Windows signs an Explorer choice (Hash), so putting the old values back would not bring it back.
@@ -1000,11 +1026,12 @@ inline std::wstring freeName(const std::wstring&dir,const std::wstring&leaf){std
 inline std::wstring renameTo(const Step&s){const auto t=nativePath(expand(s.target),isWow64());return t.substr(0,t.rfind(L'\\')+1)+freeName(t.substr(0,t.rfind(L'\\')+1),s.extra);} // native path the rename will use
 // FileOp copy destination (expanded, not mapped); data bit 2 = take the first free name.
 inline std::wstring copyTo(const Step&s){const auto e=expand(s.extra);if(!(s.data&2))return e;const auto dir=e.substr(0,e.rfind(L'\\')+1);return dir+freeName(nativePath(dir,isWow64()),e.substr(dir.size()));}
+inline bool manualIsDefault(const Step&s,DWORD current){return current==SERVICE_DEMAND_START&&s.value==L"or manual";}
 inline std::wstring describe(const Step&s){
  switch(s.kind){
  case StepKind::RegistrySet:return L"Set "+s.target+L"\\"+(s.value.empty()?L"(Default)":s.value)+L" = "+(s.regType==REG_MULTI_SZ?valText(stepVal(s),s.value==L"PagingFiles"):s.extra.empty()?std::to_wstring(s.data):s.extra);
  case StepKind::RegistryDelete:return L"Delete "+s.target+(s.value.empty()?L"":L"\\"+s.value);
- case StepKind::ServiceStartType:{DWORD cur=0;const DWORD e=FIX_SYS_SVC_GET(s.target,cur);return L"Service "+s.target+L": start type "+(e?L"not installed":startName(cur))+L" -> "+startName(s.data);}
+ case StepKind::ServiceStartType:{DWORD cur=0;const DWORD e=FIX_SYS_SVC_GET(s.target,cur);if(!e&&manualIsDefault(s,cur))return L"Service "+s.target+L": start type Manual, already a Windows default";return L"Service "+s.target+L": start type "+(e?L"not installed":startName(cur))+L" -> "+startName(s.data);}
  case StepKind::ServiceControl:return (s.value==L"start"?L"Start service ":L"Stop service ")+s.target;
  case StepKind::ProfileGuard:return L"Verify that Windows is using a temporary profile for this account";
  case StepKind::StoreRegister:return L"Register the Windows Store apps for this account";
@@ -1072,8 +1099,12 @@ inline size_t affectedCount(const Step&s){return affected(s).size();}
 // What a person sees before agreeing: the Windows account, then one block per fix with every step (a FileAttributes step also
 // lists the files it would change, at most 200 names in the whole review), then whether Undo all can reverse it.
 inline bool runs(const Step&s,unsigned options){return s.option==0||(options&(1u<<(s.option-1)))!=0;}
-// True when every step changes a setting of the whole PC, so no account is involved.
-inline bool wholePc(const std::vector<const Fix*>&chosen){for(auto f:chosen){if(f->steps.empty())return false;for(auto&s:f->steps)if((s.kind!=StepKind::RegistrySet&&s.kind!=StepKind::RegistryDelete)||s.target.compare(0,5,L"HKLM\\")!=0)return false;}return !chosen.empty();}
+// True when every step changes the whole PC, so no account is involved. wsreset clears the Store cache of one account.
+inline bool perAccount(const Fix&f);
+inline bool wholePc(const std::vector<const Fix*>&chosen){for(auto f:chosen){if(f->steps.empty()||perAccount(*f))return false;for(auto&s:f->steps){
+ if(s.kind==StepKind::ServiceControl||s.kind==StepKind::ServiceStartType||s.kind==StepKind::SystemFileRepair)continue;
+ if(s.kind==StepKind::Command){if(s.target.rfind(L"\"%SystemRoot%\\",0)!=0||s.target.find(L"wsreset")!=std::wstring::npos)return false;continue;}
+ if((s.kind!=StepKind::RegistrySet&&s.kind!=StepKind::RegistryDelete)||s.target.compare(0,5,L"HKLM\\")!=0)return false;}}return !chosen.empty();}
 inline std::wstring review(const std::vector<const Fix*>&chosen,unsigned options=0){std::wstring out;size_t listed=0;constexpr size_t cap=200;
  if(!chosen.empty()&&(chosen.size()!=1||chosen.front()->id!=kCrashDumpFix))out=(wholePc(chosen)?std::wstring(L"Applies to this PC, for every account"):L"Applies to Windows account: "+accountName())+L"\r\n\r\n";
  for(auto f:chosen){out+=std::wstring(f->name)+L"\r\n";const Step*stuck=nullptr;
@@ -1085,17 +1116,21 @@ inline std::wstring review(const std::vector<const Fix*>&chosen,unsigned options
   }
   if(f->id==9006&&f->steps.empty()){if(f->scanNotice.empty())out+=L"  All driver classes have valid upper and lower filters.\r\n";out+=L"\r\n";continue;}
   if(f->id==kProfileFix&&f->steps.empty()){if(f->scanNotice.empty())out+=L"  No active temporary profile could be verified.\r\n";out+=L"\r\n";continue;}
+  if(f->id==kSafeModeFix&&f->steps.empty()){if(f->scanNotice.empty())out+=L"  No Safe Mode setting was found in the boot entry of this Windows.\r\n";out+=L"\r\n";continue;}
   if(f->id==kGhostFix&&f->steps.empty()){out+=L"  No disconnected device was ticked, so nothing is removed.\r\n\r\n";continue;}
+  std::vector<std::wstring> stopped; // by an earlier step of this fix
   for(auto&s:f->steps){if(!runs(s,options))continue;out+=L"  "+describe(s);
    if(s.kind==StepKind::RegistrySet){Val v;out+=FIX_SYS_REG_GET(s.target,s.value,v)==0?L" (now: "+valText(v,s.value==L"PagingFiles")+L")":L" (not set now)";}
    DWORD readErr=0;std::vector<Item> hit;if(s.kind==StepKind::FileAttributes){hit=affected(s,&readErr);out+=L" ("+std::to_wstring(hit.size())+(hit.size()==1?L" item)":L" items)");}
    if(permanent(s))out+=L" (cannot be undone)";
    out+=L"\r\n";if(!stuck&&permanent(s))stuck=&s;
-   if(s.kind==StepKind::ServiceControl&&s.value==L"stop"){DWORD st=0;std::vector<std::wstring> deps;if(FIX_SYS_SVC_STATE(s.target,st)==0&&st==SERVICE_RUNNING&&FIX_SYS_SVC_DEPENDENTS(s.target,deps)==0&&!deps.empty()){std::wstring n;for(auto&d:deps)n+=(n.empty()?L"":L", ")+d;
+   if(s.kind==StepKind::ServiceControl&&s.value==L"stop"){DWORD st=0;std::vector<std::wstring> deps;const bool read=FIX_SYS_SVC_STATE(s.target,st)==0&&st==SERVICE_RUNNING&&FIX_SYS_SVC_DEPENDENTS(s.target,deps)==0;
+    deps.erase(std::remove_if(deps.begin(),deps.end(),[&](const std::wstring&d){return std::any_of(stopped.begin(),stopped.end(),[&](const std::wstring&t){return !_wcsicmp(t.c_str(),d.c_str());});}),deps.end());stopped.push_back(s.target);
+    if(read&&!deps.empty()){std::wstring n;for(auto&d:deps)n+=(n.empty()?L"":L", ")+d;
     out+=L"    Warning: running services depend on "+s.target+L" ("+n+L"), so this step will fail until they are stopped.\r\n";}}
    if(s.kind==StepKind::FileAttributes){const size_t shown=(std::min)(hit.size(),cap-listed);for(size_t i=0;i<shown;++i)out+=L"    "+hit[i].path+L"\r\n";listed+=shown;
     if(hit.size()>shown)out+=L"    ... and "+std::to_wstring(hit.size()-shown)+L" more\r\n";if(readErr==ERROR_REPARSE_POINT_ENCOUNTERED)out+=L"    Skipped: this folder is a link or redirected, so it is not changed.\r\n";else if(readErr==ERROR_INVALID_PARAMETER)out+=L"    Skipped: this is not a safe folder path, so it is not changed.\r\n";else if(readErr)out+=L"    Some folders could not be read.\r\n";}}
-  out+=stuck?L"  Can be undone: no - "+describe(*stuck)+(stuck->kind==StepKind::Command&&!stuck->extra.empty()?stuck->extra.c_str():stuck->kind==StepKind::Command?L" rewrites Windows settings in place":explorerChoice(*stuck)?L" removes a choice that only Windows can sign":L" deletes files permanently")+L"\r\n\r\n":L"  Can be undone: yes\r\n\r\n";}
+  out+=stuck?L"  Can be undone: no - "+describe(*stuck)+(stuck->kind==StepKind::Command&&!stuck->extra.empty()?stuck->extra.c_str():stuck->kind==StepKind::Command?L" rewrites Windows settings in place":explorerChoice(*stuck)?L" removes a choice that only Windows can sign":stuck->kind==StepKind::FileOp?L" deletes files permanently":L" makes changes Fixmere cannot take back")+L"\r\n\r\n":L"  Can be undone: yes\r\n\r\n";}
  return out;}
 
 // ---- Check this PC (read-only; nothing is changed) ----
@@ -1109,7 +1144,7 @@ inline bool stringValue(DWORD t){return t==REG_SZ||t==REG_EXPAND_SZ;}
 // Safe Mode elements of this Windows' boot entry ("safeboot", "safebootalternateshell"); false when bcdedit cannot be read.
 // bcdedit's element names are not translated.
 inline std::wstring bcdedit(){return L"\"%SystemRoot%\\System32\\bcdedit.exe\"";}
-inline bool safeBoot(std::vector<std::wstring>&found){const RunResult r=FIX_SYS_NS::readCommand(nativePath(expand(bcdedit()),isWow64())+L" /enum {current}");if(!r.started||r.code)return false;
+inline bool safeBoot(std::vector<std::wstring>&found){const RunResult r=FIX_SYS_NS::readCommand(nativePath(expand(bcdedit()),isWow64())+L" /enum {current}");if(!r.started||r.code||r.output.empty())return false; /* the entry always has text */
  size_t at=0;const auto&t=r.output;while(at<t.size()){size_t end=t.find(L'\n',at);if(end==std::wstring::npos)end=t.size();std::wstring line=t.substr(at,end-at);at=end+1;
   const size_t sp=line.find_first_of(L" \t");const auto name=line.substr(0,sp);if(name==L"safeboot"||name==L"safebootalternateshell")found.push_back(name);}
  return true;}
@@ -1271,16 +1306,22 @@ inline std::wstring overrideText(const std::vector<OwnChoice>&own){
 inline Check checkFixAs(const Fix&f);
 // When an administrator elevated Fixmere Repair for a standard user, HKCU is the administrator's: the user's own settings are
 // neither read nor changed. Empty when Fixmere Repair runs as the account at the screen.
-inline std::wstring otherAccount(){const auto screen=FIX_SYS_CONSOLE_USER(),own=FIX_SYS_OWN_USER();
- return !screen.empty()&&!own.empty()&&_wcsicmp(screen.c_str(),own.c_str())!=0?L"Changes for this account apply to "+own+L", the account Fixmere Repair runs as, not to "+screen+L". To fix "+screen+L"'s own settings, run Fixmere Repair while signed in as "+screen+L".":std::wstring();}
+inline std::wstring otherAccount(){auto screen=FIX_SYS_CONSOLE_USER(),own=FIX_SYS_OWN_USER();
+ // The name alone is shown, and compared when a domain is unknown; two accounts with one name are told apart by their domain.
+ const auto name=[](const std::wstring&s){return s.substr(s.rfind(L'\\')+1);};const auto same=[](const std::wstring&a,const std::wstring&b){return _wcsicmp(a.c_str(),b.c_str())==0;};
+ const bool names=same(name(screen),name(own)),domains=screen.find(L'\\')!=screen.npos&&own.find(L'\\')!=own.npos;
+ const bool other=!names||(domains&&!same(screen,own));if(!names){screen=name(screen);own=name(own);}
+ return !screen.empty()&&!own.empty()&&other?L"Changes for this account apply to "+own+L", the account Fixmere Repair runs as, not to "+screen+L". To fix "+screen+L"'s own settings, run Fixmere Repair while signed in as "+screen+L".":std::wstring();}
 // The fix changes the settings or files of the account Fixmere Repair runs as (HKCU, the profile folders, or the Store apps).
 inline bool perAccount(const Fix&f){return f.id==9034||f.id==9035||std::any_of(f.steps.begin(),f.steps.end(),[](const Step&s){
- for(auto p:{L"HKCU\\",L"%USERPROFILE%",L"%APPDATA%",L"%DESKTOP%"})if(s.target.rfind(p,0)==0)return true;return false;});}
+ for(auto p:{L"HKCU\\",L"%USERPROFILE%",L"%APPDATA%",L"%DESKTOP%"})if(s.target.rfind(p,0)==0)return true;
+ for(auto&u:userFolders)if(s.target.rfind(u.var,0)==0)return true;return false;});}
 // On a domain PC a policy is often the administrators' own: a policy fix only warns there. From Fixmere PE the running PE
 // answers the domain question for itself, so an offline Windows counts as possibly in a domain.
 inline bool domainUnknown(){return offline::state().on;}
 inline Check checkFix(const Fix&f){Check c=checkFixAs(f);
  if(f.policy&&c.health==Health::Problem&&(domainUnknown()||FIX_SYS_DOMAIN())){c.health=Health::Warning;c.why=(domainUnknown()?L"Fixmere PE cannot tell whether this Windows is in a domain, so its administrators may have set this on purpose: ":L"This PC is in a domain, so its administrators may have set this on purpose: ")+c.why;}
+ if(f.id==9045&&c.health==Health::Problem){c.health=Health::Warning;c.why+=L" Someone may have turned this off on purpose, for privacy.";}
  if(c.health!=Health::Problem&&perAccount(f)){const auto other=otherAccount();if(!other.empty()){c.health=Health::Warning;c.why=other+(c.why.empty()?L"":L" "+c.why);}} // never a false "OK"
  return c;}
 inline Check checkFixAs(const Fix&f){Check c;
@@ -1321,7 +1362,7 @@ inline Check checkFixAs(const Fix&f){Check c;
   c.health=any?Health::Warning:Health::Healthy;if(any)c.why=L"Local Group Policy has settings (Registry.pol). Tweak tools leave these behind; an administrator may also have set them on purpose.";return c;}
  if(f.id==9006){const auto result=scanFilters();if(result.error)return {Health::Unknown,couldNotCheck(result.error)};const auto& bad=result.steps;c.health=bad.empty()?Health::Healthy:Health::Problem;if(!bad.empty())c.why=std::to_wstring(bad.size())+(bad.size()==1?L" driver class lists":L" driver classes list")+L" a filter driver that is not installed.";return c;}
  if(f.id==9008){std::string text;if(FIX_SYS_FILE_READ(nativePath(expand(L"%SystemRoot%\\System32\\drivers\\etc\\hosts"),isWow64()),text,1u<<20)){return c;}
-  size_t custom=0,at=0;while(at<=text.size()){size_t end=text.find('\n',at);if(end==std::string::npos)end=text.size();std::string line=text.substr(at,end-at);at=end+1;
+  size_t custom=0,at=text.rfind("\xEF\xBB\xBF",0)==0?3:0;while(at<=text.size()){size_t end=text.find('\n',at);if(end==std::string::npos)end=text.size();std::string line=text.substr(at,end-at);at=end+1;
    const size_t b=line.find_first_not_of(" \t\r");if(b==std::string::npos||line[b]=='#')continue;line=line.substr(b);if(line.find("localhost")!=std::string::npos&&(line.rfind("127.0.0.1",0)==0||line.rfind("::1",0)==0))continue;++custom;}
   c.health=custom?Health::Warning:Health::Healthy;if(custom)c.why=L"The hosts file has "+std::to_wstring(custom)+(custom==1?L" custom entry":L" custom entries")+L"; ad blockers add these, and so does malware.";return c;}
  bool judged=false;
@@ -1331,7 +1372,7 @@ inline Check checkFixAs(const Fix&f){Check c;
    const bool same=(v.bytes==want.bytes||(stringValue(v.type)&&stringValue(want.type)&&_wcsicmp(valText(v).c_str(),valText(want).c_str())==0));
    if(!same){c.health=Health::Problem;c.why=s.target+(s.value.empty()?L"":L"\\"+s.value)+L" is "+L"\""+valText(v)+L"\", not the Windows default.";return c;}}
   else if(s.kind==StepKind::RegistryDelete&&!s.value.empty()){Val v;const DWORD e=FIX_SYS_REG_GET(s.target,s.value,v);if(e&&!notFound(e))continue;judged=true; // a value this fix removes is there
-   if(!e&&!(v.type==REG_DWORD&&valText(v)==L"0")){c.health=Health::Problem;c.why=s.target+L"\\"+s.value+L" is set"+(stringValue(v.type)?L" to \""+valText(v)+L"\"":std::wstring())+L".";return c;}}}
+   if(!e&&!(v.type==REG_DWORD&&(valText(v)==L"0"||(f.id==9045&&valText(v)==L"1")))){ /* 9045: 1 allows every app */c.health=Health::Problem;c.why=s.target+L"\\"+s.value+L" is set"+(stringValue(v.type)?L" to \""+valText(v)+L"\"":std::wstring())+L".";return c;}}}
  if(f.id==3289){const auto own=ownChoices();if(!own.empty()){c.health=Health::Warning;c.why=overrideText(own);return c;}}
  if(judged)c.health=Health::Healthy;return c;}
 
@@ -1391,6 +1432,9 @@ inline size_t putBack(Change&c){
   if(error||now!=c.newNumber){c.note=error?L"the current start type could not be verified":L"the start type changed after Fixmere Repair set it";return 1;}
   return FIX_SYS_SVC_SET(c.target,c.oldNumber)?size_t(1):size_t(0);}
  case ChangeKind::ServiceState:{
+  // Some services stop or start on their own, such as Windows Update when it is idle: nothing is left to put back.
+  if(DWORD now=0;fixmere_repair_undo::reversible(c)&&!FIX_SYS_SVC_STATE(c.target,now)&&now==c.oldNumber){
+   c.note=L"the service was already back in its earlier state";return 0;}
   if(!fixmere_repair_undo::reversible(c)||FIX_SYS_SVC_CONTROL(c.target,c.oldNumber==SERVICE_RUNNING,30000,nullptr,c.newNumber)){
    c.note=L"the reviewed service state could not be verified or restored";return 1;}
   return 0;}
@@ -1537,13 +1581,14 @@ inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vecto
   begin(saver,c);e=s.value.empty()?FIX_SYS_REG_DEL_KEY(s.target):FIX_SYS_REG_DEL_VALUE(s.target,s.value);if(e){dropPending(saver,c);return notFound(e)?0:e;}
   keep(session,saver,c);return 0;}
  case StepKind::ServiceStartType:{DWORD cur=0;DWORD e=FIX_SYS_SVC_GET(s.target,cur);if(e==ERROR_SERVICE_DOES_NOT_EXIST)return 0; // missing service: skipped
-  if(e)return e;if(cur==s.data)return 0;auto c=change(ChangeKind::ServiceStart,what);c->target=s.target;c->oldNumber=cur;c->newNumber=s.data;
+  if(e)return e;if(cur==s.data||manualIsDefault(s,cur))return 0;auto c=change(ChangeKind::ServiceStart,what);c->target=s.target;c->oldNumber=cur;c->newNumber=s.data;
   begin(saver,c);e=FIX_SYS_SVC_SET(s.target,s.data);if(e)dropPending(saver,c);if(e==ERROR_ACCESS_DENIED){notes.push_back(L"skipped (protected): "+s.target);return 0;}if(e)return e;
   keep(session,saver,c);return 0;}
  case StepKind::ServiceControl:{const bool start=s.value==L"start";if(!start&&s.value!=L"stop")return ERROR_INVALID_PARAMETER;DWORD cur=0;DWORD e=FIX_SYS_SVC_STATE(s.target,cur);
   if(e==ERROR_SERVICE_DOES_NOT_EXIST){notes.push_back(L"skipped (missing): "+s.target);return 0;}if(e)return e;if(cur==DWORD(start?SERVICE_RUNNING:SERVICE_STOPPED))return 0; // already there: nothing changed, nothing recorded
-  DWORD previous=0;e=FIX_SYS_SVC_CONTROL(s.target,start,30000,&previous);if(e||!previous)return e;
-  if(serviceChanged)*serviceChanged=previous==SERVICE_RUNNING&&!start;
+  DWORD previous=0;e=FIX_SYS_SVC_CONTROL(s.target,start,30000,&previous);
+  if(serviceChanged)*serviceChanged=previous==SERVICE_RUNNING&&!start; // also when it timed out: the stop was sent and still ends later
+  if(e||!previous)return e;
   auto c=change(ChangeKind::ServiceState,what);c->target=s.target;c->oldNumber=previous;c->newNumber=start?SERVICE_RUNNING:SERVICE_STOPPED;
   keep(session,saver,c);return 0;}
  case StepKind::ProfileGuard:{
@@ -1585,6 +1630,7 @@ inline DWORD runStep(const Step&s,std::vector<journal::Entry>&session,std::vecto
  case StepKind::Command:{const RunResult r=FIX_SYS_RUN(nativePath(expand(s.target),isWow64())); // may have changed things even when it failed
   if(!r.started)return detail?(*detail=L"could not start, Windows error "+std::to_wstring(r.code),r.code):r.code;
   keep(session,saver,change(ChangeKind::Permanent,what));
+  if(r.code==1&&(s.data&1)&&std::count(r.output.begin(),r.output.end(),L'\n')>=10){notes.push_back(L"Windows kept one protected network setting, which is normal. The rest was reset.");return 0;}
   if(r.code&&detail){std::wstring out=r.output;while(!out.empty()&&iswspace(out.back()))out.pop_back();const auto cut=out.find_last_of(L"\r\n");if(cut!=std::wstring::npos)out.erase(0,cut+1);
    *detail=L"exit code "+std::to_wstring(r.code)+(out.empty()?L"":L": "+out);}
   return r.code;}
@@ -1665,13 +1711,16 @@ inline std::wstring resultText(const Fix&f,const Outcome&o){
 // "WIM:E:\sources\install.wim:2" as the technician reads it: "E:\sources\install.wim, image 2".
 inline std::wstring mediaName(const std::wstring&spec){const auto file=spec.substr(4,spec.rfind(L':')-4);return file+L", image "+spec.substr(spec.rfind(L':')+1);}
 inline std::wstring mediaSource(const std::wstring&system32,const sfr::Target&t,std::wstring&why){
- const RunResult current=FIX_SYS_NS::readCommand(sfr::dismEdition(system32,t));
+ constexpr DWORD dismMs=120000; // a USB stick or an install.esd can need well over 15 seconds
+ const RunResult current=FIX_SYS_NS::readCommand(sfr::dismEdition(system32,t),dismMs);
  const auto edition=sfr::field(current.output,L"Current Edition"),build=sfr::build(sfr::field(current.output,L"Image Version"));
  if(current.code||edition.empty()||build.empty()){why=L"DISM could not read the Windows edition, so no Windows media can be matched to it.";return {};}
  const auto media=FIX_SYS_MEDIA();
  for(auto&file:media)for(int i=1;i<=32;++i){
-  const RunResult r=FIX_SYS_NS::readCommand(sfr::dismImage(system32,file,i));if(r.code)break; // past the last image
-  if(_wcsicmp(sfr::field(r.output,L"Edition").c_str(),edition.c_str())==0&&sfr::build(sfr::field(r.output,L"Version"))==build)return sfr::sourceSpec(file,i);}
+  const RunResult r=FIX_SYS_NS::readCommand(sfr::dismImage(system32,file,i),dismMs);
+  if(r.code==ERROR_TIMEOUT){why=L"DISM did not finish reading "+file+L" within two minutes, so it is unknown whether this media fits. Try again, or copy the media to a faster drive.";return {};}
+  if(r.code)break; // past the last image
+  if(_wcsicmp(sfr::field(r.output,L"Edition").c_str(),edition.c_str())==0&&sfr::mediaBuild(sfr::field(r.output,L"Version"))==sfr::mediaBuild(build))return sfr::sourceSpec(file,i);}
  why=media.empty()?L"No Windows media was found. Mount a Windows ISO or insert a Windows USB stick, then try again."
   :L"The Windows media found is not "+edition+L" "+build+L". Use media of the same Windows version.";
  return {};}
@@ -1746,9 +1795,10 @@ inline Outcome run(const Fix&f,std::vector<journal::Entry>&session,unsigned chos
  // Only what this run took down is brought back: a service it stopped, an address it released. A service that was
  // already stopped before the fix (or disabled on purpose) is not started by a failure.
  std::vector<std::wstring> stopped;bool released=false;
+ std::wstring slow; // its stop was sent but timed out, so Undo has no record of it; starting it again leaves nothing to undo
  const auto tookDown=[&](const Step&s){return s.kind==StepKind::ServiceControl?std::any_of(stopped.begin(),stopped.end(),[&](const std::wstring&n){return _wcsicmp(n.c_str(),s.target.c_str())==0;}):released;};
- for(auto&s:f.steps){if(!runs(s,chosenOptions))continue;if(!o.ok){if(!restoresAfterFailure(s)||!tookDown(s))continue;std::vector<std::wstring> ignored;const DWORD e=runStep(s,session,ignored,nullptr,saver);o.notes.push_back(std::wstring(e?L"after the failure, could not run: ":L"after the failure, still ran: ")+describe(s));continue;}
-  bool serviceChanged=false;const DWORD e=runStep(s,session,o.notes,&o.detail,saver,&o.incomplete,&serviceChanged);if(e){o.ok=false;o.error=e;o.failedStep=describe(s);continue;}++o.stepsRun;if(s.kind!=StepKind::SystemFileRepair&&s.kind!=StepKind::StoreRegister)o.detail.clear(); // the repair's detail is its summary
+ for(auto&s:f.steps){if(!runs(s,chosenOptions))continue;if(!o.ok){if(!restoresAfterFailure(s)||!tookDown(s))continue;std::vector<std::wstring> ignored;std::vector<journal::Entry> unrecorded;const bool restart=!slow.empty()&&s.target==slow;const DWORD e=runStep(s,restart?unrecorded:session,ignored,nullptr,restart?nullptr:saver);o.notes.push_back(std::wstring(e?L"after the failure, could not run: ":L"after the failure, still ran: ")+describe(s));continue;}
+  bool serviceChanged=false;const DWORD e=runStep(s,session,o.notes,&o.detail,saver,&o.incomplete,&serviceChanged);if(e){o.ok=false;o.error=e;o.failedStep=describe(s);if(serviceChanged){stopped.push_back(s.target);slow=s.target;}continue;}++o.stepsRun;if(s.kind!=StepKind::SystemFileRepair&&s.kind!=StepKind::StoreRegister)o.detail.clear(); // the repair's detail is its summary
   if(serviceChanged)stopped.push_back(s.target);else if(s.kind==StepKind::Command&&s.target.find(L"/release")!=std::wstring::npos)released=true;}
  if(f.id==3289&&o.ok){const auto own=ownChoices();if(!own.empty()){o.detail=L"This account's own setting for "+choiceTypes(own)+L" files was not changed";o.notes.push_back(overrideText(own));}}
  if(f.id==kCrashDumpFix&&o.ok&&!f.steps.empty()){
@@ -1773,6 +1823,18 @@ inline Outcome run(const Fix&f,std::vector<journal::Entry>&session,unsigned chos
  job_findings::recordForJob(job,L"Fixmere Repair",L"repair",o.ok?L"info":L"problem",o.ok?(f.restartNeeded?L"done - restart needed":L"done"):o.incomplete?L"incomplete":L"failed",
                       std::wstring(f.name)+(o.ok?(f.restartNeeded?L": done. Restart Windows to finish.":L": done.")+(f.id==3289&&!o.detail.empty()?L" "+o.detail+L".":std::wstring()):o.incomplete?L": "+o.detail:L": failed at "+o.failedStep+L"."),{},std::move(related));
  return o;}
+
+// Undo of one run: a line in the activity log and a finding of its own beside the "done" of the repair, in the job the repair ran in.
+// already: the changes undone before this Undo. failed: the change that could not be put back, or "".
+inline void recordUndo(const fixmere_repair_undo::Run&r,const std::set<const Change*>&already,const std::wstring&failed,bool restart){
+ std::wstring names;
+ for(auto&f:r.fixes)if(std::any_of(r.changes.begin(),r.changes.end(),[&](const auto&c){return c->fix==f.id&&c->state==ChangeState::Undone&&!already.count(c.get());}))names+=(names.empty()?L"":L", ")+f.name;
+ if(names.empty()&&failed.empty())return;
+ const auto history=r.undoSaveFailed?std::wstring(L" History could not be updated."):std::wstring();
+ const auto text=(failed.empty()?names+L" put back.":L"could not put back: "+failed+L"."+(names.empty()?L"":L" Put back before that: "+names+L"."))+history+(restart?L" Restart Windows to finish.":L"");
+ logLine({bench_log::now(),L"Fixmere Repair",L"Undo",names,L"",L"",failed.empty()?L"put back"+std::wstring(r.undoSaveFailed?L", History not updated":L""):L"failed: "+failed});
+ job_findings::recordForJob(r.job.empty()?job_findings::currentJob():r.job,L"Fixmere Repair",L"repair",failed.empty()?r.undoSaveFailed?L"warning":L"info":L"problem",failed.empty()?L"undone":L"undo failed",L"Undo: "+text);
+}
 
 // ---- display presets (2961-2964) with automatic revert ----
 namespace display {

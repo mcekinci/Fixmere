@@ -6,7 +6,7 @@ namespace processes_ui {
 enum Control {Heading,Status,Filter,FindScope,FindRun,SaveReport,Options,Cancel,Notice,
  TabCpu,TabMemory,TabDisk,TabGpu,TabNetwork,TabAll,TabApps,TabBackground,TabServices,AttentionCard,
  Entries,Selected,Chart,Findings,PaneCombo,Reveal,Copy,Details,OpenFolder,ShowDetails,End,EndTree,ControlCount,
- Refresh=ControlCount,RateFast,RateNormal,RateSlow,RatePaused,ShowExited,ShowPath,Reset,ClearHistory,MeasureLatency,CrashHistory,Properties};
+ Refresh=ControlCount,RateFast,RateNormal,RateSlow,RatePaused,ShowExited,ShowPath,Reset,ClearHistory,MeasureLatency,CrashHistory,Properties,SortFirst /* one for each Sort */};
 enum Column {NameColumn,PidColumn,CpuColumn,MemoryColumn,IoColumn,PublisherColumn,PathColumn,UserColumn,ColumnCount};
 inline constexpr int columnPadding=8,barWidth=40,rowHeight=44;
 inline constexpr wchar_t ioWidthSample[]=L"999.9 KB/s";
@@ -19,7 +19,7 @@ inline std::array<int,ColumnCount> processColumns(int room,int dpi,int valueWidt
  widths[CpuColumn]=bar+px(48)+edge;
  widths[MemoryColumn]=bar+px(56)+edge;
  widths[IoColumn]=bar+valueWidth+edge;
- widths[UserColumn]=room>=px(1250)?px(126):0;
+ widths[UserColumn]=0; /* the user is never read, so the column would only say "Not read" */
  int remaining=room;for(int width:widths)remaining-=width;
  remaining=std::max(0,remaining);
  if(!path&&remaining<px(330)){widths[NameColumn]=remaining;return widths;} /* the status then stands under the name, and the details show the publisher */
@@ -47,7 +47,7 @@ inline Surface surface(int w,int h,const Fit& fit={}){
   at(Cancel,g[Filter].x-gap-72,12,72,row);at(Status,52,29,g[Cancel].x-gap-52,18);
  }else at(Filter,52,12,right-52,row);
  int y=50;const int banner=tall?56:38;at(Notice,pad,y,w-2*pad,banner);y+=banner+gap;
- const int cardHeight=tall?84:low?34:56,cardWidth=(w-2*pad-4*gap)/5;int cx=pad;
+ const int cardHeight=tall?92:low?34:56,cardWidth=(w-2*pad-4*gap)/5;int cx=pad;
  for(auto id:resourceCards){at(id,cx,y,id==TabNetwork?w-pad-cx:cardWidth,cardHeight);cx+=cardWidth+gap;}
  y+=cardHeight+(low?gap:10);
  const int bottom=h-12,rail=s.wide?std::clamp(w/4,260,350):0,room=bottom-y;

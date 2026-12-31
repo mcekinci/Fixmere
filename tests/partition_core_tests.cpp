@@ -7,6 +7,7 @@ static Block part(Kind k,std::uint64_t mib,std::uint64_t size,const wchar_t* fs=
 static Step step(Do d,std::uint64_t at=0,std::uint64_t size=0,const wchar_t* fs=L"",const wchar_t* label=L"",wchar_t letter=0){Step s;s.what=d;s.start=at*MiB;s.bytes=size*MiB;s.fs=fs;s.label=label;s.letter=letter;return s;}
 static bool has(const std::wstring& text,const wchar_t* word){return text.find(word)!=std::wstring::npos;}
 int main(){
+ {Model stick;stick.bytes=14*GiB;stick.style=Style::Mbr;Step set;set.what=Do::Initialise;assert(emptyDisk(stick)&&refuse(stick,set).empty()&&after(stick,set).style==Style::Gpt);Block b;b.kind=Kind::Data;b.start=MiB;b.length=GiB;stick.parts={b};assert(!emptyDisk(stick)&&!refuse(stick,set).empty());} /* Windows leaves an empty MBR on a removable disk */
  // A Windows disk: EFI, reserve, Windows, Recovery, then 100 GB free.
  Model pc;pc.bytes=300*GiB;pc.style=Style::Gpt;pc.running=true;
  pc.parts={part(Kind::Efi,1,200,L"FAT32"),part(Kind::Msr,201,16),part(Kind::Data,217,150000,L"NTFS",L'C',90000),part(Kind::Recovery,150217,800,L"NTFS",0,700),part(Kind::Data,151017,50000,L"NTFS",L'D',1000)};
@@ -50,7 +51,7 @@ int main(){
   auto clone=pc;clone.parts[4].fsLength=1000*MiB;clone.parts[4].start+=512;assert(suggest(clone).size()>=3);clone.blocked=L"x";assert(suggest(clone).empty());}
  { /* wording, sizes and taking one step back out */
   assert(parseSize(L"500")==500*MiB&&parseSize(L"1.5 GB")==1536*MiB&&parseSize(L"1,5gb")==1536*MiB&&parseSize(L"2 TB")==2048*GiB);
-  assert(!parseSize(L"")&&!parseSize(L"GB")&&!parseSize(L"5 GB 3")&&!parseSize(L"-5")&&!parseSize(L"12 kg")&&!parseSize(L"99999999999"));
+  assert(!parseSize(L"")&&!parseSize(L"GB")&&!parseSize(L"5 GB 3")&&!parseSize(L"-5")&&!parseSize(L"12 kg")&&!parseSize(L"20,000 MB")&&!parseSize(L"1.500 GB")&&parseSize(L"0.125 GB")==128*MiB&&!parseSize(L"99999999999"));
   assert(sizeText(500*MiB)==L"500 MB"&&sizeText(1536*MiB)==L"1.5 GB"&&sizeText(100*GiB)==L"100 GB"&&sizeText(2048*GiB)==L"2 TB"&&sizeText(17408)==L"17 KB");
   Model raw;raw.bytes=100*GiB;const auto ready=suggest(raw);assert(ready.size()==1&&ready[0].fix.size()==2);const auto made=replay(raw,ready[0].fix);
   assert(made.ok()&&made.result.parts.size()==2&&made.result.parts[1].fs==L"NTFS"&&blocks(made.result).size()==2); /* the whole disk is used */

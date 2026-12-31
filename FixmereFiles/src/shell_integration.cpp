@@ -3,6 +3,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <new>
+#include "../../src/native_ui.hpp"
 
 static constexpr unsigned MAX_FILES=4096;
 static constexpr SIZE_T MAX_DROP_BYTES=16*1024*1024;
@@ -131,7 +132,7 @@ public:
     HRESULT STDMETHODCALLTYPE GiveFeedback(DWORD) override { return DRAGDROP_S_USEDEFAULTCURSORS; }
 };
 static struct ShellState {
-    HMODULE ole,shell; HWND owner,targets[5]; unsigned count; bool initialized,dragging;
+    HMODULE ole,shell; HWND owner,targets[5]; unsigned count; bool initialized,dragging,plainDrops; IDropTarget* target;
     DropDestination resolve;
     DropFeedback feedback;
     HRESULT (WINAPI* initialize)(void*);
@@ -191,6 +192,17 @@ public:
     }
 };
 #define RESOLVE(member,module,name) shell.member=reinterpret_cast<decltype(shell.member)>(reinterpret_cast<void*>(GetProcAddress(shell.module,name)))
+// Explorer runs without administrator rights while Files has them: Windows then blocks OLE drops, and a window with an OLE target
+// gets no plain ones either. So the OLE targets exist only while Files itself drags.
+static bool ExplorerIsLower() {
+    HANDLE token=nullptr; if (!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)) return false;
+    TOKEN_ELEVATION_TYPE type=TokenElevationTypeDefault; DWORD size=0;
+    const bool ok=GetTokenInformation(token,TokenElevationType,&type,sizeof(type),&size)!=FALSE; CloseHandle(token);
+    return ok && type==TokenElevationTypeFull;
+}
+static void OleTargets(bool on) {
+    for (unsigned i=0;i<shell.count;++i) { if (on) shell.registerDrop(shell.targets[i],shell.target); else shell.revoke(shell.targets[i]); }
+}
 bool StartShellIntegration(HWND owner,const HWND* targets,unsigned count,DropDestination resolve,DropFeedback feedback) {
     shell.owner=owner; shell.resolve=resolve; shell.feedback=feedback; shell.ole=SystemModule(L"ole32.dll"); shell.shell=SystemModule(L"shell32.dll");
     if (shell.shell) { RESOLVE(execute,shell,"ShellExecuteExW"); RESOLVE(openWith,shell,"SHOpenWithDialog"); }
@@ -199,15 +211,24 @@ bool StartShellIntegration(HWND owner,const HWND* targets,unsigned count,DropDes
     RESOLVE(revoke,ole,"RevokeDragDrop"); RESOLVE(drag,ole,"DoDragDrop"); RESOLVE(releaseMedium,ole,"ReleaseStgMedium");
     if (!shell.initialize || !shell.uninitialize || !shell.registerDrop || !shell.revoke || !shell.drag || !shell.releaseMedium) return false;
     shell.initialized=SUCCEEDED(shell.initialize(nullptr)); if (!shell.initialized) return false;
-    for (unsigned i=0;i<count && shell.count<5;++i) {
-        auto memory=Allocate(sizeof(FileTarget)); if (!memory) continue; auto target=new(memory) FileTarget();
-        if (SUCCEEDED(shell.registerDrop(targets[i],target))) shell.targets[shell.count++]=targets[i];
-        target->Release();
-    }
+    auto memory=Allocate(sizeof(FileTarget)); if (!memory) return false; shell.target=new(memory) FileTarget();
+    for (unsigned i=0;i<count && shell.count<5;++i) shell.targets[shell.count++]=targets[i];
+    shell.plainDrops=ExplorerIsLower();
+    if (shell.plainDrops) ui::acceptDrops(owner); else OleTargets(true);
     return shell.count!=0;
 }
+bool PlainDrop(WPARAM drop) { // WM_DROPFILES; false: nothing was taken
+    POINT point={}; DragQueryPoint(reinterpret_cast<HDROP>(drop),&point); ClientToScreen(shell.owner,&point);
+    auto packet=static_cast<ImportedFiles*>(Allocate(sizeof(ImportedFiles))); bool ok=packet && shell.resolve;
+    if (ok) { packet->destination=shell.resolve(point); ok=packet->destination && Unpack(reinterpret_cast<HGLOBAL>(drop),packet->files); }
+    DragFinish(reinterpret_cast<HDROP>(drop));
+    if (ok) ok=PostMessageW(shell.owner,WM_IMPORTED_FILES,0,reinterpret_cast<LPARAM>(packet))!=0;
+    if (!ok && packet) FreeImportedFiles(packet);
+    return ok;
+}
 void StopShellIntegration() {
-    for (unsigned i=0;i<shell.count;++i) shell.revoke(shell.targets[i]);
+    if (!shell.plainDrops) OleTargets(false);
+    if (shell.target) shell.target->Release();
     if (shell.initialized) shell.uninitialize();
     if (shell.ole) FreeLibrary(shell.ole);
     if (shell.shell) FreeLibrary(shell.shell);
@@ -218,7 +239,8 @@ bool DragShellFiles(const ShellPaths& f) {
     auto packed=Pack(f); auto d=Allocate(sizeof(FileData)),s=Allocate(sizeof(FileSource));
     if (!packed || !d || !s) { if (packed) GlobalFree(packed); Release(d); Release(s); return false; }
     auto data=new(d) FileData(packed); auto source=new(s) FileSource(); DWORD effect=0;
-    shell.dragging=true; HRESULT result=shell.drag(data,source,DROPEFFECT_COPY,&effect); shell.dragging=false;
+    if (shell.plainDrops) OleTargets(true);
+    shell.dragging=true; HRESULT result=shell.drag(data,source,DROPEFFECT_COPY,&effect); shell.dragging=false; if (shell.plainDrops) OleTargets(false);
     source->Release(); data->Release(); return result==DRAGDROP_S_DROP || result==DRAGDROP_S_CANCEL;
 }
 bool CopyShellFiles(HWND owner,const ShellPaths& files,bool cut) {
@@ -268,10 +290,25 @@ HRESULT OpenShellWithFile(HWND owner,const wchar_t* path) {
     OPENASINFO info={}; info.pcszFile=path; info.oaifInFlags=OAIF_EXEC;
     return shell.openWith(owner,&info);
 }
+static wchar_t* FixtureFolder(POINT) { return Duplicate(L"C:\\target"); }
+static wchar_t* NoFolder(POINT) { return nullptr; }
+// A plain drop gives the same packet as an OLE drop; one outside every folder gives none.
+static bool TestPlainDrop(const ShellPaths& input) {
+    const auto keep=shell; shell={}; MSG message={}; bool ok=true;
+    for (auto resolve:{FixtureFolder,NoFolder}) {
+        shell.resolve=resolve; const bool wanted=resolve==FixtureFolder;
+        const bool taken=PlainDrop(reinterpret_cast<WPARAM>(Pack(input)));
+        const bool posted=PeekMessageW(&message,reinterpret_cast<HWND>(-1),WM_IMPORTED_FILES,WM_IMPORTED_FILES,PM_REMOVE)!=FALSE;
+        auto packet=posted ? reinterpret_cast<ImportedFiles*>(message.lParam) : nullptr;
+        ok=ok && taken==wanted && posted==wanted && (!wanted || (Equal(packet->destination,L"C:\\target") && packet->files.count==input.count && Equal(packet->files.paths[1],input.paths[1])));
+        FreeImportedFiles(packet);
+    }
+    shell=keep; return ok;
+}
 static void WINAPI ReleaseFixtureDrop(STGMEDIUM* medium) { GlobalFree(medium->hGlobal); }
 bool TestShellPaths() {
     wchar_t one[]=L"C:\\folder\\\u015f.txt",two[]=L"\\\\server\\share\\file"; wchar_t* paths[]={one,two}; ShellPaths input{2,paths},output{};
-    auto packed=Pack(input); bool ok=packed && Unpack(packed,output) && output.count==2 && Equal(output.paths[0],one) && Equal(output.paths[1],two);
+    auto packed=Pack(input); bool ok=packed && Unpack(packed,output) && output.count==2 && Equal(output.paths[0],one) && Equal(output.paths[1],two) && TestPlainDrop(input);
     FreeShellPaths(output);
     if (packed) { auto header=static_cast<DROPFILES*>(GlobalLock(packed)); if (header) { header->pFiles=0xffffffff; GlobalUnlock(packed); ok=ok && !Unpack(packed,output); } else ok=false; GlobalFree(packed); }
     HWND receiver=CreateWindowW(L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,nullptr,nullptr);

@@ -118,6 +118,12 @@ END
 #if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_136)
 136 ICON "icons/latency.ico"
 #endif
+#if defined(FIXMERE_ICON_GALLERY) || defined(FIXMERE_ICON_137)
+137 ICON "icons/apps.ico"
+#endif
+#ifdef FIXMERE_ICON_LOGOS
+200 RCDATA "app-logos.png"
+#endif
 
 1 VERSIONINFO
  FILEVERSION FIXMERE_FILE_VERSION

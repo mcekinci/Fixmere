@@ -74,8 +74,7 @@ can differ between machines (timestamps, toolchain updates).
 
 The old-name scan needs the maintainer's private term list
 (`tools/private/legacy_terms.json`, not in the public source). Without it, a
-clean public build skips that scan and says so. The maintainer's machine has
-the list, so the scan always runs there.
+clean `-LocalTest` build skips that scan and says so. Every other build stops.
 
 The maintainer keeps their seed on their own PC. A changed pin (a new 7-Zip or
 PawnIO version) gets a new seed number: `public_seed.py make <new number>`.
@@ -92,7 +91,7 @@ the same gate and stops if the bundled SDK and DLL manifest disagree or
 the bundled version is older than the pin.
 The release refuses to overwrite `build/Release-<Version>`, `build/Fixmere-Release-<Version>`, `build/NativeUnifiedArchiveWorkspace-<Version>`, `build/NativeUnifiedArchivePacked-<Version>` or `build/pub-<Version>` (the public source build check). After a failed run, delete those folders before trying again.
 
-Steps, all on both X64 and X86 where it applies: native build, native suites, Home UI test, Fixmere Files build, version check of every rebuilt program, Fixmere Files self-tests, review unit tests, the Python release tests (including the updater integration test with throwaway keys), a build of the exported public source on its own (public edition, not with `-LocalTest`), stage, pack, Setup, Setup verification, packed extraction checks, assembly, and download layout verification. It ends with `RELEASE BUILD PASS: <version>`.
+Steps, all on both X64 and X86 where it applies: native build, native suites, Home UI test, Fixmere Files build, version check of every rebuilt program, Fixmere Files self-tests, review unit tests, the Python release tests (including the updater integration test with throwaway keys and, on the maintainer's PC, the tests of the release scans), a build of the exported public source on its own (public edition, not with `-LocalTest`), stage, pack, Setup, a check that every shipped program loads Windows DLLs from System32 only, Setup verification, packed extraction checks, assembly, and download layout verification. It ends with `RELEASE BUILD PASS: <version>`.
 
 `BUILD-RESULT.json` also records how the release was built: the compiler and
 Windows SDK versions, Python, the public seed zip and its SHA-256 (clean builds),
@@ -133,7 +132,7 @@ PawnIO inputs before public staging. No driver downloads are needed with the
 empty approval list.
 
 Staging from a previous release requires the maintainer's local vocabulary file at
-`tools/private/legacy_terms.json` (a clean public build skips that scan without it, see above). Supply it separately when validating a
+`tools/private/legacy_terms.json` (a clean `-LocalTest` build skips that scan without it, see above). Supply it separately when validating a
 release from the export. The scanner rejects requests when this required
 input is missing. To scan an input runtime directly, run
 `python tools/release/legacy-scan.py <runtime>`. Add `--public` for the public

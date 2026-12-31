@@ -7,7 +7,7 @@ if not exist "build\WinPE" mkdir "build\WinPE"
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1
 rc /nologo %FIXMERE_IDENTITY_RC% /I resources /D FIXMERE_APP_ICON=\"icons/winpe.ico\" /D FIXMERE_ICON_GALLERY /D "FIXMERE_APP_NAME=\"Fixmere PE Hub\"" /fo "build\WinPE\hub-icons.res" resources\app-icons.rc
 if errorlevel 1 exit /b 1
-cl /nologo /utf-8 /std:c++17 /MT /EHsc /O2 /W4 /Fo"build\WinPE\pe-hub.obj" src\pe_hub.cpp "build\WinPE\hub-icons.res" /link /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"build\WinPE\FixmerePE.exe"
+cl /nologo /utf-8 /std:c++17 /MT /EHsc /O2 /W4 /Fo"build\WinPE\pe-hub.obj" src\pe_hub.cpp "build\WinPE\hub-icons.res" /link /dependentloadflag:0x800 /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"build\WinPE\FixmerePE.exe"
 if errorlevel 1 exit /b 1
 call build-network-rescue.cmd X64 build\WinPE\Network
 exit /b %errorlevel%

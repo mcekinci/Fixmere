@@ -1,5 +1,6 @@
 #include "startup_insight.hpp"
 #include "../ui/controller.hpp"
+#include "../ui/publisher.hpp"
 #include "../tasks/startup_delay.hpp"
 #include <cstdio>
 using namespace startup_insight;
@@ -50,5 +51,6 @@ int main(){
    const auto foreign=swap(L"Fixmere Startup",L"Someone");CHECK(!minutes(where,{foreign.begin(),foreign.end()}));
    CHECK(sameStart(L"\"C:\\A & B\\T.exe\"  <x>",opens(task))&&sameStart(L"C:\\A & B\\t.exe <x>",opens(task))&&!sameStart(L"\"C:\\A & B\\t.exe\" /new",opens(task))&&!sameStart(L"C:\\other.exe <x>",opens(task)));}
   CHECK(startup_delay::definition(L"x",{L"C:\\x.exe",L""},L"",1).find(L"<GroupId>S-1-5-32-545</GroupId>")!=std::wstring::npos);}
+ {using startup_ui::programOf;CHECK(programOf(L"C:\\Apps\\App.Community\\app.exe /tray")==L"C:\\Apps\\App.Community\\app.exe"&&programOf(L"C:\\a.exe,1")==L"C:\\a.exe"&&programOf(L"C:\\a.exe/s")==L"C:\\a.exe"&&programOf(L"\"C:\\My.dlls\\b.exe\" -x")==L"C:\\My.dlls\\b.exe"&&programOf(L"C:\\x\\c.EXE")==L"C:\\x\\c.EXE"&&programOf(L"C:\\x\\noext -y")==L"C:\\x\\noext");}
  std::printf("%s startup insight (%d failures)\n",failures?"FAIL":"PASS",failures);return failures?1:0;
 }

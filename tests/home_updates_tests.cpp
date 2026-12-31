@@ -24,6 +24,7 @@ int main() {
  need(compare("v0.10.0","0.9.7")==1,"v prefix and numeric ordering");
  need(compare("0.9.6","0.9.7")==-1,"older");
  need(compare("0.9.7.5","0.9.7")==1,"four parts");
+ need(compare("1.0.0","0.9.9.9")==1&&compare("0.9.9.9","1.0.0")==-1,"1.0.0 follows 0.9.9.9");
  need(compare("garbage","0.9.7")==std::nullopt,"invalid tag");
  need(compare("0.9.7.","0.9.7")==std::nullopt,"empty component");
 

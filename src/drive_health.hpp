@@ -1,4 +1,5 @@
 #pragma once
+#include "fixmere_sensors_core.hpp"
 #include "knowledge_base.hpp"
 #include "report_privacy.hpp"
 // Drive health as the drive itself reports it, read-only: the ATA SMART status, attributes, thresholds and Device Statistics
@@ -15,9 +16,12 @@
 #include <vector>
 #include "../resources/build_version.hpp"
 namespace drive_health {
-// Bench rules (defaults; the user may change them): an ATA drive at or above HotCelsius, or any drive at or above WornPercent
-// of its rated write endurance, is Watch.
-constexpr int HotCelsius=60,WornPercent=90;
+// Temperature limits are the ones in fixmere_sensors_core.hpp, for every tool: from the first one a drive is Watch.
+// So is any drive at or above WornPercent of its rated write endurance.
+constexpr int WornPercent=90;
+inline const fixmere_sensors::Limit& heatLimit(bool nvme){return nvme?fixmere_sensors::NvmeTemperature:fixmere_sensors::AtaTemperature;}
+// 0 normal, 1 high, 2 over the limit.
+inline int heatLevel(int celsius,bool nvme){const int level=celsius>0?fixmere_sensors::level(heatLimit(nvme),celsius):0;return level?level-1:0;}
 // 1 OK, 0 the drive predicts its own failure (threshold exceeded), -1 no answer.
 inline int ataStatus(HANDLE control){if(control==INVALID_HANDLE_VALUE)return -1;SENDCMDINPARAMS in{};auto&r=in.irDriveRegs;r.bFeaturesReg=RETURN_SMART_STATUS;r.bCylLowReg=SMART_CYL_LOW;r.bCylHighReg=SMART_CYL_HI;r.bDriveHeadReg=0xA0;r.bCommandReg=SMART_CMD;
  std::vector<BYTE> reply(sizeof(SENDCMDOUTPARAMS)+sizeof(IDEREGS));DWORD got=0;if(!DeviceIoControl(control,SMART_SEND_DRIVE_COMMAND,&in,sizeof(in)-1,reply.data(),DWORD(reply.size()),&got,nullptr))return -1;
@@ -50,6 +54,7 @@ inline const wchar_t*const noAtaStatus=L"The drive returned partial SMART data. 
 inline const wchar_t* noAnswerFor(const std::wstring&bus){return bus==L"SD"||bus==L"MMC"?noCardHealth:noAnswer;}
 // The most severe finding wins the reason; findings of the same level are listed together.
 inline void flag(Verdict&v,int level,const std::wstring&why){if(level>v.level){v.level=level;v.reason=why;}else if(level==v.level)v.reason+=(v.reason.empty()?L"":L" ")+why;}
+inline void heat(Verdict&v,bool nvme){if(heatLevel(v.celsius,nvme))flag(v,1,L"Running hot: "+std::to_wstring(v.celsius)+L" \u00B0C.");}
 inline void wear(Verdict&v){if(v.used>=100)flag(v,2,L"Rated write endurance is used up ("+std::to_wstring(v.used)+L"% used).");else if(v.used>=WornPercent)flag(v,1,std::to_wstring(v.used)+L"% of rated write endurance is used.");}
 inline Verdict finish(Verdict v){if(v.level==0&&v.reason.empty())v.reason=L"The drive reports no problems.";v.text=L"Health: "+std::wstring(word(v.level))+(v.used>=0?L" ("+std::to_wstring(v.used)+L"% used)":L"");return v;}
 // NVMe SMART / Health Information log (02h): [0] critical warning, [1-2] composite temperature (K), [3] available spare %,
@@ -57,7 +62,7 @@ inline Verdict finish(Verdict v){if(v.level==0&&v.reason.empty())v.reason=L"The 
 inline Verdict judgeNvme(const BYTE*log){Verdict v;v.level=0;v.critical=log[0];const int kelvin=log[1]|log[2]<<8;v.celsius=kelvin?kelvin-273:-1;v.spare=log[3];v.spareThreshold=log[4];v.used=log[5];v.hours=counter(log+128,16);v.mediaErrors=counter(log+160,16);v.unsafeShutdowns=counter(log+144,16);v.errorEntries=counter(log+176,16);
  for(int b=0;b<6;++b)if(v.critical>>b&1)flag(v,b==1?1:2,std::wstring(L"Critical warning: ")+knowledge::nvmeWarnings[b].meaning+L".");
  if(v.spareThreshold&&v.spare<v.spareThreshold&&!(v.critical&1))flag(v,2,L"Spare blocks are below the drive's threshold ("+std::to_wstring(v.spare)+L"% of "+std::to_wstring(v.spareThreshold)+L"%).");
- wear(v);if(v.mediaErrors>0)flag(v,1,std::to_wstring(v.mediaErrors)+L" media errors recorded.");return finish(v);}
+ heat(v,true);wear(v);if(v.mediaErrors>0)flag(v,1,std::to_wstring(v.mediaErrors)+L" media errors recorded.");return finish(v);}
 // ATA: status from RETURN SMART STATUS; attributes/thresholds are the 512-byte SMART data blocks (30 entries of 12 bytes from
 // offset 2: id, flags (bit 0 pre-failure), current, worst, 6 raw bytes; thresholds: id, threshold); stats is the 8-page
 // Device Statistics log 04h. Only a positive SMART status supports a Good verdict.
@@ -73,7 +78,7 @@ inline Verdict judgeAta(int status,const BYTE*attributes=nullptr,const BYTE*thre
  if(v.pending>0)flag(v,2,std::to_wstring(v.pending)+knowledge::healthField(knowledge::ataHealth,197).meaning);
  if(v.uncorrectable>0)flag(v,2,std::to_wstring(v.uncorrectable)+knowledge::healthField(knowledge::ataHealth,198).meaning);
  if(v.reallocated>0)flag(v,1,std::to_wstring(v.reallocated)+knowledge::healthField(knowledge::ataHealth,5).meaning);
- if(v.celsius>=HotCelsius)flag(v,1,L"Running hot: "+std::to_wstring(v.celsius)+L" \u00B0C.");
+ heat(v,false);
  // Device Statistics page 07h, qword at 8: Percentage Used Endurance Indicator, used only when supported (bit 63) and valid (bit 62).
  if(stats){const BYTE*page=stats+7*512;uint64_t q=0;for(int i=8;i--;)q=q<<8|page[8+i];if(page[2]==7&&q>>63&1&&q>>62&1)v.used=int(q&0xFF);}
  wear(v);
@@ -102,7 +107,7 @@ inline std::wstring grouped(long long x){std::wstring s=std::to_wstring(x);for(s
 // `window` writes the degree sign on the card; the ASCII report keeps "C".
 inline std::vector<Stat> stats(const Drive&d,bool window=false){const auto&v=d.health;const bool nvme=d.bus==L"NVMe"||v.critical>=0;const std::wstring none=L"Not reported";
  auto n=[&](long long x,const wchar_t*unit){return x<0?none:std::to_wstring(x)+unit;};auto lv=[](long long x,long long watch,long long replace){return x<0?-1:x>=replace?2:x>=watch?1:0;};
- std::vector<Stat> s{{knowledge::healthField(knowledge::nvmeHealth,1).label,n(v.celsius,window?L" \u00B0C":L" C"),v.celsius<0?-1:nvme?(v.critical>=0&&v.critical&2?1:0):lv(v.celsius,HotCelsius,LLONG_MAX)},{knowledge::healthField(knowledge::nvmeHealth,128).label,v.hours<0?none:grouped(v.hours),-1},{knowledge::healthField(knowledge::nvmeHealth,5).label,n(v.used,L"% used"),lv(v.used,WornPercent,100)}};
+ std::vector<Stat> s{{knowledge::healthField(knowledge::nvmeHealth,1).label,n(v.celsius,window?L" \u00B0C":L" C"),v.celsius<0?-1:(std::max)(heatLevel(v.celsius,nvme),v.critical>=0&&v.critical&2?1:0)},{knowledge::healthField(knowledge::nvmeHealth,128).label,v.hours<0?none:grouped(v.hours),-1},{knowledge::healthField(knowledge::nvmeHealth,5).label,n(v.used,L"% used"),lv(v.used,WornPercent,100)}};
  if(nvme){wchar_t hex[8];swprintf_s(hex,L"0x%02X",unsigned(v.critical&0xFF));
   s.push_back({knowledge::healthField(knowledge::nvmeHealth,0).label,v.critical<0?none:v.critical?std::wstring(hex):L"None",v.critical<0?-1:v.critical&0x3D?2:v.critical?1:0});
   s.push_back({knowledge::healthField(knowledge::nvmeHealth,160).label,n(v.mediaErrors,L""),lv(v.mediaErrors,1,LLONG_MAX)});

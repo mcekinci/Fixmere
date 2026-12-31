@@ -11,8 +11,23 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <wtsapi32.h>
 #pragma comment(lib,"advapi32.lib")
+#pragma comment(lib,"wtsapi32.lib")
 namespace fixmere_privacy {
+// The account signed in to this session (also over Remote Desktop) and the one this program runs as, both as DOMAIN\name; empty when Windows does not say.
+// A Microsoft account is a local account under its own name, so then the name alone is given.
+inline std::function<std::wstring()> screenAccount=[]{const auto ask=[](WTS_INFO_CLASS what){LPWSTR text=nullptr;DWORD bytes=0;std::wstring out;
+  if(WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE,WTS_CURRENT_SESSION,what,&text,&bytes)&&text)out=text;if(text)WTSFreeMemory(text);return out;};
+ const auto domain=ask(WTSDomainName),user=ask(WTSUserName);return domain.empty()||user.empty()?std::wstring():_wcsicmp(domain.c_str(),L"MicrosoftAccount")==0?user:domain+L"\\"+user;};
+inline std::function<std::wstring()> ownAccount=[]{std::wstring out;HANDLE token=nullptr;if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token))return out;
+ alignas(TOKEN_USER) BYTE data[sizeof(TOKEN_USER)+SECURITY_MAX_SID_SIZE]{};DWORD size=sizeof(data);wchar_t user[257]{},domain[257]{};DWORD users=257,domains=257;SID_NAME_USE use{};
+ if(GetTokenInformation(token,TokenUser,data,size,&size)&&LookupAccountSidW(nullptr,reinterpret_cast<TOKEN_USER*>(data)->User.Sid,user,&users,domain,&domains,&use))out=std::wstring(domain)+L"\\"+user;
+ CloseHandle(token);return out;};
+// Every switch belongs to the account the program runs as. When somebody else is signed in (an administrator's password was typed at the prompt), this says so.
+inline std::wstring otherAccount(){const auto screen=screenAccount(),own=ownAccount();
+ const auto mine=screen.find(L'\\')==screen.npos?own.substr(own.rfind(L'\\')+1):own;
+ return screen.empty()||own.empty()||!_wcsicmp(screen.c_str(),mine.c_str())?std::wstring():L"These are the settings of "+own+L", not of "+screen+L", who is signed in.";}
 constexpr const wchar_t* Base=L"Software\\Microsoft\\Windows\\CurrentVersion\\";
 struct Value {const wchar_t* key;const wchar_t* name;DWORD off,on;};
 struct Switch {const wchar_t* group;const wchar_t* label;const wchar_t* detail;std::vector<Value> values;};

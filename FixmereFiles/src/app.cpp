@@ -13,6 +13,9 @@
 #include "tools.hpp"
 #include "toolkit.hpp"
 #include "../../src/progress_card.hpp"
+#include "../../src/stay_awake.hpp"
+#include "speed_trace.hpp"
+#include "../../src/local_time.hpp"
 #include "suite_model.hpp"
 #include "storage_model.hpp"
 #include "computer_location.hpp"
@@ -22,16 +25,29 @@
 #include "system_overview.hpp"
 #include "listing_worker.hpp"
 #include "archive_ui.hpp"
+#include "info_window.hpp"
+#include "transfer_details.hpp"
+#include "transfer_review.hpp"
+#include "transfer_conflict.hpp"
+#include "folder_compare.hpp"
+#include "transfer_history.hpp"
+#include <set>
 #include <dbt.h>
 #include <aclapi.h>
+#include <shobjidl.h>
+#include "recycle.hpp"
+#include <shlobj.h>
 #undef small
 #undef min
 #undef max
+#include "../../src/graph_line.hpp"
 #include "../../src/update_dialog.hpp"
 #include <future>
 
 static constexpr UINT ID_FILE_UPDATE=4811;
 static constexpr UINT_PTR UpdateTimer=4812;
+static constexpr UINT ID_PANEL_HISTORY=4813; // the button beside the transfer card
+static constexpr UINT ID_TRANSFER_TAB0=4820,TransferTabs=12,ID_WAIT_NOW=4840,ID_WAIT_REMOVE=4841,ID_WAIT_EARLIER=4842,ID_WAIT_LATER=4843,ID_DONE_OPEN=4844,ID_DONE_CLOSE=4845,ID_MORE_TRANSFERS=4846;
 static std::future<home_updates::Result> fileCheck;
 static void CheckFileUpdate(HWND owner){
     if(fileCheck.valid())return;
@@ -60,10 +76,7 @@ static void FileUpdateResult(HWND owner){
     int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,notes.data(),int(notes.size()),nullptr,0);
     review.notes.resize(n);
     if(n)MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,notes.data(),int(notes.size()),review.notes.data(),n);
-    review.open=[](HWND w,const std::wstring& url){
-        auto quoted=L"\""+url+L"\"";
-        return reinterpret_cast<INT_PTR>(ShellExecuteW(w,L"open",L"explorer.exe",quoted.c_str(),nullptr,SW_SHOWNORMAL))>32;
-    };
+    review.open=[](HWND w,const std::wstring& url){return ui::openOutside(w,url);};
     ui::init(owner);
     if(review.show(owner)==IDOK)PostMessageW(owner,WM_CLOSE,0,0);
 }
@@ -77,9 +90,10 @@ enum {
     ID_DRIVE1, ID_LIST0, ID_LIST1, ID_BACK0, ID_BACK1, ID_FORWARD0, ID_FORWARD1,
     ID_TABS0, ID_TABS1, ID_FILTER0, ID_FILTER1, ID_PLUS0, ID_PLUS1, ID_TREE0, ID_TREE1,
     ID_RIBBON=300, ID_DUP_TAB, ID_OPEN_TAB, ID_CLOSE_PANE0, ID_CLOSE_PANE1, ID_PRESET, ID_CLEAR_FILTER, ID_TOPMOST, ID_EXPLORER, ID_DISKMGMT, ID_DEVICE_MANAGER, ID_COMMAND_PROMPT, ID_TRANSFER_VIEW, ID_ACCESS, ID_SUPPORT_MENU, ID_SAFE_REMOVE, ID_PASTE_INTO, ID_OPEN_WITH, ID_COMPRESS, ID_DECOMPRESS, ID_MORE_MENU, ID_RESTART_ADMIN, ID_UNINSTALLER,
-    ID_BOOKMARK0=500
+    ID_BOOKMARK0=500, ID_BOOKMARK_REMOVE0=520, ID_SORT0=540 // plus the column
 };
-struct FileEntry { wchar_t name[260]; DWORD attributes; ULONGLONG size; ULONGLONG capacity,used; FILETIME modified; wchar_t access[32]; FolderSizeState sizeState; };
+constexpr UINT WM_PANE_SUMMARY=WM_APP+17,WM_RENAME_TYPED=WM_APP+18;
+struct FileEntry { wchar_t name[260]; DWORD attributes; ULONGLONG size; ULONGLONG capacity,used; FILETIME modified; FolderSizeState sizeState; };
 struct FolderTab { NavigationHistory<24> history; wchar_t filter[128]; unsigned inspection; };
 struct Pane {
     HWND pathEdit, drive, list, go, up, label, summary, back, forward, tabs, filter, plus, close, space, spaceBar, tree, treeLabel;
@@ -93,7 +107,7 @@ struct Pane {
     bool capacityKnown;
     LONG sizeGeneration;
     ULONGLONG largestSize;
-    bool sizesRunning,sizeIncomplete;
+    bool sizesRunning,sizeIncomplete,summaryPosted;
     DWORD storageMask;
 };
 struct App {
@@ -108,7 +122,7 @@ struct App {
     wchar_t preDropStatus[1400];
     DWORD cutSequence;
     Job* queued[8]; unsigned queuedCount; // transfers added while one runs; each starts (with its own review) when the one before finishes
-    HWND copyRight, copyLeft, pause, cancel, verify, logging, folder, rename, refresh, help, favorites, view, trees, transfers, sizes, failures, retry;
+    HWND copyRight, copyLeft, pause, cancel, verify, logging, folder, rename, refresh, help, historyButton, favorites, view, trees, transfers, sizes, failures, retry;
     HFONT font, bold, titleFont, small;
     HBRUSH background, white, tint, stripe;
     HIMAGELIST icons;
@@ -118,7 +132,7 @@ struct App {
     unsigned active;
     unsigned dpi;
     bool paused, shellDragging, highContrast, logSizes;
-    bool showTrees, showTransfers, autoSizes, sizeService, closing, preserveSettings;
+    bool showTrees, showTransfers, autoSizes, sizeService, closing, preserveSettings, deleting; /* deleting: a permanent delete waits until no size scan holds a folder */
     WorkspaceViewState views;
     WorkspaceLayout layout;
     CommandBandGeometry commandBand;
@@ -131,6 +145,23 @@ struct App {
     unsigned storageTicks;
 };
 static App app={};
+static SpeedTrace speedTrace; // of the running or last transfer; not in App, which the self-tests copy byte by byte
+// app.job is the running transfer on the card, or none runs. The others that run at the same time are parked here.
+struct ParkedTransfer { Job* job; JobUpdate stats; bool haveStats,paused; SpeedTrace trace; };
+static std::vector<ParkedTransfer> parked;
+struct FinishedTab { unsigned id; std::wstring name,folder,result,word; JobUpdate stats; int tone; SpeedTrace trace; };
+static std::vector<FinishedTab> finishedTabs; // kept while others run or wait, so nobody has to look for the result
+constexpr unsigned MostRunning=4,MostFinished=4;
+static unsigned peekId=0;       // the waiting or finished transfer whose tab is open; 0: the card shows app.job
+static unsigned lastFinished=0; // its result stays on the card when nothing runs
+static std::wstring peekNote;   // why something could not be done with it
+static HWND transferTabs[TransferTabs],waitNow,waitRemove,waitEarlier,waitLater,doneOpen,doneClose;
+static Job* RunningJob(unsigned id) { if (app.job && app.job->id==id) return app.job; for (const auto& p:parked) if (p.job->id==id) return p.job; return nullptr; }
+static Job* WaitingJob(unsigned id) { for (unsigned i=0;i<app.queuedCount;++i) if (app.queued[i]->id==id) return app.queued[i]; return nullptr; }
+static FinishedTab* FinishedTransfer(unsigned id) { for (auto& f:finishedTabs) if (f.id==id) return &f; return nullptr; }
+static unsigned TransferCount() { return (app.job ? 1u : 0u)+static_cast<unsigned>(parked.size()+finishedTabs.size())+app.queuedCount; }
+static bool TabsShown() { return app.showTransfers && TransferCount()>=2; }
+static void RefreshTransferTabs();
 static archive_ui::Hooks archiveHooks; // Real archive/Shell IO is installed only by RunApplication.
 static bool archiveDialogActive=false;
 static std::function<archive_engine::Result(archive_ui::Request&)> archiveDialogFixture;
@@ -152,8 +183,11 @@ static FileEntry* GetEntry(Pane& pane,int row);
 static void Layout();
 static void PlaceStatusRow();
 static void RefreshCard();
-// The status line. After a transfer the panel shows the card instead, so the card is repainted to show the message.
-static void Status(const wchar_t* text) { app.dropHint=false; SetWindowTextW(app.current,text); if (!app.job && app.haveStats) RefreshCard(); }
+static std::wstring Counted(ULONGLONG n,const wchar_t* one,const wchar_t* many) { wchar_t t[32]; Number(t,32,n); return std::wstring(t)+(n==1 ? one : many); }
+// The status line. While the panel is open its card shows the message instead, so the card is repainted.
+static void Status(const wchar_t* text) { if (!app.job && FinishedTransfer(peekId)) peekId=0; /* news comes before an old result */ app.dropHint=false; SetWindowTextW(app.current,text); if (!app.job) RefreshCard(); }
+// The result of something else than a transfer: the figures of the last transfer make room for it. They stay in Transfer history.
+static void Report(const wchar_t* text) { if (!app.job) app.haveStats=false; Status(text); RefreshCard(); }
 static void ShowDropFeedback(const wchar_t* destination) {
     if (!destination) {
         if (app.dropHint) Status(app.preDropStatus);
@@ -166,7 +200,8 @@ static void ShowDropFeedback(const wchar_t* destination) {
     if (!Equal(hint,current)) Status(hint);
     app.dropHint=true;
 }
-static void ViewText(const wchar_t* title,const wchar_t* text);
+static void RunOver(HWND dialog,const bool& done,HWND focus,HWND owner=app.window);
+static std::wstring Shown(const wchar_t* path);
 static void SyncTree(unsigned index);
 static void ResetTreeRoots(Pane& pane);
 static void BeginSizeScan(unsigned index,const wchar_t* canonical=nullptr);
@@ -213,14 +248,16 @@ static void UpdateLocationControls() {
     EnableWindow(GetDlgItem(app.window,ID_NEW_TAB),!listingRuns[app.active]);
     bool folder=!active.computer && !active.unavailable && !listingRuns[app.active], idle=!app.job;
     if(app.preset)EnableWindow(app.preset,folder);
-    HWND controls[]={app.copyFiles,app.cutFiles,app.pasteFiles,app.deleteFiles,app.folder,app.rename};
+    HWND controls[]={app.cutFiles,app.deleteFiles,app.folder,app.rename};
     for (HWND control:controls) EnableWindow(control,idle && folder);
-    bool pair=idle && !app.panes[0].computer && !app.panes[1].computer && !app.panes[0].unavailable && !app.panes[1].unavailable && !listingRuns[0] && !listingRuns[1];
+    EnableWindow(app.copyFiles,folder); EnableWindow(app.pasteFiles,folder); // during a transfer the next one joins the waiting line
+    bool pair=!app.panes[0].computer && !app.panes[1].computer && !app.panes[0].unavailable && !app.panes[1].unavailable && !listingRuns[0] && !listingRuns[1];
     EnableWindow(app.transfers,app.job || CompletedJobCount()!=0);
     EnableWindow(app.copyRight,pair); EnableWindow(app.copyLeft,pair);
     HMENU menu=commandMenu;
     if (menu) {
-        const UINT commands[]={ID_SHELL_COPY,ID_CUT,ID_SHELL_PASTE,ID_DELETE,ID_NEW_FOLDER,ID_RENAME,ID_SEARCH,ID_STREAMS};
+        for (UINT id:{ID_SHELL_COPY,ID_SHELL_PASTE}) EnableMenuItem(menu,id,MF_BYCOMMAND|(folder ? MF_ENABLED : MF_GRAYED));
+        const UINT commands[]={ID_CUT,ID_DELETE,ID_NEW_FOLDER,ID_RENAME,ID_SEARCH,ID_STREAMS};
         for (UINT id:commands) EnableMenuItem(menu,id,MF_BYCOMMAND|(idle && folder ? MF_ENABLED : MF_GRAYED));
         const UINT locations[]={ID_NEW_TAB,ID_DUP_TAB,ID_ADD_FAVORITE};
         for(UINT id:locations)EnableMenuItem(menu,id,MF_BYCOMMAND|(!listingRuns[app.active]?MF_ENABLED:MF_GRAYED));
@@ -321,7 +358,7 @@ static void Alert(const wchar_t* heading,DWORD error) {
     if (error) ErrorText(error,message,1024); // error 0 means nothing failed at the OS level: no "completed successfully" line
     CopyText(text,1600,heading);
     if (message[0] && Length(text)+Length(message)+5<1600) { lstrcatW(text,L"\r\n\r\n"); lstrcatW(text,message); }
-    if ((error==ERROR_ACCESS_DENIED || error==ERROR_PRIVILEGE_NOT_HELD) && Length(text)<1530)
+    if ((error==ERROR_ACCESS_DENIED || error==ERROR_PRIVILEGE_NOT_HELD) && !IsUserAnAdmin() && Length(text)<1530)
         lstrcatW(text,L"\r\n\r\nMore > Commands > Restart as administrator");
     UiAsk(app.window,text,L"Action not completed",MB_OK|MB_ICONWARNING);
 }
@@ -331,16 +368,39 @@ static void ResetEntries(Pane& p) {
         LVITEMW item={}; item.mask=LVIF_PARAM; item.iItem=i;
         if (ListView_GetItem(p.list,&item)) Release(reinterpret_cast<void*>(item.lParam));
     }
-    ListView_DeleteAllItems(p.list);ListView_EnableGroupView(p.list,FALSE);ListView_RemoveAllGroups(p.list); p.count=0;
+    ListView_DeleteAllItems(p.list);ListView_EnableGroupView(p.list,FALSE);ListView_RemoveAllGroups(p.list); SendMessageW(p.list,LVM_FIRST+84,0,0); /* LVM_RESETEMPTYTEXT: the text for an empty list depends on why it is empty */ p.count=0;
 }
-static void GroupFolderItems(Pane& p){
+static int FolderGroup(DWORD attributes){return (attributes&FILE_ATTRIBUTE_DIRECTORY)?1:2;}
+// Before the rows: each row then goes into its group at once instead of in a second pass.
+static void PrepareFolderList(Pane& p,const std::vector<WIN32_FIND_DATAW>& rows){
     unsigned counts[2]={};
-    for(int row=0;row<ListView_GetItemCount(p.list);++row){auto entry=GetEntry(p,row);if(entry)++counts[(entry->attributes&FILE_ATTRIBUTE_DIRECTORY)?0:1];}
+    for(const auto& row:rows)++counts[FolderGroup(row.dwFileAttributes)-1];
     const wchar_t* names[]={L"Directories",L"Files"};
     for(int n=0;n<2;++n)if(counts[n]){LVGROUP group={};group.cbSize=sizeof(group);group.mask=LVGF_HEADER|LVGF_GROUPID;group.pszHeader=const_cast<wchar_t*>(names[n]);group.iGroupId=n+1;ListView_InsertGroup(p.list,-1,&group);}
-    ListView_EnableGroupView(p.list,TRUE);
-    for(int row=0;row<ListView_GetItemCount(p.list);++row){auto entry=GetEntry(p,row);if(!entry)continue;LVITEMW item={};item.mask=LVIF_GROUPID;item.iItem=row;item.iGroupId=(entry->attributes&FILE_ATTRIBUTE_DIRECTORY)?1:2;ListView_SetItem(p.list,&item);}
+    ListView_SetItemCount(p.list,static_cast<int>(rows.size())); ListView_EnableGroupView(p.list,TRUE);
     LVGROUPMETRICS metrics={};metrics.cbSize=sizeof(metrics);metrics.mask=LVGMF_BORDERSIZE;metrics.Top=Scale(6);metrics.Bottom=Scale(10);ListView_SetGroupMetrics(p.list,&metrics);
+}
+static int RowGroup(HWND list,int row){LVITEMW item={};item.mask=LVIF_GROUPID;item.iItem=row;return row>=0&&ListView_GetItem(list,&item)?item.iGroupId:-1;}
+// Home, Page Up, Left, and Up or Down past the end of a group, would put the focus on a group's heading. That selects every row of the group, and Delete then takes them all.
+static bool ListKey(HWND list,WPARAM key,bool ctrl) {
+    const int last=ListView_GetItemCount(list)-1,from=ListView_GetNextItem(list,-1,LVNI_FOCUSED),page=std::max(1,ListView_GetCountPerPage(list)-1);
+    if (last<0) return false;
+    if (key==VK_LEFT) { SendMessageW(list,WM_HSCROLL,SB_LINELEFT,0); return true; }
+    int to=0;
+    if (key==VK_UP || key==VK_DOWN) { to=std::clamp(key==VK_UP ? from-1 : from+1,0,last); if (from>=0 && to!=from && RowGroup(list,from)==RowGroup(list,to)) return false; }
+    else if (key==VK_PRIOR) to=std::max(0,from-page);
+    else if (key==VK_NEXT) to=std::min(last,std::max(0,from)+page);
+    else if (key!=VK_HOME) return false;
+    const bool shift=(GetKeyState(VK_SHIFT)&0x8000)!=0;
+    if (!ctrl) {
+        int mark=shift ? ListView_GetSelectionMark(list) : to; if (mark<0) mark=from<0 ? to : from;
+        ListView_SetItemState(list,-1,0,LVIS_SELECTED);
+        for (int i=std::min(mark,to);i<=std::max(mark,to);++i) ListView_SetItemState(list,i,LVIS_SELECTED,LVIS_SELECTED);
+        ListView_SetSelectionMark(list,mark);
+    }
+    ListView_SetItemState(list,to,LVIS_FOCUSED,LVIS_FOCUSED); ListView_EnsureVisible(list,to,FALSE);
+    if (!to) SendMessageW(list,WM_VSCROLL,SB_TOP,0); // the heading too
+    return true;
 }
 static int CALLBACK SortEntries(LPARAM a,LPARAM b,LPARAM parameter) {
     auto x=reinterpret_cast<FileEntry*>(a), y=reinterpret_cast<FileEntry*>(b);
@@ -357,8 +417,17 @@ static int CALLBACK SortEntries(LPARAM a,LPARAM b,LPARAM parameter) {
     }
     else if (pane->sortColumn==1) result=x->size<y->size ? -1 : x->size>y->size ? 1 : 0;
     else if (pane->sortColumn==3) result=CompareFileTime(&x->modified,&y->modified);
+    if (!result) result=StrCmpLogicalW(x->name,y->name); // photo 2 before photo 10, as Explorer
     if (!result) result=CompareStringOrdinal(x->name,-1,y->name,-1,TRUE)-CSTR_EQUAL;
     return pane->descending ? -result : result;
+}
+static void ShowSortArrow(const Pane& p);
+// A click on a column header, or the same choice in Sort by. A second time on the same column turns the order round.
+static void SortPane(Pane& p,int column) {
+    if (column!=0 && column!=1 && column!=3 && !(p.computer && column==2)) return;
+    const auto chosen=static_cast<unsigned>(column);
+    p.descending=p.sortColumn==chosen ? !p.descending : column==1; p.sortColumn=chosen;
+    ListView_SortItems(p.list,SortEntries,reinterpret_cast<LPARAM>(&p)); ShowSortArrow(p);
 }
 // The header shows which column sorts the list and in which direction, as Explorer does.
 static void ShowSortArrow(const Pane& p) {
@@ -380,7 +449,7 @@ static void UpdatePaneSummary(Pane& p) {
         SetWindowTextW(p.summary,text); return;
     }
     wchar_t number[32], text[512]={}; Number(number,32,p.count);
-    CopyText(text,512,number); lstrcatW(text,p.listingState==ListingState::Complete?L" items":L" items shown  \x00B7  incomplete listing; total unknown");
+    CopyText(text,512,number); lstrcatW(text,p.listingState==ListingState::Complete?(p.count==1 && p.total==1?L" item":L" items"):L" items shown  \x00B7  incomplete listing; total unknown");
     if (p.listingState==ListingState::Complete && p.count!=p.total) { lstrcatW(text,L" of "); Number(number,32,p.total); lstrcatW(text,number); lstrcatW(text,L" in folder"); }
     if(p.listingState==ListingState::RowLimit)lstrcatW(text,L"  \x00B7  row limit reached");
     else if(p.listingState==ListingState::AllocationFailure)lstrcatW(text,L"  \x00B7  memory limit");
@@ -464,23 +533,54 @@ static DWORD StorageMaskForPath(const wchar_t* path) {
     }
     return mask;
 }
+// Text of a folder row's cells after the name. The list asks for a cell when it shows it, so a large folder opens without formatting every row.
+static void CellText(const FileEntry& entry,int column,wchar_t* out,int capacity) {
+    wchar_t text[160]={};
+    if (column==1 && !(entry.attributes&FILE_ATTRIBUTE_DIRECTORY)) { if (entry.attributes&FILE_ATTRIBUTE_REPARSE_POINT) CopyText(text,160,L"Link"); else SizeText(text,48,entry.size); }
+    else if (column==3) {
+        SYSTEMTIME st={}; wchar_t time[48]={};
+        if (localTime(entry.modified,st)) {
+            GetDateFormatW(LOCALE_USER_DEFAULT,DATE_SHORTDATE,&st,nullptr,text,80);
+            GetTimeFormatW(LOCALE_USER_DEFAULT,TIME_NOSECONDS,&st,nullptr,time,48);
+            lstrcatW(text,L" "); lstrcatW(text,time);
+        }
+    } else if (column==4) CopyText(text,160,(entry.attributes&FILE_ATTRIBUTE_REPARSE_POINT) ? L"Link" :
+        (entry.attributes&FILE_ATTRIBUTE_ENCRYPTED) ? L"Encrypted (skipped)" :
+        (entry.attributes&FILE_ATTRIBUTE_DIRECTORY) ? L"Folder" : L"File");
+    lstrcpynW(out,text,capacity);
+}
+static std::wstring markNext; // a new or renamed item: marked in the active pane when the folder is read again
 static bool ApplyListing(unsigned index,const DirectoryListing& snapshot){
     Pane& p=app.panes[index];bool quiet=snapshot.quiet,record=snapshot.record;
-    EnableWindow(p.list,TRUE);
+    EnableWindow(p.list,TRUE); if(index==app.active && ui::lostFocus(p.list))SetFocus(p.list); // it was disabled while the folder was read
     if(snapshot.error){
         // A selected/restored tab belongs to the requested location, not the old
         // pane contents. A failed ordinary Go/Back/Forward keeps its old location.
         if(!record&&!snapshot.historyDirection)UnavailableTab(index,snapshot.path.c_str());
-        else {SetWindowTextW(p.pathEdit,p.path);SetWindowTextW(p.summary,L"Folder could not be opened / previous location retained");UpdateTabs(p);UpdateLocationControls();}
+        else {SetWindowTextW(p.pathEdit,p.path);SetWindowTextW(p.summary,L"That folder could not be opened. The list still shows the previous one.");UpdateTabs(p);UpdateLocationControls();}
         if(!quiet)Alert(L"The folder could not be opened.",snapshot.error);return false;
     }
+    // The same folder again keeps its marks and place; the folder above marks the one we came from.
+    std::set<std::wstring> marked;std::wstring focused;int top=-1;const bool same=!p.computer && !p.unavailable && Equal(p.path,snapshot.path.c_str());
+    if(same){
+        for(int i=0;i<static_cast<int>(p.count);++i){
+            const UINT state=ListView_GetItemState(p.list,i,LVIS_SELECTED|LVIS_FOCUSED);if(!state)continue;
+            if(auto e=GetEntry(p,i)){if(state&LVIS_SELECTED)marked.insert(e->name);if(state&LVIS_FOCUSED)focused=e->name;}
+        }
+        top=ListView_GetTopIndex(p.list);
+    }else if(!p.computer && p.path[0]){
+        std::wstring from=p.path;while(from.size()>3 && from.back()==L'\\')from.pop_back();auto parent=ParentPath(from.c_str());
+        if(parent && from.size()>3 && Within(parent,snapshot.path.c_str()) && Within(snapshot.path.c_str(),parent)){focused=Leaf(from.c_str());marked.insert(focused);}Release(parent);
+    }
+    if(same && index==app.active && !markNext.empty()){marked={markNext};focused=markNext;top=-1;markNext.clear();}
     CancelPaneSizes(index); p.largestSize=0; p.sizeIncomplete=false; p.unavailable=false; p.computer=false; p.storageMask=snapshot.storageMask;
     SendMessageW(p.list,WM_SETREDRAW,FALSE,0); ResetEntries(p);
-    CopyText(p.path,PATH_LIMIT,snapshot.path.c_str()); SetWindowTextW(p.pathEdit,snapshot.path.c_str());
+    CopyText(p.path,PATH_LIMIT,snapshot.path.c_str()); if(!same || GetFocus()!=p.pathEdit)SetWindowTextW(p.pathEdit,snapshot.path.c_str()); // not over an address being typed
     if(snapshot.historyDirection)p.folders[p.selectedTab].history.Move(snapshot.historyDirection);
     if ((record || !p.folders[p.selectedTab].history.count) && !p.folders[p.selectedTab].history.Push(snapshot.path.c_str()) && !quiet) Alert(L"Folder opened, but navigation history could not be updated.",ERROR_NOT_ENOUGH_MEMORY);
     p.total=snapshot.total;p.listingState=snapshot.state;
     bool allocationFailed=false;
+    PrepareFolderList(p,snapshot.rows);
     for(const auto& data:snapshot.rows){
             auto entry=static_cast<FileEntry*>(Allocate(sizeof(FileEntry)));
             if (!entry) { allocationFailed=true; break; }
@@ -488,31 +588,24 @@ static bool ApplyListing(unsigned index,const DirectoryListing& snapshot){
             entry->size=(static_cast<ULONGLONG>(data.nFileSizeHigh)<<32)|data.nFileSizeLow; entry->modified=data.ftLastWriteTime;
             entry->sizeState=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) ? FolderSizeState::NotScanned : FolderSizeState::Complete;
             if (!(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && entry->size>p.largestSize) p.largestSize=entry->size;
-            LVITEMW item={}; item.mask=LVIF_TEXT|LVIF_PARAM|LVIF_IMAGE; item.iItem=static_cast<int>(p.count);
+            LVITEMW item={}; item.mask=LVIF_TEXT|LVIF_PARAM|LVIF_IMAGE|LVIF_GROUPID; item.iItem=static_cast<int>(p.count); item.iGroupId=FolderGroup(entry->attributes);
             item.pszText=entry->name; item.lParam=reinterpret_cast<LPARAM>(entry); item.iImage=(entry->attributes&FILE_ATTRIBUTE_DIRECTORY) ? 0 : 1;
             int row=ListView_InsertItem(p.list,&item);
             if (row<0) { Release(entry); allocationFailed=true; break; }
-            wchar_t size[48]={},date[80]={},time[48]={};
-            if (!(entry->attributes&FILE_ATTRIBUTE_DIRECTORY)) SizeText(size,48,entry->size);
-            FILETIME local={}; SYSTEMTIME st={};
-            if (FileTimeToLocalFileTime(&entry->modified,&local) && FileTimeToSystemTime(&local,&st)) {
-                GetDateFormatW(LOCALE_USER_DEFAULT,DATE_SHORTDATE,&st,nullptr,date,80);
-                GetTimeFormatW(LOCALE_USER_DEFAULT,TIME_NOSECONDS,&st,nullptr,time,48);
-                if (Length(date)+Length(time)+2<80) { lstrcatW(date,L" "); lstrcatW(date,time); }
-            }
-            const wchar_t* type=(entry->attributes&FILE_ATTRIBUTE_REPARSE_POINT) ? L"Link (skipped)" :
-                (entry->attributes&FILE_ATTRIBUTE_ENCRYPTED) ? L"Encrypted (skipped)" :
-                (entry->attributes&FILE_ATTRIBUTE_DIRECTORY) ? L"Folder" : L"File";
-            ListView_SetItemText(p.list,row,1,size); ListView_SetItemText(p.list,row,3,date);
-            ListView_SetItemText(p.list,row,4,const_cast<wchar_t*>(type));
-            ListView_SetItemText(p.list,row,5,const_cast<wchar_t*>(entry->attributes&FILE_ATTRIBUTE_HIDDEN?L"H":L""));
-            ListView_SetItemText(p.list,row,6,const_cast<wchar_t*>(entry->attributes&FILE_ATTRIBUTE_READONLY?L"R":L""));
-            ListView_SetItemText(p.list,row,7,const_cast<wchar_t*>(entry->attributes&FILE_ATTRIBUTE_SYSTEM?L"S":L""));
-            ListView_SetItemText(p.list,row,8,const_cast<wchar_t*>(L"Not checked")); ++p.count;
+            for (int column:{1,3,4,8}) ListView_SetItemText(p.list,row,column,LPSTR_TEXTCALLBACKW); // CellText answers
+            if (entry->attributes&FILE_ATTRIBUTE_HIDDEN) ListView_SetItemText(p.list,row,5,const_cast<wchar_t*>(L"H"));
+            if (entry->attributes&FILE_ATTRIBUTE_READONLY) ListView_SetItemText(p.list,row,6,const_cast<wchar_t*>(L"R"));
+            if (entry->attributes&FILE_ATTRIBUTE_SYSTEM) ListView_SetItemText(p.list,row,7,const_cast<wchar_t*>(L"S"));
+            ++p.count;
     }
     if(allocationFailed)p.listingState=ListingState::AllocationFailure;
-    GroupFolderItems(p);
-    ListView_SortItems(p.list,SortEntries,reinterpret_cast<LPARAM>(&p)); SendMessageW(p.list,WM_SETREDRAW,TRUE,0); InvalidateRect(p.list,nullptr,TRUE);
+    ListView_SortItems(p.list,SortEntries,reinterpret_cast<LPARAM>(&p));
+    if(!marked.empty() || !focused.empty())for(int i=0;i<static_cast<int>(p.count);++i)if(auto e=GetEntry(p,i)){
+        const UINT state=(marked.count(e->name)?LVIS_SELECTED:0u)|(focused==e->name?LVIS_FOCUSED:0u);if(!state)continue;
+        ListView_SetItemState(p.list,i,state,state);if(top<0)ListView_EnsureVisible(p.list,i,FALSE);
+    }
+    if(top>0 && top<static_cast<int>(p.count)){ListView_EnsureVisible(p.list,static_cast<int>(p.count)-1,FALSE);ListView_EnsureVisible(p.list,top,FALSE);}
+    SendMessageW(p.list,WM_SETREDRAW,TRUE,0); InvalidateRect(p.list,nullptr,TRUE);
     if (p.path[0] && p.path[1]==L':') {
         int count=static_cast<int>(SendMessageW(p.drive,CB_GETCOUNT,0,0));
         for (int i=0;i<count;++i) {
@@ -522,11 +615,13 @@ static bool ApplyListing(unsigned index,const DirectoryListing& snapshot){
     } else SendMessageW(p.drive,CB_SETCURSEL,static_cast<WPARAM>(-1),0);
     UpdatePaneSummary(p); UpdateTabs(p); UpdateSpace(p,&snapshot);
     if (app.showTrees) SyncTree(index);
-    if (app.autoSizes && !app.job) BeginSizeScan(index,snapshot.canonical.c_str());
+    if (app.autoSizes) BeginSizeScan(index,snapshot.canonical.c_str());
     UpdateLocationControls();
     if (app.window) Layout();
     return true;
 }
+// Asks for the poll at once: the timer itself waits until nothing else is to do, which can be long while files are copied.
+static void ListingDone(HWND window){PostMessageW(window,WM_TIMER,6,0);}
 static bool Navigate(unsigned index,const wchar_t* requested,bool quiet=false,bool record=true,int historyDirection=0){
     CancelListing(index);EnableWindow(app.panes[index].list,TRUE);
     if(IsComputerLocation(requested)){bool opened=ShowComputer(index,quiet,record);if(opened&&historyDirection){app.panes[index].folders[app.panes[index].selectedTab].history.Move(historyDirection);UpdateTabs(app.panes[index]);}return opened;}
@@ -536,8 +631,8 @@ static bool Navigate(unsigned index,const wchar_t* requested,bool quiet=false,bo
         // drive-letter mapping unavailable. The worker never mutates this field.
         pending->storageMask=StorageMaskForPath(pending->path.c_str());
         if(!app.window){CollectDirectory(*pending);return ApplyListing(index,*pending);} // Disposable native fixture host.
-        std::thread([pending]{CollectDirectory(*pending);}).detach();listingRuns[index]=pending;
-        CancelPaneSizes(index);EnableWindow(app.panes[index].list,FALSE);SetWindowTextW(app.panes[index].pathEdit,full);SetWindowTextW(app.panes[index].summary,L"Loading folder... Previous rows are temporarily disabled.");UpdateLocationControls();SetTimer(app.window,6,80,nullptr);return true;
+        std::thread([pending,window=app.window]{CollectDirectory(*pending);ListingDone(window);}).detach();listingRuns[index]=pending;
+        CancelPaneSizes(index);EnableWindow(app.panes[index].list,FALSE);if(GetFocus()!=app.panes[index].pathEdit || !Equal(app.panes[index].path,full))SetWindowTextW(app.panes[index].pathEdit,full);SetWindowTextW(app.panes[index].summary,L"Loading folder... Previous rows are temporarily disabled.");UpdateLocationControls();SetTimer(app.window,6,80,nullptr);return true;
     }catch(const std::exception& error){wchar_t reason[512]{};MultiByteToWideChar(CP_UTF8,0,error.what(),-1,reason,512);ReportSelfTestDetail(reason);ReportSelfTestDetail(L"\r\n");if(!quiet)Alert(L"The folder worker could not start.",ERROR_NOT_ENOUGH_MEMORY);return false;}
 }
 static void PollDirectoryListings(){
@@ -684,7 +779,7 @@ static void LoadTreeFolder(Pane& p,HTREEITEM node) {
     if (IsComputerLocation(data->path)) return;
     if(app.window){
         try{auto pending=std::make_shared<DirectoryListing>();pending->path=data->path;pending->inspection=1;pending->limit=2000;pending->scanLimit=20000;pending->queryCapacity=false;
-            std::thread([pending]{CollectDirectory(*pending);}).detach();treeRuns.push_back({pending,static_cast<unsigned>(&p-app.panes),node,data->serial});TreeNote(p,node,L"Loading folders...");SetTimer(app.window,6,80,nullptr);return;
+            std::thread([pending,window=app.window]{CollectDirectory(*pending);ListingDone(window);}).detach();treeRuns.push_back({pending,static_cast<unsigned>(&p-app.panes),node,data->serial});TreeNote(p,node,L"Loading folders...");SetTimer(app.window,6,80,nullptr);return;
         }catch(...){data->loaded=false;TreeNote(p,node,L"Folder worker unavailable - expand to retry");return;}
     }
     wchar_t* pattern=Join(data->path,L"*");
@@ -774,7 +869,10 @@ static void RefreshAll(bool reopenUnavailable=true) {
 static void Go(unsigned i) {
     SetActivePane(i);
     auto text=static_cast<wchar_t*>(Allocate(PATH_LIMIT*sizeof(wchar_t))); if (!text) return;
-    GetWindowTextW(app.panes[i].pathEdit,text,PATH_LIMIT); Navigate(i,text); Release(text);
+    GetWindowTextW(app.panes[i].pathEdit,text,PATH_LIMIT); std::wstring path=text; Release(text);
+    while (!path.empty() && (path.back()==L' ' || path.back()==L'"')) path.pop_back(); // pasted as "D:\\Path"
+    path.erase(0,path.find_first_not_of(L" \"")); std::wstring full(PATH_LIMIT,0); const DWORD n=ExpandEnvironmentStringsW(path.c_str(),&full[0],PATH_LIMIT);
+    Navigate(i,n && n<=PATH_LIMIT ? full.c_str() : path.c_str());
 }
 static void History(unsigned i,int direction) {
     SetActivePane(i);
@@ -836,12 +934,17 @@ static void StorageRemoved(DWORD mask) {
         ReconcileDriveTree(p,app.driveMask&~app.removedMask);
     }
     if (StorageAffects(app.executableDriveMask,mask)) app.executableStorageLost=true;
-    if (app.job && StorageAffects(app.job->storageMask,mask)) {
-        app.job->storageDisconnected=true;
-        InterlockedExchange(&app.job->canceled,1); SetEvent(app.job->pauseEvent);
+    const auto stop=[&](Job* j) {
+        if (!StorageAffects(j->storageMask,mask)) return false;
+        j->storageDisconnected=true;
+        InterlockedExchange(&j->canceled,1); SetEvent(j->pauseEvent);
         using CancelIo=BOOL(WINAPI*)(HANDLE);
         auto cancel=reinterpret_cast<CancelIo>(reinterpret_cast<ULONG_PTR>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"CancelSynchronousIo")));
-        if (cancel && app.job->thread) cancel(app.job->thread);
+        if (cancel && j->thread) cancel(j->thread);
+        return true;
+    };
+    for (const auto& p:parked) stop(p.job);
+    if (app.job && stop(app.job)) {
         app.paused=false; EnableWindow(app.pause,FALSE); EnableWindow(app.cancel,FALSE);
         Status(L"Storage disconnected - stopping transfer; completed copies are kept");
     } else if (!app.job&&(affected||app.executableStorageLost)) Status(app.executableStorageLost ?
@@ -863,6 +966,7 @@ static void StorageTick() {
     DWORD dependencies=app.executableStorageLost ? 0 : app.executableDriveMask;
     for (const Pane& p:app.panes) if (!p.unavailable) dependencies|=p.storageMask|PathDriveMask(p.path);
     if (app.job && !app.job->storageDisconnected) dependencies|=app.job->storageMask;
+    for (const auto& p:parked) if (!p.job->storageDisconnected) dependencies|=p.job->storageMask;
     delta.removed|=dependencies&~current&~app.removedMask;
     if (delta.removed) StorageRemoved(delta.removed);
     app.removedMask&=current;
@@ -971,20 +1075,31 @@ static void Filter(unsigned i) {
 static void AddFavorite() {
     if(listingRuns[app.active])return;
     const wchar_t* path=app.panes[app.active].path;
-    for (unsigned i=0;i<app.bookmarkCount;++i) if (Equal(path,app.bookmarks[i])) return;
-    if (app.bookmarkCount>=12) { Status(L"The 12 session favorites are full. Favorites reset when the app closes."); return; }
-    auto copy=Duplicate(path); if (copy) app.bookmarks[app.bookmarkCount++]=copy;
+    for (unsigned i=0;i<app.bookmarkCount;++i) if (Equal(path,app.bookmarks[i])) { Status(L"This folder is already in Favorites."); return; }
+    if (app.bookmarkCount>=12) { Status(L"All 12 favorites are in use, so this folder was not added. Remove one in the Favorites menu."); return; }
+    auto copy=Duplicate(path); if (copy) { app.bookmarks[app.bookmarkCount++]=copy; Status(L"Added to Favorites."); }
+}
+static void RemoveFavorite(unsigned i) {
+    if (i>=app.bookmarkCount) return;
+    Release(app.bookmarks[i]); --app.bookmarkCount;
+    for (;i<app.bookmarkCount;++i) app.bookmarks[i]=app.bookmarks[i+1];
+    app.bookmarks[app.bookmarkCount]=nullptr; Status(L"The favorite was removed. The folder itself was not changed.");
 }
 static void Favorites() {
     HMENU menu=CreatePopupMenu(); if (!menu) return;
-    AppendMenuW(menu,MF_STRING|(listingRuns[app.active]?MF_GRAYED:0),ID_ADD_FAVORITE,L"Add current folder to session favorites");
+    AppendMenuW(menu,MF_STRING|(listingRuns[app.active]?MF_GRAYED:0),ID_ADD_FAVORITE,L"Add current folder to favorites");
     if (app.bookmarkCount) AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     for (unsigned i=0;i<app.bookmarkCount;++i) AppendMenuW(menu,MF_STRING,ID_BOOKMARK0+i,app.bookmarks[i]);
-    POINT point; GetCursorPos(&point);
+    if (HMENU remove=app.bookmarkCount?CreatePopupMenu():nullptr) {
+        for (unsigned i=0;i<app.bookmarkCount;++i) AppendMenuW(remove,MF_STRING,ID_BOOKMARK_REMOVE0+i,app.bookmarks[i]);
+        AppendMenuW(menu,MF_SEPARATOR,0,nullptr); if (!AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(remove),L"Remove a favorite")) DestroyMenu(remove);
+    }
+    POINT point; GetCursorPos(&point); RECT under={}; if (IsWindowVisible(app.favorites) && GetWindowRect(app.favorites,&under)) point={under.left,under.bottom}; // also when More or a key opened it
     UINT id=static_cast<UINT>(TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY,point.x,point.y,0,app.window,nullptr));
     DestroyMenu(menu);
     if (id==ID_ADD_FAVORITE) AddFavorite();
     else if (id>=ID_BOOKMARK0 && id<ID_BOOKMARK0+app.bookmarkCount) Navigate(app.active,app.bookmarks[id-ID_BOOKMARK0]);
+    else if (id>=ID_BOOKMARK_REMOVE0) RemoveFavorite(id-ID_BOOKMARK_REMOVE0);
 }
 static void Up(unsigned i) {
     if(listingRuns[i])return;
@@ -1026,7 +1141,7 @@ static void EnterSelection(unsigned i) {
     DWORD singleAttrs=0;
     auto validate=[&]() {
         for (unsigned n=0;n<files.count;++n) {
-            DWORD attrs=GetFileAttributesW(files.paths[n]);
+            DWORD attrs=PathAttributes(files.paths[n]);
             if (attrs==INVALID_FILE_ATTRIBUTES) { Alert(L"A selected item is no longer available. Nothing was opened.",GetLastError()); return false; }
             singleAttrs=attrs;
             if (files.count>1 && (attrs&FILE_ATTRIBUTE_DIRECTORY)) { Status(L"Select one folder to browse, or select only files to open them together. Nothing was opened."); return false; }
@@ -1063,6 +1178,7 @@ static void CompletePaneSizes(unsigned index) {
     for (int row=0;row<ListView_GetItemCount(p.list);++row) {
         auto entry=GetEntry(p,row);
         if (entry && (entry->attributes&FILE_ATTRIBUTE_DIRECTORY) && entry->sizeState!=FolderSizeState::Complete) {
+            if (entry->sizeState==FolderSizeState::NotScanned && (entry->attributes&FILE_ATTRIBUTE_REPARSE_POINT)) continue; // a link has no size of its own
             p.sizeIncomplete=true;
             if (entry->sizeState==FolderSizeState::Pending) {
                 entry->sizeState=FolderSizeState::NotScanned; ListView_SetItemText(p.list,row,1,const_cast<wchar_t*>(L"Not scanned"));
@@ -1073,7 +1189,7 @@ static void CompletePaneSizes(unsigned index) {
 }
 static void BeginSizeScan(unsigned index,const wchar_t* canonical) {
     Pane& p=app.panes[index]; CancelPaneSizes(index);
-    if (!app.sizeService || app.closing || app.job || !app.autoSizes || !p.path[0] || p.computer || p.unavailable) return;
+    if (!app.sizeService || app.closing || app.deleting || !app.autoSizes || !p.path[0] || p.computer || p.unavailable) return;
     auto request=static_cast<SizeRequest*>(Allocate(sizeof(SizeRequest)));
     if (!request) { p.sizeIncomplete=true; UpdatePaneSummary(p); return; }
     request->pane=index; request->generation=p.sizeGeneration;
@@ -1084,11 +1200,11 @@ static void BeginSizeScan(unsigned index,const wchar_t* canonical) {
         auto entry=GetEntry(p,row); if (!entry) continue;
         if (!(entry->attributes&FILE_ATTRIBUTE_DIRECTORY)) { if (entry->size>p.largestSize) p.largestSize=entry->size; continue; }
         entry->size=0; entry->sizeState=FolderSizeState::NotScanned;
-        if (request->root && !(entry->attributes&FILE_ATTRIBUTE_REPARSE_POINT) && count<2048) {
+        if (request->root) {
             auto item=static_cast<SizeItem*>(Allocate(sizeof(SizeItem)));
             if (item) { CopyText(item->name,260,entry->name); *tail=item; tail=&item->next; ++count; entry->sizeState=FolderSizeState::Pending; }
         }
-        ListView_SetItemText(p.list,row,1,const_cast<wchar_t*>(entry->sizeState==FolderSizeState::Pending ? L"Scanning..." : L"Not scanned"));
+        ListView_SetItemText(p.list,row,1,const_cast<wchar_t*>(entry->sizeState==FolderSizeState::Pending ? L"Counting" : L"Not scanned"));
         if (entry->sizeState==FolderSizeState::NotScanned) p.sizeIncomplete=true;
     }
     p.sizesRunning=count!=0; UpdatePaneSummary(p); InvalidateRect(p.list,nullptr,FALSE);
@@ -1164,15 +1280,15 @@ static void UpdateFailureButtons() {
     }
 }
 static void JobControls(bool busy) {
-    HWND controls[]={app.copyRight,app.copyLeft,app.verify,app.logging,app.folder,app.rename,app.help,app.cutFiles,app.pasteFiles,app.deleteFiles,app.toolsButton};
+    HWND controls[]={app.verify,app.logging,app.folder,app.rename,app.help,app.cutFiles,app.deleteFiles,app.toolsButton};
     for (HWND c:controls) EnableWindow(c,!busy);
     EnableWindow(app.pause,busy); EnableWindow(app.cancel,busy);
-    EnableWindow(app.transfers,!busy); EnableWindow(app.sizes,!busy && app.sizeService);
+    EnableWindow(app.transfers,!busy); EnableWindow(app.sizes,app.sizeService);
     UpdateFailureButtons();
     if (commandMenu) EnableMenuItem(commandMenu,ID_TRANSFERS,MF_BYCOMMAND|(busy ? MF_GRAYED : MF_ENABLED));
     HMENU menu=commandMenu;
     if (menu) {
-        const UINT commands[]={ID_COPY_ACTIVE,ID_COPY_RIGHT,ID_COPY_LEFT,ID_NEW_FOLDER,ID_RENAME,ID_DETAILS,ID_CUT,ID_DELETE,ID_SHELL_PASTE,ID_SEARCH,ID_STREAMS,ID_PROFILES,ID_SHADOWS,ID_HISTORY,ID_COMPARE,ID_CHECKSUMS};
+        const UINT commands[]={ID_NEW_FOLDER,ID_RENAME,ID_DETAILS,ID_CUT,ID_DELETE,ID_SEARCH,ID_STREAMS,ID_PROFILES,ID_SHADOWS,ID_COMPARE,ID_CHECKSUMS};
         for (UINT id:commands) EnableMenuItem(menu,id,MF_BYCOMMAND|(busy ? MF_GRAYED : MF_ENABLED));
         EnableMenuItem(menu,ID_PAUSE,MF_BYCOMMAND|(busy ? MF_ENABLED : MF_GRAYED));
         EnableMenuItem(menu,ID_CANCEL,MF_BYCOMMAND|(busy ? MF_ENABLED : MF_GRAYED));
@@ -1183,26 +1299,53 @@ static void JobControls(bool busy) {
 static void RememberJobLog(const Job& job) {
     if (job.log!=INVALID_HANDLE_VALUE) CopyText(app.lastLog,PATH_LIMIT,job.logPath);
 }
-static void LaunchJob(Job* j) {
+static bool PrepareJob(Job* j) { // false: j is gone and the user knows why
     j->storageMask=StorageMaskForPath(j->sourceLabel)|StorageMaskForPath(j->destinationLabel);
     for (Task* task=j->first;task;task=task->next) j->storageMask|=StorageMaskForPath(task->source)|StorageMaskForPath(task->destination);
     if (SendMessageW(app.logging,BM_GETCHECK,0,0)==BST_CHECKED && !OpenJobLog(j)) {
-        if (UiAsk(app.window,L"The transfer log could not be created in %LOCALAPPDATA%\\Fixmere\\Logs. Continue without a complete log?",L"Log unavailable",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) { FreeJob(j); return; }
+        if (UiAsk(app.window,L"The transfer log could not be created in %LOCALAPPDATA%\\Fixmere\\Logs. Continue without a complete log?",L"Log unavailable",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) { FreeJob(j); return false; }
         j->logFailed=true;
     }
-    DWORD available=GetLogicalDrives();
-    if (j->storageMask&(app.removedMask|(available ? ~available&0x03ffffffu : 0))) {
-        FreeJob(j); Alert(L"Storage disconnected before the transfer started. Reopen the folders and review the transfer again.",ERROR_DEVICE_NOT_CONNECTED); return;
-    }
+    return true;
+}
+static bool StorageGone(const Job* j) { const DWORD available=GetLogicalDrives(); return (j->storageMask&(app.removedMask|(available ? ~available&0x03ffffffu : 0)))!=0; }
+// A reviewed transfer has its totals before the first figures arrive.
+static void ShowPlanned(const Job* j) { app.stats={}; app.stats.jobId=j->id; app.stats.plannedFiles=j->plannedFiles; app.stats.plannedBytes=j->plannedBytes; app.haveStats=true; }
+static void ShowRunning(Job* j) {
     RememberJobLog(*j);
-    for (unsigned i=0;i<2;++i) { CancelPaneSizes(i); UpdatePaneSummary(app.panes[i]); }
     app.showTransfers=true; Layout();
     app.job=j; app.paused=false; SetWindowTextW(app.pause,L"Pause"); JobControls(true);
-    Status(L"Scanning selected items..."); SetWindowTextW(app.summary,L"Read-only preflight. Review the results before copying starts.");
-    app.haveStats=false; InvalidateRect(app.card,nullptr,FALSE);
-    j->thread=CreateThread(nullptr,0,RunJob,j,0,nullptr);
-    if (!j->thread) { DWORD error=GetLastError(); app.job=nullptr; FreeJob(j); JobControls(false); Alert(L"The transfer could not be started.",error); }
-    else { SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED); progress_card::taskbarProgress(app.window,0,0,TBPF_INDETERMINATE); } // a long copy must not be cut by sleep
+    Status(j->reviewAccepted ? L"Starting..." : L"Scanning selected items..."); SetWindowTextW(app.summary,j->reviewAccepted ? L"" : L"Read-only preflight. Review the results before copying starts.");
+    app.haveStats=false; if (j->reviewAccepted) ShowPlanned(j); speedTrace.Clear(); InvalidateRect(app.card,nullptr,FALSE); RefreshTransferTabs();
+    GentleSizeScans(true); stay_awake::set(true); progress_card::taskbarProgress(app.window,0,0,TBPF_INDETERMINATE); // a long copy must not be cut by sleep
+}
+static void LaunchJob(Job* j) {
+    if (!PrepareJob(j)) return;
+    if (!app.queuedCount) finishedTabs.clear(); // a new round
+    peekId=0;
+    if (StorageGone(j)) { FreeJob(j); Alert(L"Storage disconnected before the transfer started. Reopen the folders and review the transfer again.",ERROR_DEVICE_NOT_CONNECTED); return; }
+    ShowRunning(j); j->thread=CreateThread(nullptr,0,RunJob,j,0,nullptr);
+    if (!j->thread) { DWORD error=GetLastError(); app.job=nullptr; FreeJob(j); JobControls(false); GentleSizeScans(false); stay_awake::set(false); progress_card::taskbarProgress(app.window,0,0,TBPF_NOPROGRESS); Alert(L"The transfer could not be started.",error); }
+}
+// A transfer added while another runs: it is scanned and reviewed at once, then waits for its turn, so the line runs on without anybody there.
+static bool AddWaiting(Job* j) {
+    if (!PrepareJob(j)) return false;
+    j->turn=CreateEventW(nullptr,TRUE,FALSE,nullptr); if (j->turn) j->thread=CreateThread(nullptr,0,RunJob,j,0,nullptr);
+    if (!j->thread) { DWORD error=GetLastError(); FreeJob(j); Alert(L"The transfer could not be added.",error); return false; }
+    app.queued[app.queuedCount++]=j; RefreshCard(); RefreshTransferTabs(); return true; // the card shows how many wait
+}
+static void StartWaiting(Job* j) {
+    ShowRunning(j); if (StorageGone(j)) { j->storageDisconnected=true; InterlockedExchange(&j->canceled,1); }
+    SetEvent(j->turn);
+}
+static void DropWaiting(Job* j) { // no longer in app.queued; it has copied nothing
+    InterlockedExchange(&j->canceled,1); SetEvent(j->pauseEvent); SetEvent(j->reviewEvent); if (j->turn) SetEvent(j->turn);
+    if (j->thread) WaitForSingleObject(j->thread,INFINITE);
+    FreeJob(j);
+}
+static bool TakeWaiting(const Job* j) {
+    for (unsigned i=0;i<app.queuedCount;++i) if (app.queued[i]==j) { --app.queuedCount; memmove(app.queued+i,app.queued+i+1,(app.queuedCount-i)*sizeof(Job*)); RefreshCard(); RefreshTransferTabs(); return true; }
+    return false;
 }
 constexpr unsigned MaxSelection=4096; // one transfer, clipboard list or delete review
 // What to tell the user when a selection gave no paths: too many items is a different problem from none.
@@ -1210,7 +1353,7 @@ static const wchar_t* SelectionHint(unsigned selected,const wchar_t* none) {
     return selected>MaxSelection ? L"Select at most 4,096 files or folders at a time, then repeat this for the rest." : none;
 }
 static void StartCopy(unsigned source) {
-    if (app.job || app.closing) return;
+    if (app.closing) return;
     if (!RequireFolder(source) || !RequireFolder(1-source)) return;
     SetActivePane(source);
     auto files=SelectedPaths(source);
@@ -1267,8 +1410,8 @@ static void RunArchive(bool extract) {
         std::wstring path(module,length);const auto slash=path.find_last_of(L"\\/");if(slash==std::wstring::npos){Status(L"Cannot determine the archive engine folder. Nothing was launched.");return;}request.options.enginePath=path.substr(0,slash+1)+L"Archive\\7z.dll";
         for(unsigned i=0;i<2;++i)CancelPaneSizes(i);
         struct Active {Active(){archiveDialogActive=true;}~Active(){archiveDialogActive=false;}} active;
-        const auto result=archiveDialogFixture?archiveDialogFixture(request):archive_ui::show(app.window,app.instance,std::move(request),archiveHooks,app.dpi);
-        const auto summary=archive_ui::resultText(result);Status(summary.c_str());
+        const auto result=archiveDialogFixture?archiveDialogFixture(request):archive_ui::show(app.window,app.instance,std::move(request),archiveHooks);
+        auto summary=result.status==archive_engine::Status::Cancelled?result.message:archive_ui::resultText(result);for(size_t at=0;(at=summary.find(L"\r\n",at))!=std::wstring::npos;)summary.replace(at,2,at && summary[at-1]==L'.'?L" ":L". ");Report(summary.c_str());
         if(!archiveDialogFixture&&(result.status==archive_engine::Status::Complete||result.status==archive_engine::Status::Partial))RefreshAll();
     } catch(...) {FreeShellPaths(files);UiAsk(app.window,L"Archive options could not be prepared. Review the current operation before retrying.",L"Archive operation",MB_OK|MB_ICONERROR);}
 }
@@ -1276,7 +1419,7 @@ static void EnableProductionArchives(){
     archiveHooks.pick=archive_ui::pickDestination;
     archiveHooks.run=[](archive_ui::Request& request){return request.extract?archive_engine::Extract(request.sources.front(),request.target,request.options):archive_engine::Compress(request.sources,request.target,request.format,request.options);};
     archiveHooks.confirm=[](const std::wstring& warning){return UiAsk(GetActiveWindow(),warning.c_str(),L"Confirm archive replacement",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)==IDYES;};
-    archiveHooks.openFolder=[](const std::wstring& path){return OpenShellFile(GetActiveWindow(),path.c_str());};
+    archiveHooks.openFolder=[](const std::wstring& path){return ui::openOutside(GetActiveWindow(),path);};
 }
 static void CopySelectionToClipboard(bool cut=false) {
     if (cut && app.job) return;
@@ -1300,18 +1443,23 @@ static void ImportFiles(const ShellPaths& files,const wchar_t* destination,bool 
     if (app.closing || (app.job && app.queuedCount>=8)) { Status(app.closing ? L"Fixmere Files is closing." : L"Eight transfers are already waiting. Add more when one of them has started."); return; }
     if (!files.count || files.count>MaxSelection) return;
     auto j=PrepareFileJob(files,destination,moving,SendMessageW(app.verify,BM_GETCHECK,0,0)==BST_CHECKED,0);
+    if (!j) {
+        const DWORD error=GetLastError(); auto parent=ParentPath(files.paths[0]); const bool here=parent && Within(parent,destination) && Within(destination,parent); Release(parent);
+        if (here) { Status(L"These items are already in this folder."); return; } // a small slip of the mouse is a drag too
+        SetLastError(error);
+    }
     if (!j) { Alert(L"The selection includes an unavailable path, overlapping sources, duplicate destination names, or a destination inside its source. Choose accessible different folders.",GetLastError()); return; }
     j->window=app.window; j->clipboardSequence=sequence;
     for(const auto& pane:app.panes)if(pane.listingState!=ListingState::Complete)for(unsigned i=0;i<files.count;++i)if(Within(files.paths[i],pane.path))j->listingIncomplete=true;
     if (app.job) {
-        app.queued[app.queuedCount++]=j; wchar_t text[160];
-        wsprintfW(text,L"Queued: %u transfer(s) start after this one, each with its own review.",app.queuedCount); SetWindowTextW(app.summary,text); return;
+        if (AddWaiting(j)) ui::announce(app.card,(Counted(app.queuedCount,L" transfer waits",L" transfers wait")+L".").c_str());
+        return;
     }
     LaunchJob(j);
 }
 // intoSelected: paste into the one selected folder instead of the open folder.
 static void PasteFiles(bool intoSelected=false) {
-    if (app.job || app.closing) return;
+    if (app.closing) return;
     if (!RequireFolder(app.active)) return;
     Pane& p=app.panes[app.active]; wchar_t* into=nullptr;
     if (intoSelected) {
@@ -1319,12 +1467,12 @@ static void PasteFiles(bool intoSelected=false) {
         if (!e || !(e->attributes&FILE_ATTRIBUTE_DIRECTORY) || !(into=Join(p.path,e->name))) return;
     }
     ShellPaths files={}; bool cut=false; DWORD sequence=0;
-    if (!ReadShellClipboard(app.window,files,&cut,&sequence)) UiAsk(app.window,L"The clipboard has no supported filesystem file list. Copy files in Explorer first. Virtual objects and text paths are not pasted as files.",L"Paste files",MB_OK|MB_ICONINFORMATION);
+    if (!ReadShellClipboard(app.window,files,&cut,&sequence)) UiAsk(app.window,L"There are no copied files to paste. Copy files here or in Explorer first, then paste.",L"Paste files",MB_OK|MB_ICONINFORMATION);
     else ImportFiles(files,into ? into : p.path,cut,sequence);
     FreeShellPaths(files); Release(into);
 }
 static wchar_t* DropFolder(POINT screen) {
-    if (app.closing || app.job || archiveDialogActive || !IsWindowEnabled(app.window)) return nullptr;
+    if (app.closing || archiveDialogActive || !IsWindowEnabled(app.window)) return nullptr;
     for (unsigned i=0;i<2;++i) {
         Pane& p=app.panes[i]; RECT rect={};
         if (IsWindowVisible(p.list) && GetWindowRect(p.list,&rect) && PtInRect(&rect,screen)) {
@@ -1370,11 +1518,12 @@ static void SafelyRemoveDrive() {
     Pane& p=app.panes[app.active]; wchar_t letter=0;
     if (!p.computer && p.path[0] && p.path[1]==L':') letter=Upper(p.path[0]);
     else if (p.computer) { int row=ListView_GetNextItem(p.list,-1,LVNI_SELECTED); auto e=row>=0 ? GetEntry(p,row) : nullptr; if (e && e->name[1]==L':') letter=Upper(e->name[0]); }
-    if (letter<L'A' || letter>L'Z') { Alert(L"Open a folder on the drive, or select the drive in This PC, then choose Safely remove drive.",ERROR_INVALID_DRIVE); return; }
+    if (letter<L'A' || letter>L'Z') { UiAsk(app.window,L"Open a folder on the drive, or select the drive in This PC, then choose Safely remove drive.",L"Safely remove drive",MB_OK|MB_ICONINFORMATION); return; }
     wchar_t root[]={letter,L':',L'\\',0},windows[MAX_PATH]={},text[400];
     UINT type=GetDriveTypeW(root);
-    if ((GetWindowsDirectoryW(windows,MAX_PATH) && Upper(windows[0])==letter) || (type!=DRIVE_REMOVABLE && type!=DRIVE_FIXED && type!=DRIVE_CDROM)) {
-        Alert(L"This drive cannot be prepared for removal here: it is the Windows drive, a network drive, or not a local disk.",ERROR_INVALID_DRIVE); return;
+    const bool system=GetWindowsDirectoryW(windows,MAX_PATH) && Upper(windows[0])==letter;
+    if (system || (type!=DRIVE_REMOVABLE && type!=DRIVE_FIXED && type!=DRIVE_CDROM)) {
+        Alert(system ? L"Windows runs from this drive, so it cannot be removed." : type==DRIVE_REMOTE ? L"This is a network drive. There is nothing to unplug: disconnect it in Windows instead." : L"This drive is not a disk that can be unplugged.",0); return;
     }
     wsprintfW(text,L"Preparing drive %c: for safe removal: Fixmere closes its own views of it, then locks and dismounts it.",letter); Status(text);
     for (unsigned i=0;i<2;++i) { CancelPaneSizes(i); if (!app.panes[i].computer && Upper(app.panes[i].path[0])==letter) Navigate(i,ComputerLocation,true); }
@@ -1394,10 +1543,9 @@ static void InspectAccess(){
     Pane& p=app.panes[app.active];int row=ListView_GetNextItem(p.list,-1,LVNI_SELECTED);auto entry=row>=0?GetEntry(p,row):nullptr;
     if(!entry || p.computer)return;auto path=Join(p.path,entry->name);if(!path)return;
     DWORD allowed=0;bool ok=QueryFileAccess(path,allowed);
-    CopyText(entry->access,32,ok?L"":L"Unavailable");
-    if(ok){if((allowed&FILE_GENERIC_READ)==FILE_GENERIC_READ)lstrcatW(entry->access,L"Read ");if((allowed&FILE_GENERIC_WRITE)==FILE_GENERIC_WRITE)lstrcatW(entry->access,L"Write ");if((allowed&FILE_GENERIC_EXECUTE)==FILE_GENERIC_EXECUTE)lstrcatW(entry->access,L"Execute ");if(allowed&DELETE)lstrcatW(entry->access,L"Delete");if(!entry->access[0])CopyText(entry->access,32,L"Restricted");}
-    ListView_SetItemText(p.list,row,8,entry->access);Release(path);
-    wchar_t text[512];wsprintfW(text,L"Current process token: %s\r\n\r\nH / R / S are Hidden, Read-only and System attributes. Access is evaluated from the item's Windows ACL when requested; it does not test file opening, share locks or privilege overrides.",entry->access);ViewText(L"Permissions - read only",text);
+    const std::wstring shown=Shown(path);Release(path);
+    info_window::Access a; a.known=ok; const auto may=[&](DWORD right) { return ok && (allowed&right)==right; }; a.read=may(FILE_GENERIC_READ); a.change=may(FILE_GENERIC_WRITE); a.run=may(FILE_GENERIC_EXECUTE); a.remove=may(DELETE);
+    auto s=info_window::permissions(shown,a); if (HWND h=info_window::create(app.window,s)) RunOver(h,s.done,s.close);
 }
 static void CopyPath() {
     Pane& p=app.panes[app.active]; int row=ListView_GetNextItem(p.list,-1,LVNI_SELECTED);
@@ -1434,7 +1582,17 @@ static void MenuIcon(HMENU menu,UINT item,bool byPosition,UINT icon) {
 static void MenuCommand(HMENU menu,UINT id,const wchar_t* text,bool enabled=true,UINT icon=0) {
     AppendMenuW(menu,MF_STRING|(enabled ? 0 : MF_GRAYED),id,text); MenuIcon(menu,id,false,icon ? icon : id);
 }
-struct FileMenuState { bool computer,job,pair,folderSelected; unsigned selected,active; };
+struct FileMenuState { bool computer,job,pair,folderSelected; unsigned selected,active,sort; };
+// The column headers for the keyboard: they cannot take the focus.
+static HMENU BuildSortMenu(bool computer,int chosen) {
+    HMENU sort=CreatePopupMenu(); const wchar_t* folder[]={L"Name",L"Size",nullptr,L"Modified"},*drives[]={L"Name",L"Capacity",L"Usage",L"Available"};
+    for (UINT column=0;column<4;++column) if (const wchar_t* name=(computer ? drives : folder)[column]) MenuCommand(sort,ID_SORT0+column,name);
+    CheckMenuRadioItem(sort,ID_SORT0,ID_SORT0+3,static_cast<UINT>(ID_SORT0+chosen),MF_BYCOMMAND); return sort;
+}
+static void AppendSortMenu(HMENU menu,const FileMenuState& s) {
+    HMENU sort=BuildSortMenu(s.computer,static_cast<int>(s.sort));
+    AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(sort),L"Sort by"); MenuIcon(menu,static_cast<UINT>(GetMenuItemCount(menu)-1),true,ID_SORT0);
+}
 static HMENU BuildFileMenu(const FileMenuState& s) {
     HMENU menu=CreatePopupMenu(); const bool one=s.selected==1,any=s.selected>0,idle=!s.job;
     auto separator=[&]{AppendMenuW(menu,MF_SEPARATOR,0,nullptr);};
@@ -1447,6 +1605,7 @@ static HMENU BuildFileMenu(const FileMenuState& s) {
         MenuCommand(menu,ID_SAFE_REMOVE,L"Safely remove drive...",one && idle);
         MenuCommand(menu,ID_DISKMGMT,L"Disk Management");
         separator();
+        AppendSortMenu(menu,s);
         MenuCommand(menu,ID_REFRESH,L"Refresh drives\tCtrl+R");
         MenuCommand(menu,ID_PROPERTIES,L"Windows properties\tAlt+Enter",one);
         return menu;
@@ -1460,16 +1619,16 @@ static HMENU BuildFileMenu(const FileMenuState& s) {
     separator();
     MenuCommand(menu,ID_SHELL_COPY,L"Copy\tCtrl+C",any);
     MenuCommand(menu,ID_CUT,L"Cut\tCtrl+X",any && idle);
-    MenuCommand(menu,ID_SHELL_PASTE,L"Paste here\tCtrl+V",idle);
-    if (one && s.folderSelected) MenuCommand(menu,ID_PASTE_INTO,L"Paste into this folder",idle,ID_SHELL_PASTE); // like Explorer's Paste on a folder
-    MenuCommand(menu,ID_COPY_ACTIVE,s.active==0 ? L"Copy to pane B\tF5" : L"Copy to pane A\tF5",any && idle && s.pair,s.active==0 ? ID_COPY_RIGHT : ID_COPY_LEFT);
+    MenuCommand(menu,ID_SHELL_PASTE,L"Paste here\tCtrl+V");
+    if (one && s.folderSelected) MenuCommand(menu,ID_PASTE_INTO,L"Paste into this folder",true,ID_SHELL_PASTE); // like Explorer's Paste on a folder
+    MenuCommand(menu,ID_COPY_ACTIVE,s.active==0 ? L"Copy to pane B\tF5" : L"Copy to pane A\tF5",any && s.pair,s.active==0 ? ID_COPY_RIGHT : ID_COPY_LEFT);
     separator();
     MenuCommand(menu,ID_RENAME,L"Rename\tF2",any && idle);
     MenuCommand(menu,ID_NEW_FOLDER,L"New folder\tF7",idle);
     MenuCommand(menu,ID_DELETE,L"Delete\tDelete",any && idle);
     separator();
     HMENU inspect=CreatePopupMenu();
-    MenuCommand(inspect,ID_SEARCH,L"Search this folder...\tCtrl+Shift+F",idle);
+    MenuCommand(inspect,ID_SEARCH,L"Search files...\tCtrl+Shift+F",idle);
     MenuCommand(inspect,ID_COMPARE,L"Compare with other pane...",idle);
     MenuCommand(inspect,ID_CHECKSUMS,L"Checksum list...",idle);
     AppendMenuW(inspect,MF_SEPARATOR,0,nullptr);
@@ -1480,6 +1639,7 @@ static HMENU BuildFileMenu(const FileMenuState& s) {
     MenuCommand(menu,ID_COPY_PATH,L"Copy path");
     MenuCommand(menu,ID_ADD_FAVORITE,L"Add folder to favorites\tCtrl+D");
     separator();
+    AppendSortMenu(menu,s);
     MenuCommand(menu,ID_EXPLORER,L"Open in Explorer");
     MenuCommand(menu,ID_REFRESH,L"Refresh\tCtrl+R");
     MenuCommand(menu,ID_PROPERTIES,L"Windows properties\tAlt+Enter");
@@ -1504,7 +1664,7 @@ static void TrackCommandMenu(HMENU menu,POINT screen,const RECT* keep=nullptr) {
 }
 static void FileContextMenu(unsigned index,POINT screen,const RECT* keep=nullptr) {
     SetActivePane(index); Pane& p=app.panes[index];
-    FileMenuState s={}; s.computer=p.computer; s.job=app.job!=nullptr; s.active=index;
+    FileMenuState s={}; s.computer=p.computer; s.job=app.job!=nullptr; s.active=index; s.sort=p.sortColumn;
     s.selected=p.unavailable || listingRuns[index] ? 0u : static_cast<unsigned>(ListView_GetSelectedCount(p.list));
     if (s.selected==1) { auto e=GetEntry(p,ListView_GetNextItem(p.list,-1,LVNI_SELECTED)); s.folderSelected=e && (e->attributes&FILE_ATTRIBUTE_DIRECTORY); }
     s.pair=!app.panes[0].computer && !app.panes[1].computer && !app.panes[0].unavailable && !app.panes[1].unavailable && !listingRuns[0] && !listingRuns[1];
@@ -1514,43 +1674,71 @@ static void FileContextMenu(unsigned index,POINT screen,const RECT* keep=nullptr
 // Delete (0.9.2): on a local fixed drive the items go to the Recycle Bin without a question; Windows itself warns when an item is
 // too big for it. Shift+Delete, and drives without a Recycle Bin (USB sticks, network shares, Fixmere PE), ask once in a short
 // confirmation that names the items, then Fixmere's permanent delete runs in a small progress window (links are not followed).
-static bool deleteConfirmed=false;
+static bool recycling=false,recycleStop=false; // while Windows deletes, only Cancel and Esc do something
+static bool RecycleStopped() {
+    if (GetForegroundWindow()==app.window && (GetAsyncKeyState(VK_ESCAPE)&0x8001)) recycleStop=true;
+    MSG m; while (PeekMessageW(&m,nullptr,WM_PAINT,WM_PAINT,PM_REMOVE)) DispatchMessageW(&m);
+    // Clicks and keys meant for the list now would otherwise act on it afterwards.
+    for (const UINT range:{WM_KEYFIRST,WM_MOUSEFIRST,WM_NCMOUSEMOVE}) while (PeekMessageW(&m,nullptr,range,range==WM_KEYFIRST ? WM_KEYLAST : range==WM_MOUSEFIRST ? WM_MOUSELAST : WM_NCXBUTTONDBLCLK,PM_REMOVE))
+        if (m.hwnd==app.cancel) { TranslateMessage(&m); DispatchMessageW(&m); }
+    return recycleStop;
+}
 static bool InWindowsPe() { HKEY key=nullptr; const bool pe=RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\MiniNT",0,KEY_READ,&key)==ERROR_SUCCESS; if (key) RegCloseKey(key); return pe; }
 static void RunTool(ToolMode mode);
 static void DeleteSelection(bool permanent) {
     if (app.job || app.closing || !IsWindowEnabled(app.window) || !RequireFolder(app.active)) return;
     auto files=SelectedPaths(app.active);
-    if (!files.count) { FreeShellPaths(files); Status(L"Select the files or folders to delete first."); return; }
+    if (!files.count) { FreeShellPaths(files); Status(SelectionHint(ListView_GetSelectedCount(app.panes[app.active].list),L"Select the files or folders to delete first.")); return; }
     bool recycle=!permanent && !InWindowsPe();
     for (unsigned i=0;i<files.count && recycle;++i) { const wchar_t* p=files.paths[i]; wchar_t root[4]={p[0],L':',L'\\',0}; recycle=p[0] && p[1]==L':' && GetDriveTypeW(root)==DRIVE_FIXED; }
+    std::wstring unusual; // Windows drops the last dot or space of a name, and would recycle the file beside it
+    for (unsigned i=0;i<files.count && unusual.empty();++i) { const wchar_t* p=files.paths[i]; const unsigned n=Length(p); if (n>=MAX_PATH || (n && (p[n-1]==L'.' || p[n-1]==L' '))) unusual=Leaf(p); }
+    if (!unusual.empty()) recycle=false;
     if (recycle) {
-        std::wstring list; for (unsigned i=0;i<files.count;++i) { list+=files.paths[i]; list.push_back(0); } list.push_back(0);
-        SHFILEOPSTRUCTW op={}; op.hwnd=app.window; op.wFunc=FO_DELETE; op.pFrom=list.c_str(); op.fFlags=FOF_ALLOWUNDO|FOF_WANTNUKEWARNING;
-        const int result=SHFileOperationW(&op); const unsigned count=files.count; FreeShellPaths(files); RefreshAll();
-        wchar_t text[200]; if (!result && !op.fAnyOperationsAborted) wsprintfW(text,count==1?L"1 item moved to the Recycle Bin. Restore it from there if needed.":L"%u items moved to the Recycle Bin. Restore them from there if needed.",count);
-        else if (op.fAnyOperationsAborted) lstrcpyW(text,L"Delete cancelled. Items already moved are in the Recycle Bin.");
-        else wsprintfW(text,L"Delete did not finish (Windows error %d). Items already moved are in the Recycle Bin.",result);
-        Status(text); return;
+        std::vector<std::wstring> paths; for (unsigned i=0;i<files.count;++i) paths.push_back(files.paths[i]);
+        const unsigned count=files.count; FreeShellPaths(files); recycling=true; recycleStop=false; GetAsyncKeyState(VK_ESCAPE);
+        const ULONGLONG began=GetTickCount64(); ULONGLONG shown=began;
+        const auto r=recycle::run(app.window,paths,FOF_ALLOWUNDO|FOF_WANTNUKEWARNING,[&](unsigned done,unsigned total) {
+            const ULONGLONG now=GetTickCount64();
+            if (now-shown>=(shown==began ? 400u : 150u)) { // a short delete shows nothing
+                shown=now; app.haveStats=false; EnableWindow(app.cancel,TRUE); const std::wstring text=L"Deleting, "+std::to_wstring(done)+L" of "+std::to_wstring(total)+L" done. Esc or Cancel stops."; Status(text.c_str()); RefreshCard(); UpdateWindow(app.card);
+            }
+            return !RecycleStopped();
+        });
+        recycling=false; EnableWindow(app.cancel,FALSE); RefreshAll();
+        std::wstring text;
+        const std::wstring left=r.left ? L" "+Counted(r.left,L" chosen item is still there.",L" chosen items are still there.") : L"";
+        if (r.stopped) text=L"Delete stopped."+left+L" Items already deleted are in the Recycle Bin, unless Windows asked to delete them permanently.";
+        else if (FAILED(r.error) || r.left) { wchar_t error[768]={}; if (FAILED(r.error)) ErrorText(HRESULT_FACILITY(r.error)==FACILITY_WIN32 ? HRESULT_CODE(r.error) : static_cast<DWORD>(r.error),error,768); text=L"Delete did not finish."+left+L" "+std::wstring(error)+L" Items already deleted are in the Recycle Bin, unless Windows asked to delete them permanently."; }
+        else text=Counted(count,L" item deleted (Recycle Bin, unless Windows asked)",L" items deleted (Recycle Bin, unless Windows asked)");
+        Report(text.c_str()); return;
     }
     std::wstring names; for (unsigned i=0;i<files.count && i<5;++i) { names+=L"\n   "; names+=Leaf(files.paths[i]); }
     if (files.count>5) names+=L"\n   and "+std::to_wstring(files.count-5)+L" more";
-    const std::wstring question=(files.count==1?std::wstring(L"Permanently delete this item?"):L"Permanently delete these "+std::to_wstring(files.count)+L" items?")+names+L"\n\nThis does not use the Recycle Bin and cannot be undone.";
+    const std::wstring question=(files.count==1?std::wstring(L"Permanently delete this item?"):L"Permanently delete these "+std::to_wstring(files.count)+L" items?")+names+(unusual.empty() ? L"" : L"\n\nThe Recycle Bin cannot take \""+unusual+L"\": its path is too long, or its name ends in a dot or a space.")+L"\n\nThis does not use the Recycle Bin and cannot be undone.";
     FreeShellPaths(files);
     if (UiAsk(app.window,question.c_str(),L"Delete permanently",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
-    deleteConfirmed=true; RunTool(ToolMode::Delete); deleteConfirmed=false;
+    RunTool(ToolMode::Delete);
 }
 static void RunTool(ToolMode mode) {
     if (app.job || app.closing || !IsWindowEnabled(app.window)) return;
     if ((mode==ToolMode::Delete || mode==ToolMode::Streams || mode==ToolMode::Search || mode==ToolMode::Compare || mode==ToolMode::Checksums) && !RequireFolder(app.active)) return;
     auto files=SelectedPaths(app.active);
     if ((mode==ToolMode::Delete && !files.count) || (mode==ToolMode::Streams && files.count!=1)) {
-        FreeShellPaths(files); Status(SelectionHint(ListView_GetSelectedCount(app.panes[app.active].list),L"Select items to delete, or exactly one item to inspect streams.")); return;
+        FreeShellPaths(files); Status(SelectionHint(ListView_GetSelectedCount(app.panes[app.active].list),mode==ToolMode::Delete ? L"Select the items to delete." : L"Select one item to see its data streams.")); return;
     }
     for (unsigned i=0;i<2;++i) CancelPaneSizes(i);
     // A checksum list is for the one selected folder, or else the open folder.
     const bool folderSelected=mode==ToolMode::Checksums && files.count==1 && (GetFileAttributesW(files.paths[0])&(FILE_ATTRIBUTE_DIRECTORY|0x80000000u))==FILE_ATTRIBUTE_DIRECTORY;
-    auto action=ShowToolkit(app.window,mode,mode==ToolMode::Streams || folderSelected ? files.paths[0] : app.panes[app.active].path,app.panes[1-app.active].path,&files,mode==ToolMode::Delete && deleteConfirmed);
-    FreeShellPaths(files);
+    app.deleting=mode==ToolMode::Delete; // the sizes are counted again by RefreshAll below
+    auto action=ShowToolkit(app.window,mode,mode==ToolMode::Streams || folderSelected ? files.paths[0] : app.panes[app.active].path,app.panes[1-app.active].path,&files);
+    app.deleting=false; FreeShellPaths(files);
+    std::wstring deleted;
+    if (mode==ToolMode::Delete && (action.deleted || action.failed || action.stopped)) {
+        deleted=(action.stopped ? L"Delete stopped. " : L"")+Counted(action.deleted,L" item",L" items")+L" permanently deleted";
+        if (action.deletedBytes) { wchar_t size[48]; SizeText(size,48,action.deletedBytes); deleted+=std::wstring(L", ")+size; }
+        deleted+=L"."; if (action.failed) deleted+=L" "+Counted(action.failed,L" item could not be deleted and is still there.",L" items could not be deleted and are still there."); else if (action.stopped) deleted+=L" The rest is still there.";
+    }
     bool navigating=action.navigate!=nullptr;
     if (navigating) NewTab(app.active,action.navigate);
     else if (action.copyJob) {
@@ -1560,17 +1748,14 @@ static void RunTool(ToolMode mode) {
         LaunchJob(job);
     }
     else if (action.files.count) ImportFiles(action.files,action.destination);
-    else if (action.historyId) {
-        auto job=RepeatCompletedJob(action.historyId);
-        if (job) { job->window=app.window; LaunchJob(job); } else Alert(L"This job could not be repeated.",GetLastError());
-    }
     FreeToolAction(action);
     if (!app.job && !navigating) RefreshAll();
+    if (!deleted.empty()) Report(deleted.c_str());
 }
 
-static void RetryFailures() {
+static void RetryFailures(const FailedItem* only=nullptr) {
     if (app.job || !app.failed) return;
-    auto j=PrepareFailureRetry(app.failed,SendMessageW(app.verify,BM_GETCHECK,0,0)==BST_CHECKED);
+    auto j=PrepareFailureRetry(app.failed,SendMessageW(app.verify,BM_GETCHECK,0,0)==BST_CHECKED,only);
     if(!j){Alert(L"Could not prepare every queued retry.",GetLastError());return;}j->window=app.window;
     LaunchJob(j);
 }
@@ -1585,156 +1770,116 @@ static const wchar_t* const categoryPatterns[]={nullptr,
     L"*.iif;*.mny;*.qbb;*.qbw;*.qdf;*.qfx;*.qif;*.tax",
     L"*.7z;*.bz2;*.cab;*.dmg;*.gz;*.img;*.iso;*.rar;*.tar;*.vhd;*.vhdx;*.wim;*.xz;*.zip"};
 static const ConflictChoice policyChoices[]={ConflictChoice::SkipAll,ConflictChoice::OverwriteAll,ConflictChoice::SkipAll,ConflictChoice::KeepBoth,ConflictChoice::UpdateNewer,ConflictChoice::RenameOld};
-struct TransferReviewState {
-    Job* job; const wchar_t* text; HWND details,policy,label,verify,hint,start,cancel,categoryLabel,category;
-    bool done,accepted;
-};
-static void LayoutTransferReview(HWND h,TransferReviewState& state) {
-    RECT r; GetClientRect(h,&r); int m=Scale(16),width=r.right-2*m,height=r.bottom;
-    MoveWindow(state.details,m,m,width,height-Scale(258),TRUE);
-    MoveWindow(state.categoryLabel,m,height-Scale(234),Scale(110),Scale(22),TRUE);
-    MoveWindow(state.category,m+Scale(116),height-Scale(238),width-Scale(116),Scale(240),TRUE);
-    MoveWindow(state.label,m,height-Scale(170),width,Scale(22),TRUE);
-    MoveWindow(state.policy,m,height-Scale(145),width,Scale(180),TRUE);
-    MoveWindow(state.verify,m,height-Scale(107),width,Scale(26),TRUE);
-    MoveWindow(state.hint,m,height-Scale(76),width,Scale(27),TRUE);
-    MoveWindow(state.start,r.right-Scale(248),height-Scale(42),Scale(112),Scale(28),TRUE);
-    MoveWindow(state.cancel,r.right-Scale(128),height-Scale(42),Scale(112),Scale(28),TRUE);
+// Shows a window of ours as a dialog over Files until it says it is done.
+static void RunOver(HWND dialog,const bool& done,HWND focus,HWND owner) {
+    EnableWindow(owner,FALSE); ShowWindow(dialog,SW_SHOW); SetFocus(focus); MSG msg={};
+    while (!done) {
+        int result=GetMessageW(&msg,nullptr,0,0);
+        if (result<=0) { if (!result) PostQuitMessage(static_cast<int>(msg.wParam)); break; }
+        // Enter on a choice accepts the window, as with radio buttons; a plain button would only press itself again.
+        const int id=msg.message==WM_KEYDOWN && msg.wParam==VK_RETURN && GetParent(msg.hwnd)==dialog ? GetDlgCtrlID(msg.hwnd) : 0;
+        if (id>=transfer_review::CardId && id<transfer_review::CardId+transfer_review::Policies) { SendMessageW(dialog,WM_COMMAND,IDOK,0); continue; }
+        if (!RouteSystemOverviewMessage(msg) && !IsDialogMessageW(dialog,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+    }
+    EnableWindow(owner,TRUE); if (IsWindow(dialog)) DestroyWindow(dialog);
+    SetActiveWindow(owner);
 }
-static void UpdateReviewHint(TransferReviewState& state) {
-    int selected=static_cast<int>(SendMessageW(state.policy,CB_GETCURSEL,0,0));
-    const wchar_t* notes[]={L"Ask on the first conflict, then apply your answer to this transfer.",
-        L"Overwrite replaces existing destination files. Review the destination carefully.",
-        L"Skip existing destination files; source files are kept for skipped moves.",
-        L"Keep existing files and save incoming files with numbered names.",
-        L"Replace an existing file only when the incoming file is newer; otherwise keep it.",
-        L"Rename each existing file to name.old, then copy the incoming file."};
-    SetWindowTextW(state.hint,selected>=0 && selected<6 ? notes[selected] : L"Choose how to handle existing files.");
+static HWND historyWindow=nullptr;
+// A question about the next transfer comes before a look at the finished ones.
+static bool historyAgain=false;
+static void CloseHistory() { if (historyWindow) { historyAgain=true; SendMessageW(historyWindow,WM_CLOSE,0,0); } }
+static void HistoryAgain() { if (historyAgain) { historyAgain=false; PostMessageW(app.window,WM_COMMAND,ID_PANEL_HISTORY,0); } } // after the question it comes back
+// A question never opens over another open window: two would fight over the main window. It is asked again a moment later.
+static std::vector<MSG> heldQuestions; constexpr UINT_PTR QuestionTimer=71;
+static bool HoldQuestion(UINT message,WPARAM w,LPARAM l) {
+    if (historyWindow ? IsWindowEnabled(historyWindow) : IsWindowEnabled(app.window)) return false;
+    MSG m={app.window,message,w,l}; heldQuestions.push_back(m); SetTimer(app.window,QuestionTimer,250,nullptr); return true;
 }
-static LRESULT CALLBACK TransferReviewProc(HWND h,UINT message,WPARAM w,LPARAM l) {
-    auto state=reinterpret_cast<TransferReviewState*>(GetWindowLongPtrW(h,GWLP_USERDATA));
-    if (message==WM_NCCREATE) {
-        state=static_cast<TransferReviewState*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
-        SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(state));
-    }
-    if (!state) return DefWindowProcW(h,message,w,l);
-    if (message==WM_CREATE) {
-        auto control=[&](const wchar_t* type,const wchar_t* text,DWORD style,int id) {
-            HWND child=CreateWindowW(type,text,WS_CHILD|WS_VISIBLE|style,0,0,1,1,h,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),app.instance,nullptr);
-            SetFont(child); return child;
-        };
-        state->details=control(L"EDIT",L"",WS_TABSTOP|WS_BORDER|WS_VSCROLL|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL,10);
-        SendMessageW(state->details,EM_SETLIMITTEXT,PATH_LIMIT*2+2400,0); SetWindowTextW(state->details,state->text);
-        state->label=control(L"STATIC",L"If a destination file already exists:",SS_LEFT,0);
-        state->policy=control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,11);
-        const wchar_t* choices[]={L"Ask at the first conflict",L"Overwrite existing files",L"Skip existing files",L"Keep both (number incoming files)",L"Update: overwrite only if newer",L"Rename existing files to .old"};
-        for (auto choice:choices) SendMessageW(state->policy,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(choice));
-        Job* j=state->job;
-        int selected=j->askOnConflict ? 0 : j->replace ? 1 : j->conflictChoice==ConflictChoice::KeepBoth ? 3 : j->conflictChoice==ConflictChoice::UpdateNewer ? 4 : j->conflictChoice==ConflictChoice::RenameOld ? 5 : 2;
-        SendMessageW(state->policy,CB_SETCURSEL,static_cast<WPARAM>(selected),0);
-        state->verify=control(L"BUTTON",j->moving ? L"Verify copied data (required for Cut / Paste moves)" : L"Verify copied data",WS_TABSTOP|BS_AUTOCHECKBOX,12);
-        SendMessageW(state->verify,BM_SETCHECK,j->verify || j->moving || j->recoveryCopy ? BST_CHECKED : BST_UNCHECKED,0); EnableWindow(state->verify,!j->moving && !j->recoveryCopy);
-        state->hint=control(L"STATIC",L"",SS_LEFT|SS_ENDELLIPSIS,0); SetFont(state->hint,app.small);
-        state->categoryLabel=control(L"STATIC",L"Copy only:",SS_LEFT,0);
-        state->category=control(L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,13);
-        for (auto name:categoryNames) SendMessageW(state->category,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name));
-        unsigned category=0;
-        for (unsigned i=1;i<sizeof(categoryPatterns)/sizeof(categoryPatterns[0]);++i)
-            if (Equal(j->filter,categoryPatterns[i])) { category=i; break; }
-        SendMessageW(state->category,CB_SETCURSEL,category,0);
-        state->start=control(L"BUTTON",j->moving ? L"Start move" : L"Start copy",WS_TABSTOP,IDOK);
-        state->cancel=control(L"BUTTON",L"Cancel",WS_TABSTOP|BS_DEFPUSHBUTTON,IDCANCEL);
-        if (!state->details || !state->label || !state->policy || !state->verify || !state->hint || !state->start || !state->cancel || !state->categoryLabel || !state->category) return -1;
-        UpdateReviewHint(*state); LayoutTransferReview(h,*state); SetTimer(h,1,200,nullptr);
-        return 0;
-    }
-    if (message==WM_SIZE) { LayoutTransferReview(h,*state); return 0; }
-    if (message==WM_GETMINMAXINFO) {
-        auto size=reinterpret_cast<MINMAXINFO*>(l); size->ptMinTrackSize={Scale(460),Scale(390)}; return 0;
-    }
-    if (message==WM_CTLCOLORSTATIC || message==WM_CTLCOLOREDIT || message==WM_CTLCOLORBTN) {
-        SetTextColor(reinterpret_cast<HDC>(w),INK); SetBkColor(reinterpret_cast<HDC>(w),SURFACE);
-        return reinterpret_cast<LRESULT>(app.white);
-    }
-    if (message==WM_TIMER && state->job->canceled) { state->done=true; DestroyWindow(h); return 0; }
-    if (message==WM_COMMAND) {
-        int id=LOWORD(w);
-        if (id==11 && HIWORD(w)==CBN_SELCHANGE) { UpdateReviewHint(*state); return 0; }
-        if (id==13 && HIWORD(w)==CBN_SELCHANGE) { int c=static_cast<int>(SendMessageW(state->category,CB_GETCURSEL,0,0)); SetWindowTextW(state->hint,c>0 ? L"Only matching files are copied; the counts above include every file. Folders are still created." : L"Every file is copied."); return 0; }
-        if (id==IDOK) {
-            if (!state->job->canceled) {
-                int choice=static_cast<int>(SendMessageW(state->policy,CB_GETCURSEL,0,0));
-                int category=static_cast<int>(SendMessageW(state->category,CB_GETCURSEL,0,0));
-                if (choice<0 || choice>5 || category<0 || category>7) return 0;
-                Job* j=state->job; j->askOnConflict=choice==0; j->replace=choice==1;
-                j->conflictChoice=policyChoices[choice]; j->filter=categoryPatterns[category];
-                j->verify=j->moving || j->recoveryCopy || SendMessageW(state->verify,BM_GETCHECK,0,0)==BST_CHECKED;
-                state->accepted=true;
-            }
-            state->done=true; DestroyWindow(h); return 0;
-        }
-        if (id==IDCANCEL) { state->done=true; DestroyWindow(h); return 0; }
-    }
-    if (message==WM_CLOSE) { state->done=true; DestroyWindow(h); return 0; }
-    return DefWindowProcW(h,message,w,l);
+static std::wstring Sized(ULONGLONG bytes) { wchar_t t[48]; SizeText(t,48,bytes); return t; }
+static std::wstring Shown(const wchar_t* path) { auto p=DriveLetterPath(path); std::wstring s=p ? p : L""; Release(p); return s; }
+// "Photos \u2192 Backup (E:)", "3 items \u2192 server": short enough for a tab.
+static std::wstring TransferName(const Job* j) {
+    std::wstring to=Shown(j->destinationLabel); if (!to.compare(0,8,L"\\\\?\\UNC\\")) to=L"\\\\"+to.substr(8);
+    if (to.size()>2 && to[1]==L':') { while (to.size()>3 && to.back()==L'\\') to.pop_back(); const std::wstring drive=to.substr(0,2),folder=Leaf(to.c_str()); to=folder.empty() ? drive : folder+L" ("+drive+L")"; } else if (!to.compare(0,2,L"\\\\")) to=to.substr(2,to.find(L'\\',2)-2);
+    unsigned items=0; for (auto t=j->first;t;t=t->next) ++items;
+    return (j->isRetry || !items ? std::wstring(L"Retry") : items==1 ? std::wstring(Leaf(j->first->source)) : std::to_wstring(items)+L" items")+L" \u2192 "+to;
 }
-static bool ShowTransferReview(Job* job,const wchar_t* text) {
-    TransferReviewState state={}; state.job=job; state.text=text;
-    RECT owner,work; GetWindowRect(app.window,&owner);
-    if (!SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0)) work=owner;
-    DWORD style=WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME;
-    RECT size={0,0,Scale(720),Scale(510)}; AdjustWindowRectEx(&size,style,FALSE,WS_EX_DLGMODALFRAME);
-    int width=size.right-size.left,height=size.bottom-size.top;
-    if (width>work.right-work.left-Scale(16)) width=work.right-work.left-Scale(16);
-    if (height>work.bottom-work.top-Scale(16)) height=work.bottom-work.top-Scale(16);
-    int x=owner.left+(owner.right-owner.left-width)/2,y=owner.top+(owner.bottom-owner.top-height)/2;
-    if (x<work.left) x=work.left;
-    if (x+width>work.right) x=work.right-width;
-    if (y<work.top) y=work.top;
-    if (y+height>work.bottom) y=work.bottom-height;
-    EnableWindow(app.window,FALSE);
-    HWND dialog=CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereTransferReview",job->moving ? L"Fixmere - Review Move" : L"Fixmere - Review Transfer",style,
-        x,y,width,height,app.window,nullptr,app.instance,&state);
-    if (dialog) {
-        ShowWindow(dialog,SW_SHOW); SetFocus(state.cancel); MSG msg={};
-        while (!state.done) {
-            int result=GetMessageW(&msg,nullptr,0,0);
-            if (result<=0) { if (!result) PostQuitMessage(static_cast<int>(msg.wParam)); break; }
-            if (!RouteSystemOverviewMessage(msg) && !IsDialogMessageW(dialog,&msg)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-        }
-        if (IsWindow(dialog)) DestroyWindow(dialog);
-    }
-    EnableWindow(app.window,TRUE); SetActiveWindow(app.window);
-    return state.accepted && !job->canceled;
+// Why a waiting transfer cannot start now; empty when it can.
+static std::wstring WhyWait(const Job* j) {
+    if (parked.size()+(app.job ? 1u : 0u)>=MostRunning) return L"Four transfers are running already. This one starts when one of them has finished.";
+    bool touches=app.job && TouchSameFiles(j,app.job); for (const auto& p:parked) touches=touches || TouchSameFiles(j,p.job);
+    for (unsigned i=0;i<app.queuedCount && app.queued[i]!=j;++i) touches=touches || TouchSameFiles(j,app.queued[i]);
+    return touches ? L"It uses files or folders of a transfer that is not finished yet, so it has to wait for it." : L"";
 }
-static void ReviewJob(Job* j) {
-    auto text=static_cast<wchar_t*>(Allocate((PATH_LIMIT*2+2400)*sizeof(wchar_t)));
-    if (!text) { j->reviewAccepted=false; return; }
-    wchar_t files[32],folders[32],size[48],collisions[32],skipped[32],errors[32],line[640];
-    Number(files,32,j->plannedFiles); Number(folders,32,j->plannedDirectories); SizeText(size,48,j->plannedBytes);
-    Number(collisions,32,j->collisions); Number(skipped,32,j->scanSkipped); Number(errors,32,j->scanErrors);
-    CopyText(text,PATH_LIMIT*2+2400,L"From: "); lstrcatW(text,j->sourceLabel);
-    lstrcatW(text,L"\r\nTo: "); lstrcatW(text,j->destinationLabel);
-    wsprintfW(line,L"\r\n\r\n%s files / %s folders\r\nEstimated primary-file data: %s\r\nExisting-file collisions: %s\r\nLinks or encrypted items to skip: %s\r\nScan problems: %s",files,folders,size,collisions,skipped,errors);
-    lstrcatW(text,line);
-    if(j->listingIncomplete)lstrcatW(text,L"\r\n\r\nSource selection came from an incomplete listing. Only explicitly selected displayed items are queued; unseen siblings are not included. Selected directories are traversed separately by this preflight.");
-    ULARGE_INTEGER available={};
-    auto parent=j->first ? Duplicate(j->first->destination) : nullptr;
-    if (parent) *const_cast<wchar_t*>(Leaf(parent))=0;
-    bool spaceKnown=!j->isRetry && parent && GetDiskFreeSpaceExW(parent,&available,nullptr,nullptr);
+static bool Counted(Job* j) { return InterlockedCompareExchange(&j->counted,0,0)!=0; }
+static void CountFacts(transfer_review::Facts& f,const Job* j,bool counting=false) { // what changes while the files are counted
+    f.amount=counting ? Counted(j->plannedFiles,L" file",L" files")+L", "+Sized(j->plannedBytes) : Counted(j->plannedFiles,L" file",L" files")+L", "+Counted(j->plannedDirectories,L" folder",L" folders")+L", about "+Sized(j->plannedBytes);
+    f.existing=j->collisions ? Counted(j->collisions,L" file already exists",L" files already exist") : L"";
+    f.planned=j->plannedBytes; if (f.spaceKnown) f.freeAfter=f.planned<=f.free ? Sized(f.free-f.planned)+L" after" : Sized(f.planned-f.free)+L" too little";
+}
+static transfer_review::Facts ReviewFacts(const Job* j) {
+    transfer_review::Facts f; f.moving=j->moving; f.verifyLocked=j->moving || j->recoveryCopy;
+    unsigned items=0; for (auto t=j->first;t;t=t->next) ++items;
+    auto from=j->first ? ParentPath(j->first->source) : nullptr,parent=j->first ? ParentPath(j->first->destination) : nullptr;
+    f.from=j->isRetry || !items ? j->sourceLabel : items==1 ? Shown(j->first->source) : Counted(items,L" item",L" items")+(j->compareCopy || !from ? std::wstring() : L" in "+Shown(from));
+    f.to=Shown(j->destinationLabel); Release(from);
+    ULARGE_INTEGER free={},total={}; f.spaceKnown=!j->isRetry && parent && GetDiskFreeSpaceExW(parent,&free,&total,nullptr);
+    f.free=free.QuadPart; f.total=total.QuadPart;
+    bool renames=j->moving && f.spaceKnown; wchar_t there[MAX_PATH+1]={}; renames=renames && GetVolumePathNameW(parent,there,MAX_PATH);
+    for (auto t=j->first;t && renames;t=t->next) { wchar_t here[MAX_PATH+1]={}; renames=GetVolumePathNameW(t->source,here,MAX_PATH) && Equal(here,there); }
+    if (renames) f.spaceKnown=false;
+    CountFacts(f,j);
+    if (f.spaceKnown) f.freeNow=Sized(f.free)+L" free now";
+    else if (renames) f.freeNow=L"The files stay on the same drive, so the move needs no extra space.";
+    else f.freeNow=j->isRetry ? L"The files go to the same places as before, so there is no single free space to show." : L"The free space at the destination could not be read.";
+    wchar_t root[MAX_PATH+1]={},name[MAX_PATH+1]={},system[32]={};
+    if (!j->isRetry && parent && GetVolumePathNameW(parent,root,MAX_PATH)) {
+        const UINT type=GetDriveTypeW(root); GetVolumeInformationW(root,name,MAX_PATH,nullptr,nullptr,nullptr,system,32); f.removable=type==DRIVE_REMOVABLE;
+        const auto letter=Shown(root); f.target=type==DRIVE_REMOTE ? L"Network folder" : f.removable ? L"Removable drive" : L"Drive";
+        if (type!=DRIVE_REMOTE && letter.size()==3) f.target+=L" "+letter.substr(0,2);
+        if (name[0]) f.target+=L" ("+std::wstring(name)+L")"; if (system[0]) f.target+=L", "+std::wstring(system);
+    } else f.target=j->isRetry ? L"The same places as before" : L"";
     Release(parent);
-    if (spaceKnown) {
-        wchar_t free[48]; SizeText(free,48,available.QuadPart); lstrcatW(text,L"\r\nAvailable at destination: "); lstrcatW(text,free);
-        if (j->plannedBytes>available.QuadPart) lstrcatW(text,L"\r\nWARNING: source data exceeds available space. Skipping collisions may reduce the amount copied.");
-    } else lstrcatW(text,j->isRetry ? L"\r\nRetry uses original destinations, possibly on several volumes; free space is not aggregated." : L"\r\nDestination free space could not be checked.");
-    lstrcatW(text,L"\r\n\r\nCounts are estimates. Files can change after this scan. Named streams, allocation overhead, and directory metadata are not included in the size estimate. Copy jobs leave source files untouched; MOVE jobs remove only successfully verified sources.");
-    if (j->oversized) { wchar_t big[32]; Number(big,32,j->oversized); lstrcatW(text,L"\r\n\r\nWARNING: "); lstrcatW(text,big); lstrcatW(text,L" file(s) are 4 GB or larger, but the destination drive uses FAT32, which cannot store them. They will fail. Use an NTFS or exFAT drive for these files."); }
-    if (j->scanErrors) lstrcatW(text,L"\r\nSome paths could not be inspected or have incompatible destination objects. Those items may fail during copying.");
-    if (j->moving) lstrcatW(text,L"\r\n\r\nMOVE: each source file is removed permanently only after its destination commits, then all bytes/streams are reverified under stable handles. Skipped/failed sources remain. Cancel cannot restore sources already moved. Empty source folders are removed only if all their contents moved. On the same drive, files are moved by renaming them in place; nothing is copied.");
-    j->reviewAccepted=ShowTransferReview(j,text);
-    Release(text);
+    const auto note=[&f](int level,std::wstring text) { f.notes.push_back({level,std::move(text)}); };
+    if (f.spaceKnown && f.planned>f.free) note(progress_card::Bad,L"The files need more space than the destination has. It can still fit when files that already exist are skipped.");
+    if (j->oversized) note(progress_card::Bad,Counted(j->oversized,L" file is",L" files are")+L" 4 GB or larger. The destination uses FAT32, which cannot store them, so they will fail. Use an NTFS or exFAT drive for them.");
+    if (j->scanErrors) note(progress_card::Warn,Counted(j->scanErrors,L" item",L" items")+L" could not be read, or something of another kind has the same name at the destination. These may fail.");
+    if (j->scanSkipped) note(progress_card::Warn,Counted(j->scanSkipped,L" item",L" items")+(j->moving ? L" will stay where they are: links, encrypted files, or files that are only online." : L" cannot be copied: encrypted files, files that are only online, or links that lead nowhere. The list at the end names them."));
+    if (j->listingIncomplete) note(progress_card::Warn,L"The folder list was not complete when you selected. Only the items you saw and selected are included.");
+    if (j->turn && app.job && WaitingJob(j->id)) {
+        const auto why=WhyWait(j); f.beside=true; f.mayStart=why.empty(); f.startFirst=f.mayStart;
+        const auto shares=[&](const Job* other) { if (ShareDrive(j,other)) f.startFirst=false; }; shares(app.job); for (const auto& p:parked) shares(p.job);
+        note(progress_card::Info,!f.mayStart ? why : f.startFirst ? L"Another transfer is running on other drives. This one can start now without slowing it down." : L"Another transfer uses the same drive. Side by side both are usually slower, so waiting in the queue is the better choice.");
+    } else if (j->turn) note(progress_card::Info,L"It starts by itself when the transfers before it have finished. They can still change the free space.");
+    if (j->recoveryCopy) note(progress_card::Warn,L"These items failed in a move. Now they are only copied: the originals stay. Delete those yourself when the copies are right.");
+    if (j->moving) note(progress_card::Info,L"Each original is removed for good once its copy was written and checked. Skipped and failed originals stay. Cancel does not bring moved files back.");
+    for (auto name_:categoryNames) f.categories.push_back(name_);
+    return f;
+}
+static transfer_review::State ReviewState(const Job* j) {
+    transfer_review::State s; s.facts=ReviewFacts(j); s.verify=j->verify || s.facts.verifyLocked;
+    s.policy=j->askOnConflict ? 0 : j->replace ? 1 : j->conflictChoice==ConflictChoice::KeepBoth ? 3 : j->conflictChoice==ConflictChoice::UpdateNewer ? 4 : j->conflictChoice==ConflictChoice::RenameOld ? 5 : 2;
+    for (int i=1;i<static_cast<int>(sizeof(categoryPatterns)/sizeof(categoryPatterns[0]));++i) if (Equal(j->filter,categoryPatterns[i])) { s.category=i; break; }
+    s.canceled=[j] { return j->canceled!=0; }; return s;
+}
+static void ApplyReview(const transfer_review::State& s,Job* j) {
+    j->reviewAccepted=s.accepted && !j->canceled; if (!s.accepted) return;
+    j->askOnConflict=s.policy==0; j->replace=s.policy==1; j->conflictChoice=policyChoices[s.policy]; j->filter=categoryPatterns[s.category]; j->verify=s.verify;
+}
+static bool ReviewJob(Job* j) { // true: start it beside the running ones
+    CloseHistory();
+    for (int i=0;i<15 && !Counted(j) && !j->canceled;++i) Sleep(10); // a small selection is counted by then and needs no counting stage
+    const bool counted=Counted(j); auto state=ReviewState(j);
+    if (!counted) {
+        state.counting=true; transfer_review::whileCounting(state.facts); CountFacts(state.facts,j,true);
+        state.count=[j](transfer_review::Facts& f) { if (!Counted(j)) { CountFacts(f,j,true); return false; } f=ReviewFacts(j); return true; };
+    }
+    if (HWND dialog=transfer_review::create(app.window,state)) RunOver(dialog,state.done,transfer_review::firstFocus(state));
+    ApplyReview(state,j); HistoryAgain(); return state.now;
 }
 
+/* The main window is switched on first; otherwise Windows gives the keyboard to another program. */
+static void CloseOver(HWND h) { EnableWindow(app.window,TRUE); DestroyWindow(h); }
 struct InputState { const wchar_t* title; const wchar_t* initial; wchar_t result[260]; HWND edit; bool done,accepted; };
 static LRESULT CALLBACK InputProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     auto state=reinterpret_cast<InputState*>(GetWindowLongPtrW(h,GWLP_USERDATA));
@@ -1744,22 +1889,36 @@ static LRESULT CALLBACK InputProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     }
     if (!state) return DefWindowProcW(h,message,w,l);
     if (message==WM_CREATE) {
-        HWND label=CreateWindowW(L"STATIC",L"Name",WS_CHILD|WS_VISIBLE,Scale(20),Scale(18),Scale(360),Scale(22),h,nullptr,app.instance,nullptr); SetFont(label);
-        state->edit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",state->initial,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,Scale(20),Scale(44),Scale(380),Scale(30),h,reinterpret_cast<HMENU>(10),app.instance,nullptr);
+        const bool flat=!app.highContrast; const DWORD drawn=flat ? BS_OWNERDRAW : 0; if (flat) CanvasFrame(h); // as Rename several items
+        HWND label=CreateWindowW(L"STATIC",L"Name",WS_CHILD|WS_VISIBLE,Scale(20),Scale(14),Scale(360),Scale(22),h,nullptr,app.instance,nullptr); SetFont(label);
+        state->edit=flat ? CreateWindowExW(0,L"EDIT",state->initial,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,Scale(29),Scale(45),Scale(362),Scale(18),h,reinterpret_cast<HMENU>(10),app.instance,nullptr)
+            : CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",state->initial,WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,Scale(20),Scale(40),Scale(380),Scale(30),h,reinterpret_cast<HMENU>(10),app.instance,nullptr);
         SetFont(state->edit); SendMessageW(state->edit,EM_SETLIMITTEXT,255,0);
-        HWND ok=CreateWindowW(L"BUTTON",L"Save",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_DEFPUSHBUTTON,Scale(214),Scale(94),Scale(90),Scale(30),h,reinterpret_cast<HMENU>(IDOK),app.instance,nullptr); SetFont(ok);
-        HWND cancel=CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|WS_TABSTOP,Scale(312),Scale(94),Scale(88),Scale(30),h,reinterpret_cast<HMENU>(IDCANCEL),app.instance,nullptr); SetFont(cancel);
+        HWND ok=CreateWindowW(L"BUTTON",L"Create",WS_CHILD|WS_VISIBLE|WS_TABSTOP|(flat ? drawn : BS_DEFPUSHBUTTON),Scale(214),Scale(98),Scale(90),Scale(32),h,reinterpret_cast<HMENU>(IDOK),app.instance,nullptr); SetFont(ok);
+        HWND cancel=CreateWindowW(L"BUTTON",L"Cancel",WS_CHILD|WS_VISIBLE|WS_TABSTOP|drawn,Scale(312),Scale(98),Scale(88),Scale(32),h,reinterpret_cast<HMENU>(IDCANCEL),app.instance,nullptr); SetFont(cancel);
+        if (flat) { TrackHover(ok); TrackHover(cancel); }
         SetFocus(state->edit); SendMessageW(state->edit,EM_SETSEL,0,-1); return 0;
     }
     if (message==WM_COMMAND) {
         if (LOWORD(w)==IDOK) {
             GetWindowTextW(state->edit,state->result,260);
-            if (!IsSafeName(state->result)) { UiAsk(h,L"Enter a valid file or folder name, without a path or reserved Windows name.",L"Check the name",MB_OK|MB_ICONWARNING); return 0; }
-            state->accepted=true; state->done=true; DestroyWindow(h); return 0;
+            if (!IsSafeName(state->result)) { UiAsk(h,L"Enter a valid file or folder name, without a path or reserved Windows name.",L"Check the name",MB_OK|MB_ICONWARNING); SetFocus(state->edit); return 0; }
+            state->accepted=true; state->done=true; CloseOver(h); return 0;
         }
-        if (LOWORD(w)==IDCANCEL) { state->done=true; DestroyWindow(h); return 0; }
+        if (LOWORD(w)==IDCANCEL) { state->done=true; CloseOver(h); return 0; }
+        if ((HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS) && !app.highContrast) { InvalidateRect(h,nullptr,FALSE); return 0; } // the field frame follows the focus
     }
-    if (message==WM_CLOSE) { state->done=true; DestroyWindow(h); return 0; }
+    if (message==WM_CLOSE) { state->done=true; CloseOver(h); return 0; }
+    if (message==DM_GETDEFID) return MAKELRESULT(IDOK,DC_HASDEFID); // Enter in the field, though the drawn button has no default style
+    if (message==WM_CTLCOLORSTATIC) { SetBkColor(reinterpret_cast<HDC>(w),app.highContrast ? GetSysColor(COLOR_WINDOW) : SURFACE); if (!app.highContrast) SetTextColor(reinterpret_cast<HDC>(w),MUTED);
+        return reinterpret_cast<LRESULT>(app.highContrast ? GetSysColorBrush(COLOR_WINDOW) : app.white); }
+    if (!app.highContrast && message==WM_ERASEBKGND) return 1;
+    if (!app.highContrast && message==WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps); RECT c={}; GetClientRect(h,&c); HBRUSH ground=CreateSolidBrush(CANVAS); FillRect(dc,&c,ground); DeleteObject(ground);
+        FillRound(dc,RECT{Scale(10),Scale(6),c.right-Scale(10),Scale(84)},Scale(8),SURFACE,ColorRef(UiColors().hairline));
+        PaintField(dc,RECT{Scale(20),Scale(38),Scale(400),Scale(70)},Scale(5),GetFocus()==state->edit,true,Scale(2)); EndPaint(h,&ps); return 0;
+    }
+    if (!app.highContrast && message==WM_DRAWITEM) { auto d=reinterpret_cast<DRAWITEMSTRUCT*>(l); PaintButton(d,app.font,app.bold,Scale(6),CANVAS,d->CtlID==IDOK,false,HotButton(d->hwndItem)); return TRUE; }
     return DefWindowProcW(h,message,w,l);
 }
 static bool AskName(const wchar_t* title,const wchar_t* initial,wchar_t* result) {
@@ -1777,79 +1936,24 @@ static bool AskName(const wchar_t* title,const wchar_t* initial,wchar_t* result)
     if (state.accepted) CopyText(result,260,state.result);
     return state.accepted;
 }
-// "4.2 MB, modified 12/22/2026 11:15 AM", so the technician can tell which file is the one to keep.
-static void FileFacts(const wchar_t* path,wchar_t* out,unsigned capacity) {
-    CopyText(out,capacity,L"Size and date could not be read");
-    WIN32_FILE_ATTRIBUTE_DATA data={}; if (!GetFileAttributesExW(path,GetFileExInfoStandard,&data)) return;
-    wchar_t size[48]={},date[80]={},time[48]={}; FILETIME local={}; SYSTEMTIME st={};
-    SizeText(size,48,(static_cast<ULONGLONG>(data.nFileSizeHigh)<<32)|data.nFileSizeLow);
-    if (!FileTimeToLocalFileTime(&data.ftLastWriteTime,&local) || !FileTimeToSystemTime(&local,&st)) { CopyText(out,capacity,size); return; }
-    GetDateFormatW(LOCALE_USER_DEFAULT,DATE_SHORTDATE,&st,nullptr,date,80); GetTimeFormatW(LOCALE_USER_DEFAULT,0,&st,nullptr,time,48);
-    _snwprintf_s(out,capacity,_TRUNCATE,L"%ls, modified %ls %ls",size,date,time);
+static transfer_conflict::Side FileSide(const wchar_t* path,FILETIME& written) {
+    transfer_conflict::Side s; written={}; s.folder=Shown(path); s.folder.resize(Leaf(s.folder.c_str())-s.folder.c_str());
+    WIN32_FILE_ATTRIBUTE_DATA data={}; SYSTEMTIME st={}; if (!GetFileAttributesExW(path,GetFileExInfoStandard,&data)) { s.written=L"Size and date could not be read"; return s; }
+    s.size=Sized((static_cast<ULONGLONG>(data.nFileSizeHigh)<<32)|data.nFileSizeLow);
+    if (!localTime(data.ftLastWriteTime,st)) { s.written=L"No date"; return s; }
+    wchar_t date[80]={},time[48]={}; GetDateFormatW(LOCALE_USER_DEFAULT,DATE_SHORTDATE,&st,nullptr,date,80); GetTimeFormatW(LOCALE_USER_DEFAULT,TIME_NOSECONDS,&st,nullptr,time,48);
+    written=data.ftLastWriteTime; s.written=std::wstring(date)+L" "+time; return s;
 }
-static LRESULT CALLBACK ConflictProc(HWND h,UINT message,WPARAM w,LPARAM l) {
-    auto request=reinterpret_cast<ConflictRequest*>(GetWindowLongPtrW(h,GWLP_USERDATA));
-    if (message==WM_CTLCOLORSTATIC) { SetBkColor(reinterpret_cast<HDC>(w),GetSysColor(COLOR_WINDOW)); SetTextColor(reinterpret_cast<HDC>(w),GetSysColor(COLOR_WINDOWTEXT)); return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_WINDOW)); } // no gray strips behind the text
-    if (message==WM_NCCREATE) {
-        request=static_cast<ConflictRequest*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
-        SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(request));
-    }
-    if (!request) return DefWindowProcW(h,message,w,l);
-    if (message==WM_CREATE) {
-        RECT inside={}; GetClientRect(h,&inside); const int text=inside.right-Scale(36);
-        HWND label=CreateWindowW(L"STATIC",L"A destination file already exists. Apply one answer to the rest of this job.",WS_CHILD|WS_VISIBLE|SS_NOPREFIX,Scale(18),Scale(18),text,Scale(36),h,nullptr,app.instance,nullptr); SetFont(label,app.bold);
-        wchar_t name[360]=L"File: "; lstrcpynW(name+6,Leaf(request->source),354);
-        label=CreateWindowW(L"STATIC",name,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_ENDELLIPSIS,Scale(18),Scale(59),text,Scale(25),h,nullptr,app.instance,nullptr); SetFont(label);
-        wchar_t source[768]=L"From: ",destination[768]=L"To: ";
-        wchar_t* from=DriveLetterPath(request->source); wchar_t* to=DriveLetterPath(request->destination);
-        lstrcpynW(source+6,from ? from : request->source,762); lstrcpynW(destination+4,to ? to : request->destination,764);
-        Release(from); Release(to);
-        wchar_t facts[2][200]={}; FileFacts(request->source,facts[0],200); FileFacts(request->destination,facts[1],200);
-        label=CreateWindowW(L"STATIC",source,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_PATHELLIPSIS,Scale(18),Scale(90),text,Scale(22),h,nullptr,app.instance,nullptr); SetFont(label,app.small);
-        label=CreateWindowW(L"STATIC",destination,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_PATHELLIPSIS,Scale(18),Scale(140),text,Scale(22),h,nullptr,app.instance,nullptr); SetFont(label,app.small);
-        for (int i=0;i<2;++i) { label=CreateWindowW(L"STATIC",facts[i],WS_CHILD|WS_VISIBLE|SS_NOPREFIX|SS_ENDELLIPSIS,Scale(18),Scale(112+i*50),text,Scale(22),h,nullptr,app.instance,nullptr); SetFont(label,app.small); }
-        const int across=text>=Scale(594) ? 4 : 2; // two rows of buttons when the screen is too narrow for one
-        const wchar_t* captions[]={L"Overwrite all",L"Skip all",L"Keep both",L"Cancel job"};
-        for (int i=0;i<4;++i) {
-            HWND button=CreateWindowW(L"BUTTON",captions[i],WS_CHILD|WS_VISIBLE|WS_TABSTOP|(i==1 ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON),Scale(18+i%across*151),Scale(202+i/across*40),Scale(141),Scale(32),h,reinterpret_cast<HMENU>(static_cast<INT_PTR>(400+i)),app.instance,nullptr);
-            SetFont(button); if (i==1) SetFocus(button);
-        }
-        return 0;
-    }
-    if (message==WM_COMMAND) {
-        int id=LOWORD(w);
-        if (id>=400 && id<=403) {
-            const ConflictChoice choices[]={ConflictChoice::OverwriteAll,ConflictChoice::SkipAll,ConflictChoice::KeepBoth,ConflictChoice::Cancel};
-            request->choice=choices[id-400]; request->done=true; DestroyWindow(h); return 0;
-        }
-        if (id==IDCANCEL) { request->choice=ConflictChoice::Cancel; request->done=true; DestroyWindow(h); return 0; }
-        if (id==IDOK) { request->choice=ConflictChoice::SkipAll; request->done=true; DestroyWindow(h); return 0; }
-    }
-    if (message==WM_CLOSE) { request->choice=ConflictChoice::Cancel; request->done=true; DestroyWindow(h); return 0; }
-    return DefWindowProcW(h,message,w,l);
+static transfer_conflict::State ConflictState(const ConflictRequest* request,bool moving) {
+    transfer_conflict::State s; s.name=Leaf(request->source); s.moving=moving; FILETIME fresh={},there={}; s.fresh=FileSide(request->source,fresh); s.there=FileSide(request->destination,there);
+    const auto ticks=[](const FILETIME& f) { return (static_cast<ULONGLONG>(f.dwHighDateTime)<<32)|f.dwLowDateTime; }; const ULONGLONG a=ticks(fresh),b=ticks(there);
+    if (a && b) transfer_conflict::tags(s,folder_compare::newer(fresh,there),(a>b ? a-b : b-a)/10000000);
+    return s;
 }
-static void AskConflict(ConflictRequest* request) {
-    RECT main; GetWindowRect(app.window,&main); EnableWindow(app.window,FALSE);
-    MONITORINFO screen={sizeof(screen)}; RECT work=main;
-    if (GetMonitorInfoW(MonitorFromWindow(app.window,MONITOR_DEFAULTTONEAREST),&screen)) work=screen.rcWork;
-    const int room=work.right-work.left,wide=room<Scale(658) ? room : Scale(658),tall=Scale(wide<Scale(658) ? 327 : 287);
-    int x=main.left+(main.right-main.left-wide)/2,y=main.top+(main.bottom-main.top-tall)/2;
-    if (x>work.right-wide) x=work.right-wide; if (x<work.left) x=work.left;
-    if (y>work.bottom-tall) y=work.bottom-tall; if (y<work.top) y=work.top;
-    HWND dialog=CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereConflictDialog",L"Fixmere - File Conflict",WS_CAPTION|WS_SYSMENU|WS_POPUP|WS_VISIBLE,
-        x,y,wide,tall,app.window,nullptr,app.instance,request);
-    if (!dialog) request->choice=ConflictChoice::Cancel;
-    else {
-        MSG message={};
-        while (!request->done && GetMessageW(&message,nullptr,0,0)>0) {
-            if(RouteSystemOverviewMessage(message))continue;
-            if ((message.hwnd==dialog || IsChild(dialog,message.hwnd)) && message.message==WM_KEYDOWN && message.wParam==VK_RETURN) {
-                int id=GetDlgCtrlID(GetFocus());
-                SendMessageW(dialog,WM_COMMAND,static_cast<WPARAM>(id>=400 && id<=403 ? id : 401),0);
-            } else if (!IsDialogMessageW(dialog,&message)) { TranslateMessage(&message); DispatchMessageW(&message); }
-        }
-    }
-    EnableWindow(app.window,TRUE); SetActiveWindow(app.window);
+static void AskConflict(ConflictRequest* request,bool moving) {
+    auto state=ConflictState(request,moving); HWND dialog=transfer_conflict::create(app.window,state);
+    if (dialog) RunOver(dialog,state.done,state.cards[state.policy]); // arrows choose, Enter goes on with the chosen answer
+    request->choice=state.accepted ? policyChoices[state.policy] : ConflictChoice::Cancel;
 }
 static void NewFolder() {
     if (app.job) return;
@@ -1857,7 +1961,7 @@ static void NewFolder() {
     wchar_t name[260]={}; if (!AskName(L"Fixmere - New Folder",L"New folder",name)) return;
     wchar_t* root=CanonicalDirectory(app.panes[app.active].path);
     wchar_t* path=root ? Join(root,name) : nullptr;
-    if (!path || !CreateDirectoryW(path,nullptr)) Alert(L"The folder could not be created.",GetLastError());
+    if (!path || !CreateDirectoryW(path,nullptr)) Alert(L"The folder could not be created.",GetLastError()); else { markNext=name; Status(L"Folder created."); }
     Release(path); Release(root); RefreshAll();
 }
 // Multi-rename (Rename with several items selected): a pattern, find / replace and a counter, previewed live. Rename stays
@@ -1956,10 +2060,10 @@ static LRESULT CALLBACK RenameProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if (message==WM_COMMAND) {
         if (HIWORD(w)==EN_CHANGE && LOWORD(w)>=10 && LOWORD(w)<=13) { PreviewRename(s); return 0; }
         if ((HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS) && !app.highContrast) { InvalidateRect(h,nullptr,FALSE); return 0; } // the field frame follows the focus
-        if (LOWORD(w)==IDOK && rename_pattern::ready(s->plan)) { s->accepted=true; s->done=true; DestroyWindow(h); return 0; }
-        if (LOWORD(w)==IDCANCEL) { s->done=true; DestroyWindow(h); return 0; }
+        if (LOWORD(w)==IDOK && rename_pattern::ready(s->plan)) { s->accepted=true; s->done=true; CloseOver(h); return 0; }
+        if (LOWORD(w)==IDCANCEL) { s->done=true; CloseOver(h); return 0; }
     }
-    if (message==WM_CLOSE) { s->done=true; DestroyWindow(h); return 0; }
+    if (message==WM_CLOSE) { s->done=true; CloseOver(h); return 0; }
     if (message==WM_CTLCOLORSTATIC) { SetBkColor(reinterpret_cast<HDC>(w),app.highContrast ? GetSysColor(COLOR_WINDOW) : SURFACE); if (!app.highContrast) SetTextColor(reinterpret_cast<HDC>(w),MUTED);
         return reinterpret_cast<LRESULT>(app.highContrast ? GetSysColorBrush(COLOR_WINDOW) : app.white); } // labels on the white card
     if (!app.highContrast && message==WM_ERASEBKGND) return 1;
@@ -1977,9 +2081,16 @@ static LRESULT CALLBACK RenameProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if (!app.highContrast && message==WM_DRAWITEM) { auto d=reinterpret_cast<DRAWITEMSTRUCT*>(l); PaintButton(d,s->font,s->bold,RenameScale(s,6),CANVAS,d->CtlID==IDOK,false,HotButton(d->hwndItem)); return TRUE; }
     return DefWindowProcW(h,message,w,l);
 }
-static bool ApplyRenames(const wchar_t* directory,const std::vector<std::wstring>& from,const std::vector<std::wstring>& to,const std::vector<ReviewedRename>& reviewed) {
-    std::vector<ReviewedRename> expected;std::vector<const wchar_t*> a,b; for (size_t i=0;i<from.size();++i) if (from[i]!=to[i]) { a.push_back(from[i].c_str()); b.push_back(to[i].c_str());expected.push_back(reviewed[i]); }
-    return a.empty() || RenameMany(directory,static_cast<unsigned>(a.size()),a.data(),b.data(),expected.data());
+static bool ApplyRenames(const wchar_t* directory,const std::vector<std::wstring>& from,const std::vector<std::wstring>& to,std::vector<ReviewedRename>& reviewed) {
+    std::vector<ReviewedRename> expected;std::vector<size_t> at;std::vector<const wchar_t*> a,b; for (size_t i=0;i<from.size();++i) if (from[i]!=to[i]) { a.push_back(from[i].c_str()); b.push_back(to[i].c_str());expected.push_back(reviewed[i]);at.push_back(i); }
+    if (a.empty()) return true;
+    const bool ok=RenameMany(directory,static_cast<unsigned>(a.size()),a.data(),b.data(),expected.data()); const DWORD error=GetLastError();
+    for (size_t i=0;i<at.size();++i) reviewed[at[i]].identity=expected[i].identity; // Undo expects these
+    SetLastError(error); return ok;
+}
+static const wchar_t* RenameFailure(bool undo,DWORD error) {
+    if (error==ERROR_PARTIAL_COPY) return L"Renaming failed, and some items could not get their earlier names back. They are named .fixmere-rename-<number>.tmp in this folder; rename them by hand.";
+    return undo ? L"The earlier names could not be given back: an item changed, is in use, or a name is taken. Nothing was changed." : L"Nothing was renamed: an item changed, is in use, or a new name is already taken. Every item keeps its earlier name.";
 }
 static void MultiRename() {
     Pane& p=app.panes[app.active]; RenameState state={};
@@ -1991,7 +2102,8 @@ static void MultiRename() {
     // Every other name in the folder (not only the rows shown under a filter), so a clash is caught before renaming.
     auto pattern=Join(directory,L"*"); WIN32_FIND_DATAW data={}; HANDLE find=pattern ? FindFirstFileW(pattern,&data) : INVALID_HANDLE_VALUE; Release(pattern);
     if (find!=INVALID_HANDLE_VALUE) {
-        do { if (Equal(data.cFileName,L".") || Equal(data.cFileName,L"..")) continue; bool selected=false; for (auto& n:state.names) selected|=rename_pattern::same(n,data.cFileName); if (!selected) state.others.push_back(data.cFileName); } while (FindNextFileW(find,&data));
+        const std::set<std::wstring,rename_pattern::Order> selected(state.names.begin(),state.names.end());
+        do { if (Equal(data.cFileName,L".") || Equal(data.cFileName,L"..")) continue; if (!selected.count(data.cFileName)) state.others.push_back(data.cFileName); } while (FindNextFileW(find,&data));
         FindClose(find);
     }
     static bool registered=false;
@@ -2008,116 +2120,152 @@ static void MultiRename() {
     if (state.accepted) {
         std::vector<std::wstring> from,to; for (auto& planned:state.plan) { from.push_back(planned.from); to.push_back(planned.to); }
         if (ApplyRenames(directory,from,to,reviewed)) { ClearRenameReview(lastRename.reviewed);Release(lastRename.directory); lastRename.directory=directory;directory=nullptr; lastRename.shown=p.path; lastRename.from=from; lastRename.to=to;lastRename.reviewed=std::move(reviewed); }
-        else if (GetLastError()==ERROR_PARTIAL_COPY) Alert(L"Renaming failed, and some items could not get their earlier names back. They are named .fixmere-rename-<number>.tmp in this folder; rename them by hand.",ERROR_PARTIAL_COPY);
-        else Alert(L"Nothing was renamed: an item changed, is in use, or a new name is already taken. Every item keeps its earlier name.",GetLastError());
+        else { const DWORD error=GetLastError(); Alert(RenameFailure(false,error),error); }
+        if (!directory) Status((Counted(lastRename.from.size(),L" item",L" items")+L" renamed. Ctrl+Z takes it back.").c_str());
     }
     ClearRenameReview(reviewed);Release(directory); RefreshAll();
 }
 static void UndoRename() {
     if (app.job) return;
-    if (!lastRename.directory) { Status(L"There is no multi-rename to undo in this session."); return; }
+    if (!lastRename.directory) { Status(L"Only Rename several can be undone, and none was done since Files was opened."); return; }
     wchar_t text[1200]; swprintf_s(text,1200,L"Give the %u renamed items in %ls their earlier names?",static_cast<unsigned>(lastRename.from.size()),lastRename.shown.empty()?lastRename.directory:lastRename.shown.c_str());
     if (UiAsk(app.window,text,L"Undo rename",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) return;
-    if (ApplyRenames(lastRename.directory,lastRename.to,lastRename.from,lastRename.reviewed)) { Release(lastRename.directory); lastRename.directory=nullptr; lastRename.from.clear(); lastRename.to.clear();ClearRenameReview(lastRename.reviewed); }
-    else Alert(L"The earlier names could not be given back: an item changed, is in use, or a name is taken. Nothing was changed.",GetLastError());
+    if (ApplyRenames(lastRename.directory,lastRename.to,lastRename.from,lastRename.reviewed)) { Status((Counted(lastRename.from.size(),L" item has its",L" items have their")+L" earlier name again.").c_str()); Release(lastRename.directory); lastRename.directory=nullptr; lastRename.from.clear(); lastRename.to.clear();ClearRenameReview(lastRename.reviewed); }
+    else { const DWORD error=GetLastError(); Alert(RenameFailure(true,error),error); }
     RefreshAll();
 }
+// One item is renamed in its row, as in Windows: Enter or a click elsewhere takes the name, Esc keeps the old one.
+static struct { ReviewedRename target; unsigned pane; bool active,typed; std::wstring name,folder; } inlineRename={};
+static void EndInlineRename() { FreeReviewedRename(inlineRename.target); inlineRename.active=inlineRename.typed=false; }
+static bool EditName(int row,const std::wstring& text) {
+    HWND list=app.panes[inlineRename.pane].list; inlineRename.active=true; SetFocus(list); ListView_EnsureVisible(list,row,FALSE);
+    HWND edit=ListView_EditLabel(list,row); if (!edit) { EndInlineRename(); return false; }
+    SendMessageW(edit,EM_SETLIMITTEXT,255,0); SetWindowTextW(edit,text.c_str());
+    const size_t dot=inlineRename.target.identity.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY ? std::wstring::npos : text.rfind(L'.'); // a new name for a file keeps its extension
+    SendMessageW(edit,EM_SETSEL,0,dot==std::wstring::npos || !dot ? -1 : static_cast<LPARAM>(dot)); return true;
+}
+// Runs after the list has closed its field: the folder is read again here.
+static void FinishInlineRename() {
+    if (!inlineRename.typed) return;
+    inlineRename.typed=false; const std::wstring name=inlineRename.name,old=Leaf(inlineRename.target.path); DWORD error=0;
+    if (name==old) { EndInlineRename(); return; }
+    if (IsSafeName(name.c_str()) && ApplyReviewedRename(inlineRename.target,name.c_str())) { const unsigned pane=inlineRename.pane; EndInlineRename(); if (pane==app.active) markNext=name; Status(L"Renamed."); RefreshAll(); return; }
+    error=GetLastError();
+    if (!IsSafeName(name.c_str())) UiAsk(app.window,L"Enter a valid file or folder name, without a path or reserved Windows name.",L"Check the name",MB_OK|MB_ICONWARNING);
+    else Alert(error==ERROR_ALREADY_EXISTS || error==ERROR_FILE_EXISTS ? L"This name is already in use. Choose another one." : L"The item could not be renamed.",error);
+    Pane& p=app.panes[inlineRename.pane]; int row=-1; if (inlineRename.folder==p.path) for (int i=0;row<0 && i<static_cast<int>(p.count);++i) if (auto e=GetEntry(p,i); e && old==e->name) row=i;
+    if (row<0) EndInlineRename(); else EditName(row,name); // the typed name stays for another try
+}
 static void Rename() {
-    if (app.job) return;
+    if (app.job || inlineRename.active || inlineRename.typed) return;
     if (!RequireFolder(app.active)) return;
     Pane& p=app.panes[app.active];
     if (ListView_GetSelectedCount(p.list)>1) { MultiRename(); return; }
     if (ListView_GetSelectedCount(p.list)!=1) { UiAsk(app.window,L"Select one item to rename.",L"Rename",MB_OK|MB_ICONINFORMATION); return; }
-    auto e=GetEntry(p,ListView_GetNextItem(p.list,-1,LVNI_SELECTED)); if (!e) return;
-    wchar_t initial[260]={},name[260]={};CopyText(initial,260,e->name);
-    auto path=Join(p.path,initial);ReviewedRename target={};
-    bool prepared=path && PrepareReviewedRename(path,target);DWORD error=GetLastError();Release(path);
-    if(!prepared){Alert(L"The selected item could not be prepared for rename.",error);FreeReviewedRename(target);return;}
-    if(AskName(L"Fixmere - Rename Item",initial,name) && !ApplyReviewedRename(target,name))
-        Alert(L"The item changed, became unavailable, or could not be renamed. Existing names are never overwritten.",GetLastError());
-    FreeReviewedRename(target);RefreshAll();
+    const int row=ListView_GetNextItem(p.list,-1,LVNI_SELECTED); auto e=GetEntry(p,row); if (!e) return;
+    auto path=Join(p.path,e->name); const bool prepared=path && PrepareReviewedRename(path,inlineRename.target); const DWORD error=GetLastError(); Release(path);
+    if (!prepared) { Alert(L"The selected item could not be prepared for rename.",error); return; }
+    inlineRename.pane=app.active; inlineRename.folder=p.path; EditName(row,e->name);
 }
-static void ShowHelp() {
-    UiAsk(app.window,
-        L"Fixmere Files " FIXMERE_VERSION_TEXT L"\r\n\r\n"
-        L"Portable file browsing and verified copying for Windows and compatible WinPE.\r\n\r\n"
-        L"1. Open a source folder and a destination folder.\r\n"
-        L"2. Select items with Ctrl or Shift.\r\n"
-        L"3. Choose Copy A to B or Copy B to A, then review the job.\r\n\r\n"
-        L"Ctrl+C copies; Ctrl+X cuts; Ctrl+V pastes; Delete uses the Recycle Bin where the drive has one; Shift+Delete deletes permanently.\r\n"
-        L"Tools contains profile backups, history, recursive search, streams and existing shadow copies.\r\n"
-        L"View toggles logarithmic size graphs. F5 copies; F6 switches workspaces; F2 renames; F7 creates a folder.\r\n"
-        L"Split view toggles one/two panes (Ctrl+Shift+S), restoring the previous split layout. Drag dividers to resize.\r\n"
-        L"Folder trees toggle navigation sidebars; Transfers opens job settings and progress.\r\n"
-        L"Ctrl+T adds a tab; Ctrl+W closes it; Ctrl+Tab switches tabs.\r\n"
-        L"Alt+Left/Right navigates history; Ctrl+L edits the path.\r\n"
-        L"Ctrl+F filters names (press Enter); Ctrl+D adds a saved favorite.\r\n"
-        L"Ctrl+R refreshes; click Name, Size, or Modified to sort.\r\n"
-        L"Enter opens folders or associated files; Backspace goes up; Ctrl+A selects all.\r\n\r\n"
-        L"Drag files from Explorer onto a pane or folder. Ctrl+C copies files to the clipboard; Ctrl+V reviews the copy or move. Shift+Delete deletes permanently.\r\n"
-        L"File-list drops target the pane address; tree drops target that node. Dragging out hands copying to the receiving app. Alt+Enter opens Windows Properties.\r\n"
-        L"Folder sizes scans logical data in the background; gray >= sizes are incomplete. Failures shows manual retry paths.\r\n\r\n"
-        L"A read-only preflight reports file counts, estimated data size, and collisions before the transfer review. "
-        L"Verification reads every byte again and checks named data streams when supported. "
-        L"With Ask once selected, the first conflicting file prompts for Overwrite all, Skip all, or Keep both. The policy resets for the next job. "
-        L"View log opens the last saved log after a job finishes. Tabs, filters, favorites and layout are saved beside the EXE. Navigation history and retry queues last for this session. "
-        L"Cancel keeps completed files and removes the in-progress temporary file.\r\n\r\n"
-        L"This preview does not implement full security ACL preservation, "
-        L"locked-file backup, or work-order management. Links and encrypted files are skipped. Folder timestamps are preserved; folder permissions are not. Files copied from CD/DVD are made editable (read-only cleared). "
-        L"Do not treat it as a complete system-backup tool.\r\n\r\n"
-        L"No installer, account, network service, or expiration is required. Logs contain file paths and are saved in %LOCALAPPDATA%\\Fixmere\\Logs when enabled.",
-        L"About Fixmere Files",MB_OK|MB_ICONINFORMATION);
-}
+static void ShowHelp() { auto s=info_window::help(FIXMERE_VERSION_TEXT); if (HWND h=info_window::create(app.window,s)) RunOver(h,s.done,s.page); }
 
-struct DetailsState { HWND edit; bool done; };
-static LRESULT CALLBACK DetailsProc(HWND h,UINT message,WPARAM w,LPARAM l) {
-    auto state=reinterpret_cast<DetailsState*>(GetWindowLongPtrW(h,GWLP_USERDATA));
-    if (message==WM_NCCREATE) {
-        state=static_cast<DetailsState*>(reinterpret_cast<CREATESTRUCTW*>(l)->lpCreateParams);
-        SetWindowLongPtrW(h,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(state));
+// Logs hold \\?\\Volume{...}\\ paths, which stay right when a letter changes. People read D:\\.
+static std::wstring WithLetters(const wchar_t* text) {
+    std::wstring out; std::vector<std::pair<std::wstring,std::wstring>> known; constexpr size_t Root=49; // the \\?\\Volume{GUID}\\ part
+    for (const wchar_t* at=text;;) {
+        const wchar_t* next=wcsstr(at,L"\\\\?\\"); if (!next) return out+at;
+        out.append(at,next); at=next+4;
+        if (_wcsnicmp(at,L"Volume{",7) || wcsnlen(next,Root)<Root) { if (!_wcsnicmp(at,L"UNC\\",4)) { out+=L"\\\\"; at+=4; } continue; }
+        const std::wstring root(next,Root); size_t i=0; while (i<known.size() && known[i].first!=root) ++i;
+        if (i==known.size()) known.push_back({root,Shown(root.c_str())});
+        out+=known[i].second; at=next+Root;
     }
-    if (!state) return DefWindowProcW(h,message,w,l);
-    if (message==WM_CREATE) {
-        state->edit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_VSCROLL|WS_HSCROLL|ES_MULTILINE|ES_READONLY|ES_AUTOVSCROLL|ES_AUTOHSCROLL,0,0,1,1,h,nullptr,app.instance,nullptr);
-        SetFont(state->edit); SendMessageW(state->edit,EM_SETLIMITTEXT,2*1024*1024,0); return state->edit ? 0 : -1;
-    }
-    if (message==WM_CTLCOLOREDIT || message==WM_CTLCOLORSTATIC) {
-        SetTextColor(reinterpret_cast<HDC>(w),INK); SetBkColor(reinterpret_cast<HDC>(w),SURFACE); return reinterpret_cast<LRESULT>(app.white);
-    }
-    if (message==WM_SIZE) { MoveWindow(state->edit,0,0,LOWORD(l),HIWORD(l),TRUE); return 0; }
-    if (message==WM_CLOSE) { state->done=true; DestroyWindow(h); return 0; }
-    return DefWindowProcW(h,message,w,l);
 }
-static void ShowDetails() {
-    if (app.job) return;
-    if (!app.lastLog[0]) { Status(L"No saved transfer log is available yet. Enable Save transfer log before starting a job."); return; }
-    HANDLE file=CreateFileW(app.lastLog,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+static bool PutOnClipboard(HWND owner,const std::wstring& text) {
+    const SIZE_T bytes=(text.size()+1)*sizeof(wchar_t); HGLOBAL data=GlobalAlloc(GMEM_MOVEABLE,bytes); void* out=data ? GlobalLock(data) : nullptr; if (out) { memcpy(out,text.c_str(),bytes); GlobalUnlock(data); }
+    bool ok=out && OpenClipboard(owner); if (ok) { ok=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,data); CloseClipboard(); } if (!ok && data) GlobalFree(data); return ok;
+}
+// The failed files of a log that still wait for a retry.
+static std::vector<FailedItem> Waiting(const transfer_details::Report& report) {
+    std::vector<FailedItem> list; for (const auto& r:report.rows) { FailedItem item={}; item.source=const_cast<wchar_t*>(r.source.c_str()); item.destination=const_cast<wchar_t*>(r.destination.c_str()); if (r.kind==transfer_details::Failed && !r.source.empty() && HasFailure(app.failed,item)) list.push_back(item); }
+    for (size_t i=1;i<list.size();++i) list[i-1].next=&list[i]; return list;
+}
+static void ShowDetails(const wchar_t* log=app.lastLog,HWND owner=app.window) {
+    if (app.job && owner==app.window) return; // of the running transfer
+    if (!log[0]) { Status(L"No saved transfer log is available yet. Enable Save transfer log before starting a job."); return; }
+    HANDLE file=CreateFileW(log,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
     if (file==INVALID_HANDLE_VALUE) { Alert(L"The transfer log could not be opened.",GetLastError()); return; }
-    LARGE_INTEGER size={};
-    if (!GetFileSizeEx(file,&size)) { DWORD error=GetLastError(); CloseHandle(file); Alert(L"The transfer log could not be read.",error); return; }
-    DWORD length=size.QuadPart>1024*1024 ? 1024*1024 : static_cast<DWORD>(size.QuadPart),read=0;
-    auto bytes=static_cast<char*>(Allocate(static_cast<SIZE_T>(length)+1));
-    bool ok=bytes && ReadFile(file,bytes,length,&read,nullptr); CloseHandle(file);
-    if (!ok) { Release(bytes); Alert(L"The transfer log could not be read.",ERROR_READ_FAULT); return; }
-    int count=read ? MultiByteToWideChar(CP_UTF8,0,bytes,static_cast<int>(read),nullptr,0) : 0;
-    auto text=static_cast<wchar_t*>(Allocate((static_cast<SIZE_T>(count)+1)*sizeof(wchar_t)));
-    if (!text) { Release(bytes); return; }
-    if (count) MultiByteToWideChar(CP_UTF8,0,bytes,static_cast<int>(read),text,count);
-    Release(bytes); DetailsState state={}; RECT main; GetWindowRect(app.window,&main);
-    EnableWindow(app.window,FALSE);
-    HWND dialog=CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereTransferDetails",size.QuadPart>1024*1024 ? L"Fixmere - Transfer Details (first 1 MB; full log is saved beside the app)" : L"Fixmere - Transfer Details (saved log, read only)",
-        WS_OVERLAPPEDWINDOW|WS_VISIBLE,main.left+Scale(30),main.top+Scale(40),Scale(820),Scale(490),app.window,nullptr,app.instance,&state);
-    if (dialog) {
-        SetWindowTextW(state.edit,text); SetFocus(state.edit); MSG message={};
-        while (!state.done) {
-            int result=GetMessageW(&message,nullptr,0,0);
-            if (result<=0) { if (!result) PostQuitMessage(static_cast<int>(message.wParam)); break; }
-            if(RouteSystemOverviewMessage(message))continue;
-            if ((message.hwnd==dialog || IsChild(dialog,message.hwnd)) && message.message==WM_KEYDOWN && message.wParam==VK_ESCAPE) { SendMessageW(dialog,WM_CLOSE,0,0); continue; }
-            if (!RouteSystemOverviewMessage(message) && !IsDialogMessageW(dialog,&message)) { TranslateMessage(&message); DispatchMessageW(&message); }
-        }
+    constexpr LONGLONG Most=8*1024*1024; LARGE_INTEGER size={}; std::string bytes; DWORD read=0; bool ok=GetFileSizeEx(file,&size)!=FALSE; const bool cut=size.QuadPart>Most;
+    if (ok) { bytes.resize(size_t(std::min(size.QuadPart,Most))); ok=bytes.empty() || ReadFile(file,bytes.data(),DWORD(bytes.size()),&read,nullptr); } const DWORD error=ok ? 0 : GetLastError(); CloseHandle(file);
+    if (!ok) { Alert(L"The transfer log could not be read.",error); return; }
+    std::wstring text(size_t(read ? MultiByteToWideChar(CP_UTF8,0,bytes.data(),int(read),nullptr,0) : 0),0); if (!text.empty()) MultiByteToWideChar(CP_UTF8,0,bytes.data(),int(read),text.data(),int(text.size()));
+    std::vector<std::pair<std::wstring,std::wstring>> known; // one question per drive, not one per line
+    transfer_details::State s; s.report=transfer_details::read(text,[&](const std::wstring& path) {
+        constexpr size_t Root=49; if (path.compare(0,11,L"\\\\?\\Volume{")!=0 || path.size()<Root) return WithLetters(path.c_str());
+        const auto root=path.substr(0,Root); for (const auto& k:known) if (k.first==root) return k.second+path.substr(Root); known.push_back({root,WithLetters(root.c_str())}); return known.back().second+path.substr(Root); });
+    s.headline=transfer_details::headline(s.report); s.about=(s.report.ended.empty() ? std::wstring() : s.report.ended+L"    ")+log; if (cut) s.about=L"Only the first 8 MB of the log are shown. "+s.about;
+    auto waiting=owner==app.window ? Waiting(s.report) : std::vector<FailedItem>(); s.canRetry=!waiting.empty(); s.hasLog=true; s.copy=PutOnClipboard;
+    s.openLog=[path=std::wstring(log)](HWND h) { wchar_t windows[MAX_PATH]={}; GetSystemWindowsDirectoryW(windows,MAX_PATH); const auto editor=std::wstring(windows)+L"\\notepad.exe",argument=L"\""+path+L"\""; SHELLEXECUTEINFOW run={sizeof(run)}; run.hwnd=h; run.lpFile=editor.c_str(); run.lpParameters=argument.c_str(); run.nShow=SW_SHOWNORMAL; ui::shellRun(run); };
+    if (HWND h=transfer_details::create(owner,s)) RunOver(h,s.done,s.shown.empty() ? s.close : s.list,owner);
+    if (s.retry) RetryFailures(waiting.data());
+}
+static void SaveLog(HWND owner,const std::wstring& log) {
+    const HRESULT init=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED); IFileSaveDialog* d=nullptr; std::wstring path;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&d)))) {
+        IShellItem *documents=nullptr,*item=nullptr; if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_Documents,KF_FLAG_DEFAULT,nullptr,IID_PPV_ARGS(&documents)))) { d->SetDefaultFolder(documents); documents->Release(); }
+        const COMDLG_FILTERSPEC types[]={{L"Transfer log",L"*.log;*.txt"}}; d->SetFileTypes(1,types); const wchar_t* dot=wcsrchr(Leaf(log.c_str()),L'.'); d->SetDefaultExtension(dot ? dot+1 : L"txt"); d->SetFileName(Leaf(log.c_str())); d->SetTitle(L"Save transfer log");
+        DWORD options=0; d->GetOptions(&options); d->SetOptions(options|FOS_OVERWRITEPROMPT|FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST);
+        if (SUCCEEDED(d->Show(owner)) && SUCCEEDED(d->GetResult(&item))) { PWSTR chosen=nullptr; if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,&chosen))) { path=chosen; CoTaskMemFree(chosen); } item->Release(); }
+        d->Release();
     }
-    EnableWindow(app.window,TRUE); SetActiveWindow(app.window); Release(text);
+    if (SUCCEEDED(init)) CoUninitialize();
+    if (path.empty() || Equal(path.c_str(),log.c_str())) return;
+    if (!CopyFileW(log.c_str(),path.c_str(),FALSE)) { wchar_t error[768]={}; ErrorText(GetLastError(),error,768); UiAsk(owner,error,L"The log was not saved",MB_OK|MB_ICONWARNING); }
+}
+static std::wstring DurationText(ULONGLONG seconds) {
+    if (seconds<60) return std::to_wstring(seconds ? seconds : 1)+L" s";
+    if (seconds<3600) return std::to_wstring(seconds/60)+L" min"+(seconds<600 && seconds%60 ? L" "+std::to_wstring(seconds%60)+L" s" : L"");
+    return std::to_wstring(seconds/3600)+L" h "+std::to_wstring(seconds/60%60)+L" min";
+}
+static transfer_history::Row HistoryRow(const CompletedTransfer& t) {
+    transfer_history::Row r; r.id=t.id; r.moving=t.moving; r.repeatable=t.repeatable; r.source=t.source; r.destination=t.destination;
+    if (!t.log.empty() && GetFileAttributesW(t.log.c_str())!=INVALID_FILE_ATTRIBUTES) r.log=t.log;
+    const unsigned done=t.moving ? t.moved : t.copied; std::wstring good=Counted(done,t.moving ? L" file moved" : L" file copied",t.moving ? L" files moved" : L" files copied"); if (t.verified && done) good+=L" and verified";
+    const std::wstring skipped=t.skipped ? L", "+Counted(t.skipped,L" skipped",L" skipped") : L"";
+    if (t.disconnected) { r.tone=progress_card::Bad; r.result=L"The drive was disconnected, "+good+skipped; }
+    else if (t.errors) { r.tone=progress_card::Bad; r.result=Counted(t.errors,L" failed, ",L" failed, ")+good+skipped; }
+    else if (t.canceled) { r.tone=progress_card::Warn; r.result=L"Canceled, "+good+skipped; }
+    else if (t.incomplete || t.skipped) { r.tone=progress_card::Warn; r.result=L"Finished with exclusions: "+good+skipped; }
+    else { r.tone=done ? progress_card::Good : progress_card::Info; r.result=good; }
+    r.title=(t.items>1 ? std::to_wstring(t.items)+L" items from "+t.source : t.name.empty() ? t.source : t.name)+L" \u2192 "+t.destination;
+    SYSTEMTIME at={},today={}; GetLocalTime(&today); wchar_t clock[64]={},day[64]=L"today"; localTime(t.ended,at); GetTimeFormatW(LOCALE_USER_DEFAULT,TIME_NOSECONDS,&at,nullptr,clock,64);
+    if (at.wDay!=today.wDay || at.wMonth!=today.wMonth || at.wYear!=today.wYear) GetDateFormatW(LOCALE_USER_DEFAULT,DATE_SHORTDATE,&at,nullptr,day,64);
+    r.when=std::wstring(day)+L", "+clock; r.size=Sized(t.bytes); if (t.milliseconds) r.time=DurationText((t.milliseconds+500)/1000);
+    if (t.milliseconds>=500 && t.bytes) r.speed=Sized(t.bytes*1000/t.milliseconds)+L"/s";
+    r.failed=t.errors;
+    for (auto f=t.failures;f;f=f->next) {
+        r.retry=r.retry || HasFailure(app.failed,*f);
+        if (r.failures.size()<5) { wchar_t error[768]={}; ErrorText(f->error,error,768); r.failures.push_back({Shown(f->source),error}); }
+    }
+    return r;
+}
+static void ShowHistory() {
+    if (app.closing || historyWindow || !IsWindowEnabled(app.window)) return;
+    transfer_history::State state; state.revision=CompletedJobRevision; state.busy=[] { return app.job!=nullptr; };
+    state.load=[] { std::vector<transfer_history::Row> rows; for (const auto& t:CompletedTransfers()) rows.push_back(HistoryRow(t)); return rows; };
+    state.viewLog=[](HWND owner,const std::wstring& log) { ShowDetails(log.c_str(),owner); }; state.saveLog=SaveLog;
+    historyWindow=transfer_history::create(app.window,state);
+    if (historyWindow) RunOver(historyWindow,state.done,state.lines.empty() ? state.close : state.lines[0]);
+    historyWindow=nullptr;
+    if (app.closing || state.action==transfer_history::Do::Nothing || (app.job && (state.action==transfer_history::Do::Repeat || state.action==transfer_history::Do::Retry))) return;
+    if (state.action==transfer_history::Do::Repeat) {
+        if (auto job=RepeatCompletedJob(state.id)) { job->window=app.window; LaunchJob(job); } else Alert(L"This transfer cannot be repeated.",GetLastError());
+        return;
+    }
+    for (const auto& t:CompletedTransfers()) if (t.id==state.id) {
+        if (state.action==transfer_history::Do::Retry) RetryFailures(t.failures); else NewTab(app.active,state.action==transfer_history::Do::Source ? t.source.c_str() : t.destination.c_str());
+        return;
+    }
 }
 
 static void ResetTabFilters(Pane& p) {
@@ -2186,21 +2334,6 @@ static bool SaveCurrentWorkspace() {
     bool ok=complete && SaveWorkspace(state); DWORD error=complete ? GetLastError() : ERROR_NOT_ENOUGH_MEMORY;
     FreeSession(state); if (!ok) SetLastError(error); return ok;
 }
-static void ViewText(const wchar_t* title,const wchar_t* text) {
-    DetailsState state={}; RECT main; GetWindowRect(app.window,&main); EnableWindow(app.window,FALSE);
-    HWND dialog=CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereTransferDetails",title,WS_OVERLAPPEDWINDOW|WS_VISIBLE,
-        main.left+Scale(20),main.top+Scale(30),Scale(840),Scale(520),app.window,nullptr,app.instance,&state);
-    if (dialog) {
-        SetWindowTextW(state.edit,text); MSG message={};
-        while (!state.done) {
-            int result=GetMessageW(&message,nullptr,0,0); if (result<=0) { if (!result) PostQuitMessage(static_cast<int>(message.wParam)); break; }
-            if(RouteSystemOverviewMessage(message))continue;
-            if ((message.hwnd==dialog || IsChild(dialog,message.hwnd)) && message.message==WM_KEYDOWN && message.wParam==VK_ESCAPE) { SendMessageW(dialog,WM_CLOSE,0,0); continue; }
-            if (!RouteSystemOverviewMessage(message) && !IsDialogMessageW(dialog,&message)) { TranslateMessage(&message); DispatchMessageW(&message); }
-        }
-    }
-    EnableWindow(app.window,TRUE); SetActiveWindow(app.window);
-}
 static void ComputerOverview() {
 #ifdef FIXMERE_SYSTEM_OVERVIEW
     ShowSystemOverview(app.instance,app.window);
@@ -2208,86 +2341,161 @@ static void ComputerOverview() {
     MessageBoxW(app.window,L"Computer and storage overview is not included in this build.",L"Fixmere Files",MB_OK|MB_ICONINFORMATION);
 #endif
 }
-static bool AppendNote(wchar_t* text,unsigned capacity,unsigned& used,const wchar_t* value) {
-    unsigned n=Length(value); if (n>=capacity-used) return false;
-    CopyText(text+used,capacity-used,value); used+=n; return true;
-}
 static void ShowFailures() {
-    constexpr unsigned capacity=524288;
-    auto text=static_cast<wchar_t*>(Allocate(capacity*sizeof(wchar_t))); if (!text) return;
-    unsigned used=0; AppendNote(text,capacity,used,L"Manual retry queue - original destinations are retained.\r\nThe queue lasts for this app session. File paths are also recorded in each job log.\r\n\r\n");
+    transfer_details::State s; s.title=L"Fixmere Files - Failed items"; s.copy=PutOnClipboard;
     for (auto item=app.failed;item;item=item->next) {
-        wchar_t error[768]={}; ErrorText(item->error,error,768);
-        unsigned required=Length(item->source)+Length(item->destination)+Length(error)+128;
-        if (required>=capacity-used) { AppendNote(text,capacity,used,L"\r\nViewer limit reached; remaining items are still queued. See the full saved job logs.\r\n"); break; }
-        AppendNote(text,capacity,used,L"From: "); AppendNote(text,capacity,used,item->source);
-        if(item->fromMove)AppendNote(text,capacity,used,L"\r\nRetry policy: verified recovery copy; retain original source.");
-        AppendNote(text,capacity,used,L"\r\nTo: "); AppendNote(text,capacity,used,item->destination);
-        AppendNote(text,capacity,used,L"\r\nError: "); AppendNote(text,capacity,used,error); AppendNote(text,capacity,used,L"\r\n\r\n");
+        transfer_details::Row r; r.kind=transfer_details::Failed; transfer_details::split(Shown(item->source),r); r.where+=L"  \u2192  "+Shown(item->destination);
+        if (const auto* plain=transfer_details::reason(item->error)) r.what=plain; else { wchar_t error[768]={}; ErrorText(item->error,error,768); r.what=error; }
+        if (item->fromMove) r.what+=L" It was part of a move: a retry copies it and leaves the original.";
+        ++s.report.count[transfer_details::Failed]; s.report.rows.push_back(std::move(r));
     }
-    ViewText(L"Fixmere - Failed Items (read only)",text); Release(text);
+    s.headline=s.report.rows.empty() ? L"No failed files" : transfer_details::headline(s.report); s.about=s.report.rows.empty() ? L"Files a transfer could not copy appear here until you close Fixmere Files." : L"They wait here for a retry until you close Fixmere Files.";
+    s.canRetry=app.failed && !app.job;
+    if (HWND h=transfer_details::create(app.window,s)) RunOver(h,s.done,s.shown.empty() ? s.close : s.list);
+    if (s.retry) RetryFailures();
 }
 // The transfer on the shared progress card. Running: files done, current file and its own bar, then the figures
 // that fit beside the text (the panel keeps one row). Afterwards: the result line from the status text.
+static const wchar_t* finishedStatus=nullptr;
 static progress_card::Card TransferCard(int width) {
-    progress_card::Card c; wchar_t status[1400]={}; GetWindowTextW(app.current,status,1400); const JobUpdate& u=app.stats;
-    if (app.job && !app.haveStats) { wchar_t scan[256]={}; GetWindowTextW(app.summary,scan,256); c.title=L"Scanning selected items"; c.detail=scan; return c; }
+    progress_card::Card c; wchar_t status[1400]={}; if (finishedStatus) CopyText(status,1400,finishedStatus); else GetWindowTextW(app.current,status,1400); const JobUpdate& u=app.stats;
+    if (const Job* j=WaitingJob(peekId)) {
+        unsigned place=0; while (app.queued[place]!=j) ++place;
+        c.title=std::wstring(j->moving ? L"Move" : L"Copy")+L", waiting \u00b7 "+(place ? L"number "+std::to_wstring(place+1)+L" in line" : L"starts next");
+        c.detail=!peekNote.empty() ? peekNote : j->scanning || !j->reviewAccepted ? L"Its files are being checked" : Counted(j->plannedFiles,L" file, ",L" files, ")+Sized(j->plannedBytes)+L"  \u2192  "+Shown(j->destinationLabel);
+        return c;
+    }
+    if (app.job && !app.haveStats) { wchar_t scan[256]={}; GetWindowTextW(app.summary,scan,256); c.title=L"Scanning selected items"; if (app.queuedCount) c.title+=L" \u00b7 "+std::to_wstring(app.queuedCount)+L" waiting"; c.detail=scan; return c; }
     if (!app.job && !app.haveStats) { c.title=status; return c; }
     c.permille=u.plannedBytes ? static_cast<int>(RatioPixels(SaturatingSizeAdd(u.completedBytes,u.skippedBytes),u.plannedBytes,1000)) : app.job ? 0 : 1000;
     wchar_t a[32],b[32],text[160];
     if (app.job) {
         Number(a,32,u.copied+u.skipped+u.errors); Number(b,32,static_cast<unsigned>(u.plannedFiles));
         wsprintfW(text,L"%s %s of %s files",app.job->moving ? L"Moving" : L"Copying",a,b); c.title=text; c.detail=status; c.itemPermille=static_cast<int>(u.percent)*10;
-        if (app.queuedCount) { wsprintfW(text,L" \u00b7 %u queued",app.queuedCount); c.title+=text; }
+        if (app.queuedCount && !TabsShown()) { wsprintfW(text,L" \u00b7 %u waiting",app.queuedCount); c.title+=text; }
     } else { std::wstring line=app.result; const size_t bar=line.find(L" | "); c.title=line.substr(0,bar); if (bar!=std::wstring::npos) c.detail=line.substr(bar+3); c.tone=app.cardTone;
         if (status[0] && lstrcmpW(status,app.result)) c.detail=status; } // a newer message than the result
     const ULONGLONG rate=u.activeMilliseconds>=1000 ? u.completedBytes*1000/u.activeMilliseconds : 0; wchar_t speed[48]=L"-",left[48]=L"-",data[112];
-    if (rate && !(app.job && app.paused)) { SizeText(speed,48,rate); lstrcatW(speed,L"/s"); } // a paused copy has no speed
+    const ULONGLONG shown=app.job && speedTrace.Now() ? speedTrace.Now() : rate;
+    if (shown && !(app.job && app.paused)) { SizeText(speed,48,shown); lstrcatW(speed,L"/s"); } // a paused copy has no speed
     const ULONGLONG remaining=u.plannedBytes>u.completedBytes+u.skippedBytes ? u.plannedBytes-u.completedBytes-u.skippedBytes : 0;
     if (app.job && app.paused) CopyText(left,48,L"Paused");
     else if (app.job && rate && remaining) { const ULONGLONG s=remaining/rate; if (s>=3600) wsprintfW(left,L"%u h %u min",static_cast<unsigned>(s/3600),static_cast<unsigned>(s/60%60)); else if (s>=60) wsprintfW(left,L"about %u min",static_cast<unsigned>((s+30)/60)); else wsprintfW(left,L"%u s",static_cast<unsigned>(s)); }
-    wchar_t done[48],planned[48]; SizeText(done,48,u.completedBytes); SizeText(planned,48,u.plannedBytes); wsprintfW(data,L"%s of %s",done,planned);
+    wchar_t done[48],planned[48]; SizeText(done,48,u.completedBytes); SizeText(planned,48,u.plannedBytes);
+    for (wchar_t* size:{done,planned}) { wchar_t* dot=wcschr(size,L'.'); if (dot && dot-size>=3) { const wchar_t* unit=wcschr(dot,L' '); if (unit) memmove(dot,unit,(wcslen(unit)+1)*sizeof(wchar_t)); } } // "931 of 944 MB"
+    { wchar_t* unit=done; while (*unit && *unit!=L' ') ++unit; const wchar_t* same=planned; while (*same && *same!=L' ') ++same; if (!lstrcmpW(unit,same)) *unit=0; } // "45.0 of 45.0 GB" fits the column
+    wsprintfW(data,L"%s of %s",done,planned);
     Number(a,32,u.skipped); Number(b,32,u.errors); wsprintfW(text,L"%s \u00b7 %s",a,b);
     std::vector<progress_card::Figure> figures;
     if (u.skipped || u.errors) figures.push_back({L"Skipped \u00b7 errors",text,u.errors ? progress_card::Bad : progress_card::Warn});
     if (app.job) figures.push_back({L"Time left",left});
-    figures.push_back({L"Data",data}); figures.push_back({app.job ? L"Speed" : L"Average speed",speed});
+    figures.push_back({L"Data",data});
+    c.figures=figures; c.picture=speedTrace.Line().size()>1;
+    if (c.picture && progress_card::geometry(c,width).picture.w) return c; // the graph carries the speed
+    c.picture=false; figures.push_back({app.job ? L"Speed" : L"Average speed",speed});
     figures.resize(std::min<size_t>(figures.size(),static_cast<size_t>(progress_card::figuresThatFit(width,true)))); c.figures=figures; return c;
 }
+// "Speed", its value and the highest so far, then the line over the whole transfer: what is done is shaded, the rest is still empty.
+static void PaintSpeed(HDC dc,RECT r) {
+    wchar_t value[48]=L"-",high[72]=L"highest "; const JobUpdate& u=app.stats;
+    const ULONGLONG shown=app.job ? speedTrace.Now() : u.activeMilliseconds ? u.completedBytes*1000/u.activeMilliseconds : 0;
+    if (!(app.job && app.paused)) { SizeText(value,48,shown); lstrcatW(value,L"/s"); }
+    SizeText(high+8,48,app.job ? speedTrace.Highest() : std::max<ULONGLONG>(speedTrace.Highest(),shown)); /* a tiny copy ends before the first measurement */ lstrcatW(high,L"/s");
+    const auto text=[&](const wchar_t* s,int top,int height,HFONT font,COLORREF ink) { RECT t={r.left,r.top+Scale(top),r.left+Scale(116),r.top+Scale(top+height)};
+        HGDIOBJ old=SelectObject(dc,font); SetTextColor(dc,ink); DrawTextW(dc,s,-1,&t,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS); SelectObject(dc,old); };
+    text(app.job ? L"Speed" : L"Average speed",2,16,app.small,MUTED); text(value,18,20,app.bold,INK); text(high,38,16,app.small,MUTED);
+    const RECT plot={r.left+Scale(122),r.top+Scale(4),r.right-Scale(8),r.bottom-Scale(2)}; const auto& line=speedTrace.Line();
+    if (plot.right-plot.left<Scale(60) || line.size()<2 || !speedTrace.Highest()) return;
+    const UINT dpi=ui::dpi; const bool contrast=ui::highContrast; ui::dpi=app.dpi; ui::highContrast=app.highContrast;
+    const double w=plot.right-plot.left-Scale(4),h=plot.bottom-plot.top-Scale(6); const auto height=[&](ULONGLONG speed) { return plot.bottom-h*static_cast<double>(speed)/static_cast<double>(speedTrace.Highest()); };
+    const LONG reached=plot.left+static_cast<LONG>(w*line.back().at),level=static_cast<LONG>(height(shown));
+    if (!app.highContrast) { RECT done={plot.left,plot.top,reached,plot.bottom}; HBRUSH shade=CreateSolidBrush(RGB(233,244,242)); FillRect(dc,&done,shade); DeleteObject(shade); }
+    HPEN base=CreatePen(PS_SOLID,1,app.highContrast ? INK : ColorRef(UiColors().hairline)); HGDIOBJ old=SelectObject(dc,base);
+    const auto rule=[&](LONG x,LONG y,LONG x2,LONG y2) { MoveToEx(dc,x,y,nullptr); LineTo(dc,x2,y2); };
+    rule(plot.left,plot.bottom,plot.right,plot.bottom); rule(plot.right-1,plot.top,plot.right-1,plot.bottom); if (level>plot.top) rule(plot.left,level,plot.right,level); // the speed now
+    SelectObject(dc,old); DeleteObject(base);
+    graph::Trace trace; for (size_t i=0;i<line.size();++i) trace.add(plot.left+w*line[i].at,height(app.job && i+1==line.size() ? shown : line[i].speed));
+    graph::Style style; style.colour=graph::colour(graph::Metric::Disk); if (!app.highContrast) style.colour=RGB(28,125,115); style.now=app.job!=nullptr; graph::line(dc,plot.bottom,trace,style);
+    ui::dpi=dpi; ui::highContrast=contrast;
+}
 static void RoundFill(HDC dc,RECT r,int radius,COLORREF fill,COLORREF edge) { FillRound(dc,r,radius,fill,edge==CLR_NONE ? fill : edge); }
+// While a finished tab is open the card is drawn from its figures; everything is back before any message is handled.
+struct FinishedOnCard {
+    FinishedTab* tab=FinishedTransfer(peekId); Job* job=app.job; bool have=app.haveStats,paused=app.paused; std::wstring result;
+    FinishedOnCard() { if (tab) { result=app.result; Swap(); CopyText(app.result,1400,tab->result.c_str()); app.job=nullptr; app.haveStats=true; app.paused=false; finishedStatus=tab->result.c_str(); } }
+    ~FinishedOnCard() { if (tab) { Swap(); CopyText(app.result,1400,result.c_str()); app.job=job; app.haveStats=have; app.paused=paused; finishedStatus=nullptr; } }
+    FinishedOnCard(const FinishedOnCard&)=delete; FinishedOnCard& operator=(const FinishedOnCard&)=delete;
+private:
+    void Swap() { std::swap(app.stats,tab->stats); std::swap(app.cardTone,tab->tone); std::swap(speedTrace,tab->trace); }
+};
 static void PaintCard(DRAWITEMSTRUCT* d) {
+    FinishedOnCard finished;
     progress_card::Style style; style.dpi=app.dpi; style.title=app.bold; style.body=app.font; style.caption=app.small; style.strong=app.bold;
     style.back=SURFACE; style.ink=INK; style.muted=MUTED; style.track=ColorRef(UiColors().sizeTrack); style.highContrast=app.highContrast; style.round=RoundFill;
     const RECT r=d->rcItem; const int w=r.right-r.left,h=r.bottom-r.top; HDC mem=CreateCompatibleDC(d->hDC); HBITMAP bitmap=CreateCompatibleBitmap(d->hDC,w>0 ? w : 1,h>0 ? h : 1); HGDIOBJ old=SelectObject(mem,bitmap);
-    const auto card=TransferCard(MulDiv(w,96,static_cast<int>(app.dpi))); progress_card::draw(mem,RECT{0,0,w,h},card,style); BitBlt(d->hDC,r.left,r.top,w,h,mem,0,0,SRCCOPY);
+    const auto card=TransferCard(MulDiv(w,96,static_cast<int>(app.dpi))); progress_card::draw(mem,RECT{0,0,w,h},card,style);
+    if (const auto g=progress_card::geometry(card,MulDiv(w,96,static_cast<int>(app.dpi))).picture; g.w) PaintSpeed(mem,RECT{Scale(g.x),0,Scale(g.x+g.w),Scale(g.h)});
+    BitBlt(d->hDC,r.left,r.top,w,h,mem,0,0,SRCCOPY);
     SelectObject(mem,old); DeleteObject(bitmap); DeleteDC(mem);
 }
 // New figures: repaint, and give screen readers the same line (never from WM_DRAWITEM: setting the text repaints).
-static void RefreshCard() { RECT r={}; GetClientRect(app.card,&r); SetWindowTextW(app.card,progress_card::summary(TransferCard(MulDiv(r.right,96,static_cast<int>(app.dpi)))).c_str()); InvalidateRect(app.card,nullptr,FALSE); }
+static void RefreshCard() { RECT r={}; GetClientRect(app.card,&r); std::wstring line; { FinishedOnCard finished; line=progress_card::summary(TransferCard(MulDiv(r.right,96,static_cast<int>(app.dpi)))); } SetWindowTextW(app.card,line.c_str()); ui::named(app.card,line.c_str()); InvalidateRect(app.card,nullptr,FALSE); }
+// The taskbar shows all running transfers together.
+static void ShowTaskbarProgress() {
+    ULONGLONG done=0,planned=0; bool paused=app.paused;
+    const auto add=[&](const JobUpdate& u) { done=SaturatingSizeAdd(done,SaturatingSizeAdd(u.completedBytes,u.skippedBytes)); planned=SaturatingSizeAdd(planned,u.plannedBytes); };
+    if (app.haveStats) add(app.stats); for (const auto& p:parked) { if (p.haveStats) add(p.stats); paused=paused && p.paused; }
+    if (planned) progress_card::taskbarProgress(app.window,RatioPixels(done,planned,1000),1000,paused ? TBPF_PAUSED : TBPF_NORMAL);
+}
+static double DonePart(const JobUpdate& u) { return u.plannedBytes ? static_cast<double>(SaturatingSizeAdd(u.completedBytes,u.skippedBytes))/static_cast<double>(u.plannedBytes) : 0; }
 static void ShowJobStats(const JobUpdate& u) {
     wchar_t copied[32],skipped[32],errors[32],committed[48],planned[48],speed[48],text[480];
     Number(copied,32,u.copied); Number(skipped,32,u.skipped); Number(errors,32,u.errors);
     SizeText(committed,48,u.completedBytes); SizeText(planned,48,u.plannedBytes);
     ULONGLONG seconds=u.activeMilliseconds/1000; SizeText(speed,48,seconds ? u.completedBytes/seconds : 0);
-    wsprintfW(text,L"%s copied / %s skipped / %s errors | %s committed / %s planned | %s/s avg | file %u%%",
+    wsprintfW(text,L"%s copied / %s skipped / %s errors | %s done / %s planned | %s/s avg | file %u%%",
         copied,skipped,errors,committed,planned,speed,u.percent);
     if (app.queuedCount) { wchar_t queued[40]; wsprintfW(queued,L" | %u queued",app.queuedCount); lstrcatW(text,queued); }
     SetWindowTextW(app.summary,text);
+    if (app.job) speedTrace.Add(u.completedBytes,u.activeMilliseconds,DonePart(u));
     app.stats=u; app.haveStats=true; RefreshCard();
-    if (app.job && u.plannedBytes) progress_card::taskbarProgress(app.window,RatioPixels(SaturatingSizeAdd(u.completedBytes,u.skippedBytes),u.plannedBytes,1000),1000,app.paused ? TBPF_PAUSED : TBPF_NORMAL);
+    if (app.job) { ShowTaskbarProgress(); RefreshTransferTabs(); }
 }
 static void (*completionWarningObserver)()=nullptr;
 static void CompletionWarning(const wchar_t* text,const wchar_t* title){
     if(completionWarningObserver)completionWarningObserver();
     else UiAsk(app.window,text,title,MB_OK|MB_ICONWARNING);
 }
-static void (*launchQueued)(Job*)=LaunchJob; // the self-test records the start instead
+static void (*launchQueued)(Job*)=StartWaiting; // the self-test records the start instead
 static bool CompletedClipboardMove(const Job& job) {
     return job.moving && !job.canceled && !job.errors && !job.skipped && !job.filtered;
 }
+static void Park() { parked.push_back({app.job,app.stats,app.haveStats,app.paused,std::move(speedTrace)}); app.job=nullptr; speedTrace.Clear(); }
+static void Unpark(size_t i) { // app.job is empty
+    auto p=std::move(parked[i]); parked.erase(parked.begin()+static_cast<std::ptrdiff_t>(i));
+    app.job=p.job; app.stats=p.stats; app.haveStats=p.haveStats; app.paused=p.paused; speedTrace=std::move(p.trace);
+    SetWindowTextW(app.pause,app.paused ? L"Resume" : L"Pause"); InvalidateRect(app.pause,nullptr,FALSE); EnableWindow(app.pause,!app.job->canceled); EnableWindow(app.cancel,!app.job->canceled);
+    SetWindowTextW(app.current,app.job->canceled ? L"Canceling after the current safe stopping point..." : app.paused ? L"Paused - completed files are safe" : app.haveStats ? app.stats.current : L"Scanning selected items...");
+    if (!app.haveStats) SetWindowTextW(app.summary,L"Read-only preflight. Review the results before copying starts.");
+}
+static bool ShowOnCard(unsigned id) { // a running transfer
+    if (app.job && app.job->id==id) return true;
+    for (size_t i=0;i<parked.size();++i) if (parked[i].job->id==id) { Park(); Unpark(i); return true; }
+    return false;
+}
+// The first in line starts when no transfer runs, or beside the others when it uses other drives.
+static bool NextMayStart() {
+    if (!app.queuedCount || !app.job) return app.queuedCount!=0;
+    const Job* next=app.queued[0]; bool shares=ShareDrive(next,app.job); for (const auto& p:parked) shares=shares || ShareDrive(next,p.job);
+    return !shares && next->reviewAccepted && WhyWait(next).empty();
+}
+static void StartBeside(Job* j) { if (app.job) Park(); launchQueued(j); } // no longer in app.queued
 static void FinishTransfer(bool startNext=true) {
+    const auto ended=[](const Job* j) { return WaitForSingleObject(j->thread,0)==WAIT_OBJECT_0; };
+    const unsigned onCard=app.job ? app.job->id : 0;
+    if (app.job && !ended(app.job)) for (const auto& p:parked) if (ended(p.job)) { ShowOnCard(p.job->id); break; }
     auto done=app.job;
-    if (!done || WaitForSingleObject(done->thread,0)!=WAIT_OBJECT_0) return;
+    if (!done || !ended(done)) return;
     // Detach before any control notification or modal loop can re-enter cleanup.
     app.job=nullptr;
     for (auto task=done->first;task;task=task->next) if (task->retryItem && task->recovered) {
@@ -2297,32 +2505,49 @@ static void FinishTransfer(bool startNext=true) {
     bool denied=false;
     for (auto item=done->failures;item;item=item->next)
         denied=denied || item->error==ERROR_ACCESS_DENIED || item->error==ERROR_PRIVILEGE_NOT_HELD;
+    RememberCompletedJob(done); // before its failures move to the retry list
     bool full=MergeFailures(app.failed,done->failures);
+    static bool failuresLost=false; failuresLost=(done->isRetry && failuresLost) || done->queueIncomplete || !full; // then an empty list does not mean that all is copied
     JobUpdate stats={}; stats.copied=done->copied; stats.skipped=done->skipped; stats.errors=done->errors;
     stats.completedBytes=done->completedBytes; stats.skippedBytes=done->skippedBytes; stats.plannedBytes=done->plannedBytes;
     stats.activeMilliseconds=done->copyStarted ? GetTickCount()-done->copyStarted-done->pausedMilliseconds : 0;
     ShowJobStats(stats);
-    RememberCompletedJob(done);
-    SetWindowTextW(app.current,done->storageDisconnected ? L"Transfer interrupted by disconnected storage - completed copies kept; review before retrying" : done->canceled ? L"Transfer canceled - completed copies were kept" : done->errors ?
-        L"Finished with errors - inspect Failures and the job log" : done->skipped ? L"Finished - some items were skipped; originals retained" : done->moving ? L"Verified move finished" : done->copied ? L"Transfer complete - committed destination paths are in the job log/history" : L"No files copied - inspect the counts and job log");
+    SetWindowTextW(app.current,done->storageDisconnected ? L"Transfer interrupted by disconnected storage - completed copies kept; review before retrying" : done->canceled ? (done->copied ? L"Canceled. Finished copies were kept" : L"Canceled. Nothing was copied") : done->errors ?
+        (done->notConfirmed ? L"The copies could not be confirmed on the drive. Check them before you remove or erase anything" : L"Finished with errors. Transfer history shows which files failed") : failuresLost ? L"Retry finished, but not every failed file was in the list. Start the same copy again and choose Skip" : done->skipped || done->filtered || done->extraDataLost || done->zoneLost || done->listingIncomplete ? L"Finished with exclusions or unconfirmed data" : done->moving ? L"Move finished and verified" : done->copied ? L"Transfer complete" : L"No files copied. Transfer history shows the log");
     wchar_t result[1400]={};
-    GetWindowTextW(app.current,result,400); lstrcatW(result,L" | To: "); lstrcpynW(result+Length(result),done->destinationLabel,900);
+    GetWindowTextW(app.current,result,400); lstrcatW(result,L" | To: "); lstrcpynW(result+Length(result),Shown(done->destinationLabel).c_str(),900);
     if (done->filtered) { wchar_t count[32],note[96]; Number(count,32,done->filtered); wsprintfW(note,L" | %s file(s) did not match the filter and were left in place",count); if (Length(result)+Length(note)<1400) lstrcatW(result,note); }
-    if (denied && Length(result)<1320)
+    if (done->zoneLost) { wchar_t note[128]; wsprintfW(note,L" | %u file(s) lost the downloaded-from-the-internet mark: this drive cannot store it",done->zoneLost); if (Length(result)+Length(note)<1400) lstrcatW(result,note); }
+    if (done->extraDataLost) { wchar_t note[128]; wsprintfW(note,L" | %u file(s) had extra data streams that this drive cannot store",done->extraDataLost); if (Length(result)+Length(note)<1400) lstrcatW(result,note); }
+    if (denied && !IsUserAnAdmin() && Length(result)<1320)
         lstrcatW(result,L" | Access denied. More > Commands > Restart as administrator");
     CopyText(app.result,1400,result); SetWindowTextW(app.current,result);
-    app.cardTone=done->errors || done->storageDisconnected ? progress_card::Bad : done->canceled || done->skipped ? progress_card::Warn : progress_card::Good; RefreshCard();
-    SetThreadExecutionState(ES_CONTINUOUS); progress_card::taskbarProgress(app.window,0,0,done->errors ? TBPF_ERROR : TBPF_NOPROGRESS); progress_card::flashIfAway(app.window);
+    app.cardTone=done->errors || done->storageDisconnected ? progress_card::Bad : done->canceled || done->skipped || done->filtered || done->extraDataLost || done->zoneLost || done->listingIncomplete || failuresLost || done->logFailed ? progress_card::Warn : progress_card::Good; RefreshCard(); ui::announce(app.card,app.result);
+    if (!parked.empty() || app.queuedCount || !finishedTabs.empty()) {
+        lastFinished=done->id; finishedTabs.push_back({done->id,TransferName(done),Shown(done->destinationLabel),app.result,done->storageDisconnected ? L"drive gone" : done->canceled ? L"canceled" : done->errors ? L"failed" : done->skipped || done->filtered || done->extraDataLost || done->zoneLost || done->listingIncomplete ? L"incomplete" : L"done",stats,app.cardTone,speedTrace});
+        if (finishedTabs.size()>MostFinished) finishedTabs.erase(finishedTabs.begin());
+    }
+    if (!parked.empty()) { size_t back=0; for (size_t i=0;i<parked.size();++i) if (parked[i].job->id==onCard) back=i; Unpark(back); ShowTaskbarProgress(); RefreshCard(); }
+    else { GentleSizeScans(false); stay_awake::set(false); progress_card::taskbarProgress(app.window,0,0,done->errors ? TBPF_ERROR : TBPF_NOPROGRESS); }
+    progress_card::flashIfAway(app.window);
     bool warnLog=done->logFailed,warnQueue=done->queueIncomplete || !full;
     if (CompletedClipboardMove(*done)) ClearShellClipboard(app.window,done->clipboardSequence);
-    FreeJob(done); app.paused=false; SetWindowTextW(app.pause,L"Pause"); JobControls(false); RefreshAll(false);
+    const bool reached=done->copied && !done->storageDisconnected; // so a folder that was out of reach may be back
+    FreeJob(done);
+    if (app.job) { JobControls(true); EnableWindow(app.pause,!app.job->canceled); EnableWindow(app.cancel,!app.job->canceled); }
+    else { app.paused=false; SetWindowTextW(app.pause,L"Pause"); JobControls(false); }
+    RefreshTransferTabs(); RefreshAll(reached);
     if(warnLog)CompletionWarning(L"The transfer log could not be written completely.",L"Log incomplete");
-    if(warnQueue)CompletionWarning(L"Some failed paths could not be retained in the retry queue. Inspect the full saved job log.",L"Retry queue incomplete");
-    while (startNext && !app.closing && !app.job && app.queuedCount) { auto next=app.queued[0]; --app.queuedCount; memmove(app.queued,app.queued+1,app.queuedCount*sizeof(Job*)); launchQueued(next); }
+    if(warnQueue)CompletionWarning(L"More files failed than the retry list can hold. Retry failed will not copy all of them. After it, start the same copy again and choose Skip for files that exist.",L"Retry list incomplete");
+    while (startNext && !app.closing && NextMayStart()) {
+        auto next=app.queued[0]; --app.queuedCount; memmove(app.queued,app.queued+1,app.queuedCount*sizeof(Job*));
+        const unsigned looking=app.job ? app.job->id : 0; StartBeside(next); if (looking && ShowOnCard(looking)) { RefreshCard(); RefreshTransferTabs(); } // the card stays on what is being watched
+    }
 }
 static bool completionDetached=false;
 static void ObserveCompletionOwnership(){completionDetached=app.job==nullptr;FinishTransfer();}
 static DWORD WINAPI CompletedFixtureThread(void*){return 0;}
+static void MoveWaiting(int by);
 // A transfer added while one runs waits in the queue, then starts when that one finishes.
 bool TestTransferQueue(){
     auto saved=static_cast<App*>(Allocate(sizeof(App)));if(!saved)return false;
@@ -2344,10 +2569,38 @@ bool TestTransferQueue(){
     auto next=NewJob();ok=ok && next;
     if(next){next->thread=CreateThread(nullptr,0,CompletedFixtureThread,nullptr,0,nullptr);ok=ok && next->thread;
         if(next->thread){WaitForSingleObject(next->thread,INFINITE);app.job=next;FinishTransfer();ok=ok && app.queuedCount==0 && started && started!=next;} else FreeJob(next);}
-    if(started)FreeJob(started);launchQueued=LaunchJob;
+    if(started)DropWaiting(started);launchQueued=StartWaiting;
     ok=ok && !app.job;
-    while(app.queuedCount)FreeJob(app.queued[--app.queuedCount]);
+    while(app.queuedCount)DropWaiting(app.queued[--app.queuedCount]);
     if(source)DeleteFileW(source);if(target)RemoveDirectoryW(target);if(root)RemoveDirectoryW(root);Release(source);Release(target);Release(root);
+    finishedTabs.clear();FreeCompletedJobs();memcpy(&app,saved,sizeof(App));Release(saved);return ok;
+}
+// Several transfers at once: which may start, which tab the card shows, and what is left when one ends.
+bool TestSideBySide(){
+    auto saved=static_cast<App*>(Allocate(sizeof(App)));if(!saved)return false;
+    memcpy(saved,&app,sizeof(App));app={};
+    static Job* started;started=nullptr;launchQueued=[](Job* j){started=j;app.job=j;};
+    const auto make=[](const wchar_t* from,const wchar_t* to,ULONGLONG reads,ULONGLONG writes,bool over){auto j=NewJob();AddTask(j,from,to);j->sourceLabel=Duplicate(from);j->destinationLabel=Duplicate(to);j->readsFrom=reads;j->writesTo=writes;j->reviewAccepted=true;j->plannedBytes=100;
+        if(over){j->thread=CreateThread(nullptr,0,CompletedFixtureThread,nullptr,0,nullptr);WaitForSingleObject(j->thread,INFINITE);}return j;};
+    auto photos=make(L"C:\\Photos",L"E:\\Photos",1,2,false),iso=make(L"C:\\a.iso",L"F:\\a.iso",1,4,true),music=make(L"C:\\Music",L"E:\\Music",1,2,false),again=make(L"E:\\Photos",L"G:\\Photos",2,8,false);
+    bool ok=!ShareDrive(photos,iso) && ShareDrive(photos,music) && !ShareDrive(photos,again) && !TouchSameFiles(photos,music) && TouchSameFiles(photos,again);
+    photos->slowDrives=3;ok=ok && ShareDrive(photos,iso) && ShareDrive(photos,again);photos->slowDrives=0; // one hard disk read twice, or read and written
+    iso->readsFrom=0;ok=ok && ShareDrive(photos,iso);iso->readsFrom=1;         // not known: one after another
+    ok=ok && TransferName(photos)==L"Photos \u2192 Photos (E:)";
+    app.job=photos;app.haveStats=true;app.stats.completedBytes=40;app.queued[0]=music;app.queued[1]=again;app.queuedCount=2;
+    ok=ok && !NextMayStart() && WhyWait(music).empty() && !WhyWait(again).empty();
+    Park();app.job=iso;app.haveStats=true;app.stats={};app.stats.completedBytes=7;speedTrace.Clear();
+    ok=ok && TransferCount()==4 && RunningJob(photos->id)==photos && ShowOnCard(photos->id) && app.job==photos && app.stats.completedBytes==40 && parked.size()==1 && parked[0].job==iso && parked[0].stats.completedBytes==7;
+    const unsigned isoId=iso->id,musicId=music->id;
+    FinishTransfer(); // the ISO is done while the photos are on the card
+    ok=ok && app.job==photos && app.stats.completedBytes==40 && parked.empty() && finishedTabs.size()==1 && finishedTabs[0].id==isoId && !started && app.queuedCount==2; // E: is still busy
+    if(!finishedTabs.empty())finishedTabs[0].result=L"Transfer complete | To: F:"; // the status line it comes from has no window here
+    peekId=isoId;{FinishedOnCard shown;ok=ok && !app.job && app.haveStats && TransferCard(1000).title==L"Transfer complete";}ok=ok && app.job==photos && app.stats.completedBytes==40;
+    peekId=musicId;ok=ok && TransferCard(1000).title.find(L"starts next")!=std::wstring::npos;
+    music->readsFrom=1;music->writesTo=16;ok=ok && NextMayStart();music->reviewAccepted=false;ok=ok && !NextMayStart();music->reviewAccepted=true; // free drives, but its question is open
+    peekId=again->id;MoveWaiting(-1);ok=ok && app.queued[0]==again && app.queued[1]==music;
+    peekId=0;peekNote.clear();app.job=nullptr;app.queuedCount=0;parked.clear();finishedTabs.clear();launchQueued=StartWaiting;
+    for(Job* j:{photos,music,again})FreeJob(j);
     FreeCompletedJobs();memcpy(&app,saved,sizeof(App));Release(saved);return ok;
 }
 bool TestTransferCompletionPolicies(const wchar_t* fixtureRoot) {
@@ -2394,7 +2647,7 @@ static void ShowPane(Pane& p,bool visible) {
 }
 static void OpenWindowsUtility(UINT id) {
     wchar_t directory[MAX_PATH+1]={};
-    if(id==ID_EXPLORER) { if(!RequireFolder(app.active))return; if(!OpenShellFile(app.window,app.panes[app.active].path))Alert(L"Windows Explorer could not open this folder.",GetLastError());return; }
+    if(id==ID_EXPLORER) { if(!RequireFolder(app.active))return; if(!ui::openOutside(app.window,app.panes[app.active].path))Alert(L"Windows Explorer could not open this folder.",GetLastError());return; }
     if(!GetSystemDirectoryW(directory,MAX_PATH))return;
     const wchar_t* name=id==ID_DISKMGMT?L"diskmgmt.msc":id==ID_DEVICE_MANAGER?L"devmgmt.msc":L"cmd.exe";
     auto path=Join(directory,name);
@@ -2404,6 +2657,99 @@ static void OpenWindowsUtility(UINT id) {
 // The path and filter edits have no border of their own; the house rounded field frame is painted behind them (PaintBackground).
 static ViewRect PaneFieldText(ViewRect frame,int vertical) { return {frame.x+8,frame.y+vertical,frame.w-16,frame.h-2*vertical}; }
 // With no transfer panel the status bar carries the active pane's summary and capacity (the panes have no footer line of their own).
+struct TransferTab { unsigned id; int state; std::wstring name,right; int permille; }; // state: 0 running, 1 paused, 2 waiting, 3 + tone when finished
+static std::vector<TransferTab> tabRows; static bool tabsLaidOut=false; static unsigned tabsVisible=0;
+static unsigned OpenTab() { return peekId ? peekId : app.job ? app.job->id : app.haveStats && FinishedTransfer(lastFinished) ? lastFinished : 0; }
+static void ShowTransferButtons() {
+    const bool waiting=WaitingJob(peekId)!=nullptr,finished=!waiting && FinishedTransfer(OpenTab()); const HWND focus=GetFocus(); bool lost=false;
+    const auto show=[&](HWND h,bool on) { on=on && app.showTransfers; if (!on && h && h==focus) lost=true; if (((GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE)!=0)!=on) ShowWindow(h,on ? SW_SHOWNA : SW_HIDE); };
+    for (HWND h:{waitNow,waitRemove,waitEarlier,waitLater}) show(h,waiting); for (HWND h:{doneOpen,doneClose}) show(h,finished);
+    for (HWND h:{app.pause,app.cancel}) show(h,!waiting && !finished); show(app.historyButton,!waiting);
+    if (waiting) { EnableWindow(waitEarlier,app.queued[0]->id!=peekId); EnableWindow(waitLater,app.queued[app.queuedCount-1]->id!=peekId); EnableWindow(waitNow,WaitingJob(peekId)->reviewAccepted); }
+    if (lost) for (unsigned i=0;i<tabRows.size() && i<TransferTabs;++i) if (tabRows[i].id==OpenTab()) SetFocus(transferTabs[i]);
+}
+static void PlaceTransferTabs(int width,int height) {
+    const bool on=TabsShown(); const unsigned count=static_cast<unsigned>(tabRows.size()); const int all=width-26,most=std::max(2,all/112);
+    tabsVisible=!on ? 0 : std::min({count,TransferTabs,static_cast<unsigned>(most)}); const int each=tabsVisible ? std::min(230,all/static_cast<int>(tabsVisible)) : 0,top=height-TransfersPanelHeight(width,height,true,true)+12;
+    for (unsigned i=0;i<TransferTabs;++i) { const bool show=i<tabsVisible; if (show) Place(transferTabs[i],13+static_cast<int>(i)*each,top,each-4,34); ShowWindow(transferTabs[i],show ? SW_SHOWNA : SW_HIDE); }
+    ShowTransferButtons();
+}
+static bool MoreTransfersTab(unsigned i) { return i+1==tabsVisible && tabRows.size()>tabsVisible; }
+// Rebuilds the row of tabs from what runs, waits and has finished. Only tabs that changed are painted again.
+static void RefreshTransferTabs() {
+    if (!app.window || !transferTabs[0]) return;
+    if (peekId && !WaitingJob(peekId) && !FinishedTransfer(peekId)) { peekId=0; peekNote.clear(); RefreshCard(); }
+    std::vector<TransferTab> rows; const auto known=[](const Job* j) { for (const auto& t:tabRows) if (t.id==j->id) return t.name; return TransferName(j); };
+    const auto running=[&](const Job* j,const JobUpdate& u,bool have,bool paused) { const int part=have && u.plannedBytes ? static_cast<int>(RatioPixels(SaturatingSizeAdd(u.completedBytes,u.skippedBytes),u.plannedBytes,1000)) : 0;
+        rows.push_back({j->id,paused ? 1 : 0,known(j),std::to_wstring(part/10)+L"%",part}); };
+    if (app.job) running(app.job,app.stats,app.haveStats,app.paused); for (const auto& p:parked) running(p.job,p.stats,p.haveStats,p.paused);
+    std::sort(rows.begin(),rows.end(),[](const TransferTab& a,const TransferTab& b) { return a.id<b.id; }); // the place does not change when another one is on the card
+    for (unsigned i=0;i<app.queuedCount;++i) rows.push_back({app.queued[i]->id,2,known(app.queued[i]),i ? L"no. "+std::to_wstring(i+1) : L"next",-1});
+    for (const auto& f:finishedTabs) rows.push_back({f.id,3+f.tone,f.name,f.word,-1});
+    static unsigned openBefore=0; const unsigned open=OpenTab(); const bool moved=rows.size()!=tabRows.size() || tabsLaidOut!=TabsShown();
+    // The open tab is always one of those that fit.
+    if (tabsVisible && rows.size()>tabsVisible) for (size_t i=tabsVisible-1;i<rows.size();++i) if (rows[i].id==open && tabsVisible>=2) { std::swap(rows[i],rows[tabsVisible-2]); break; }
+    for (unsigned i=0;i<rows.size() && i<TransferTabs;++i) {
+        const auto& t=rows[i]; const bool same=i<tabRows.size() && tabRows[i].id==t.id && tabRows[i].state==t.state && tabRows[i].right==t.right && tabRows[i].permille==t.permille && (t.id==open)==(t.id==openBefore) && !moved;
+        if (same) continue;
+        const std::wstring spoken=t.name+(t.state==0 ? L", running" : t.state==1 ? L", paused" : t.state==2 ? L", waiting, "+t.right : L", "+t.right)+(t.id==open ? L", open" : L""); wchar_t now[300]={}; GetWindowTextW(transferTabs[i],now,300);
+        if (lstrcmpW(now,spoken.substr(0,299).c_str())) SetWindowTextW(transferTabs[i],spoken.substr(0,299).c_str()); InvalidateRect(transferTabs[i],nullptr,FALSE);
+    }
+    openBefore=open; tabRows=std::move(rows); if (moved) { tabsLaidOut=TabsShown(); Layout(); } else ShowTransferButtons();
+}
+static void OpenTransferTab(unsigned id) {
+    peekNote.clear(); peekId=ShowOnCard(id) ? 0 : id; if (!peekId && !app.job) return;
+    RefreshTransferTabs(); ShowTransferButtons(); RefreshCard(); ui::announce(app.card);
+}
+static void MoveWaiting(int by) {
+    for (unsigned i=0;i<app.queuedCount;++i) if (app.queued[i]->id==peekId) {
+        const int to=static_cast<int>(i)+by; if (to<0 || to>=static_cast<int>(app.queuedCount)) return;
+        if (TouchSameFiles(app.queued[i],app.queued[to])) peekNote=L"These two use the same files or folders, so their order has to stay."; // a copy of a copy
+        else { std::swap(app.queued[i],app.queued[to]); peekNote.clear(); }
+        RefreshTransferTabs(); RefreshCard(); ui::announce(app.card); return;
+    }
+}
+static void WaitingAction(UINT id) {
+    Job* j=WaitingJob(peekId); if (!j) return;
+    if (id==ID_WAIT_EARLIER || id==ID_WAIT_LATER) { MoveWaiting(id==ID_WAIT_EARLIER ? -1 : 1); return; }
+    if (id==ID_WAIT_REMOVE) { if (TakeWaiting(j)) DropWaiting(j); RefreshTransferTabs(); RefreshCard(); return; } // nothing was copied
+    if (!j->reviewAccepted) return;
+    peekNote=WhyWait(j); if (!peekNote.empty()) { RefreshCard(); ui::announce(app.card); return; }
+    if (TakeWaiting(j)) { StartBeside(j); RefreshCard(); }
+}
+static void DrawTransferTab(DRAWITEMSTRUCT* d) {
+    const unsigned at=d->CtlID-ID_TRANSFER_TAB0; const RECT r=d->rcItem; HDC dc=d->hDC; const bool hc=app.highContrast; FillRect(dc,&r,app.white); if (at>=tabRows.size()) return;
+    const auto& t=tabRows[at]; const bool more=MoreTransfersTab(at),open=!more && t.id==OpenTab(),hot=app.hoverButton==d->hwndItem; const COLORREF ink=hc ? GetSysColor(open ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT) : INK;
+    FillRound(dc,{r.left,r.top,r.right-1,r.bottom-1},Scale(6),hc ? GetSysColor(open ? COLOR_HIGHLIGHT : COLOR_WINDOW) : open ? TINT : hot ? HOVER : SURFACE,hc ? GetSysColor(COLOR_WINDOWTEXT) : open ? ACCENT : BORDER);
+    const auto text=[&](const std::wstring& s,RECT box,HFONT font,COLORREF color,UINT how) { HGDIOBJ old=SelectObject(dc,font); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,color); DrawTextW(dc,s.c_str(),-1,&box,how|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS); SelectObject(dc,old); };
+    const LONG bottom=r.bottom-Scale(t.permille>=0 && !more ? 5 : 0);
+    if (more) { text(std::to_wstring(tabRows.size()-at)+L" more \u25BE",r,app.font,ink,DT_CENTER); }
+    else {
+        COLORREF tint,strong; ui::tone(t.state>=3 ? t.state-3 : t.state==0 ? progress_card::Good : progress_card::Info,tint,strong); if (hc) strong=ink; else if (t.state==1 || t.state==2) strong=MUTED;
+        const wchar_t glyph=t.state==0 ? 0xE768 : t.state==1 ? 0xE769 : t.state==2 ? 0xE823 : t.state-3==progress_card::Good ? 0xE73E : t.state-3==progress_card::Bad ? 0xE711 : 0xE7BA;
+        const UINT dpi=ui::dpi; ui::dpi=app.dpi; ui::glyph(dc,{r.left+Scale(6),r.top,r.left+Scale(24),bottom},glyph,strong,12); ui::dpi=dpi;
+        SIZE s={}; { HGDIOBJ old=SelectObject(dc,app.small); GetTextExtentPoint32W(dc,t.right.c_str(),static_cast<int>(t.right.size()),&s); SelectObject(dc,old); }
+        const LONG right=r.right-Scale(8); text(t.right,{right-s.cx-Scale(2),r.top,right,bottom},app.small,t.state>=3 ? strong : hc ? ink : MUTED,DT_RIGHT);
+        text(t.name,{r.left+Scale(27),r.top,right-s.cx-Scale(8),bottom},open ? app.bold : app.font,ink,DT_LEFT);
+        if (t.permille>=0) { const RECT bar={r.left+Scale(8),r.bottom-Scale(7),r.right-Scale(9),r.bottom-Scale(4)}; const LONG part=MulDiv(bar.right-bar.left,t.permille,1000);
+            HBRUSH track=CreateSolidBrush(hc ? GetSysColor(COLOR_WINDOW) : ColorRef(UiColors().sizeTrack)),fill=CreateSolidBrush(hc ? ink : t.state==1 ? MUTED : RGB(28,125,115)); FillRect(dc,&bar,track); const RECT done={bar.left,bar.top,bar.left+part,bar.bottom}; FillRect(dc,&done,fill); DeleteObject(track); DeleteObject(fill); }
+    }
+    if ((d->itemState&ODS_FOCUS) && !(d->itemState&ODS_NOFOCUSRECT)) { RECT focus=r; InflateRect(&focus,-Scale(3),-Scale(3)); DrawFocusRect(dc,&focus); }
+}
+static void TransferTabMenu(unsigned id,POINT screen) { // right click on a tab
+    OpenTransferTab(id); HMENU menu=CreatePopupMenu();
+    if (const Job* j=WaitingJob(id)) {
+        AppendMenuW(menu,j->reviewAccepted ? MF_STRING : MF_STRING|MF_GRAYED,ID_WAIT_NOW,L"Start now"); AppendMenuW(menu,app.queued[0]!=j ? MF_STRING : MF_STRING|MF_GRAYED,ID_WAIT_EARLIER,L"Move earlier");
+        AppendMenuW(menu,app.queued[app.queuedCount-1]!=j ? MF_STRING : MF_STRING|MF_GRAYED,ID_WAIT_LATER,L"Move later"); AppendMenuW(menu,MF_SEPARATOR,0,nullptr); AppendMenuW(menu,MF_STRING,ID_WAIT_REMOVE,L"Remove from the queue");
+    } else if (FinishedTransfer(id)) { AppendMenuW(menu,MF_STRING,ID_DONE_OPEN,L"Open the target folder"); AppendMenuW(menu,MF_STRING,ID_DONE_CLOSE,L"Close this tab"); }
+    else if (const Job* job=RunningJob(id)) { AppendMenuW(menu,job->canceled ? MF_STRING|MF_GRAYED : MF_STRING,ID_PAUSE,app.paused ? L"Resume" : L"Pause"); AppendMenuW(menu,job->canceled ? MF_STRING|MF_GRAYED : MF_STRING,ID_CANCEL,L"Cancel"); }
+    TrackCommandMenu(menu,screen);
+}
+static void MoreTransfersMenu(unsigned at) {
+    HMENU menu=CreatePopupMenu(); for (size_t i=at;i<tabRows.size();++i) { std::wstring name=tabRows[i].name; for (size_t p=0;(p=name.find(L'&',p))!=std::wstring::npos;p+=2) name.insert(p,1,L'&'); AppendMenuW(menu,MF_STRING,i+1,(name+L"\t"+tabRows[i].right).c_str()); }
+    RECT r={}; GetWindowRect(transferTabs[at],&r); const auto rows=tabRows; const UINT chosen=static_cast<UINT>(TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_BOTTOMALIGN,r.left,r.top,app.window,nullptr)); DestroyMenu(menu);
+    if (chosen && chosen<=rows.size()) OpenTransferTab(rows[chosen-1].id);
+}
 static void PlaceStatusRow() {
     if(!app.window || app.showTransfers) return;
     RECT r; GetClientRect(app.window,&r);
@@ -2421,7 +2767,7 @@ static void PlaceStatusRow() {
 static void Layout() {
     RECT r; GetClientRect(app.window,&r);
     int width=MulDiv(r.right,96,static_cast<int>(app.dpi)),height=MulDiv(r.bottom,96,static_cast<int>(app.dpi));
-    app.layout=CalculateWorkspaceLayout(width,height,app.views.current,app.active,app.split,app.showTransfers,app.showTrees,app.treeWidths);
+    app.layout=CalculateWorkspaceLayout(width,height,app.views.current,app.active,app.split,app.showTransfers,app.showTrees,app.treeWidths,TabsShown());
     // Explorer command band; advanced transfer directions remain in Commands.
     HWND hidden[]={app.title,app.subtitle,app.badge,app.help,app.sizes,app.failures};
     for(HWND h:hidden) ShowWindow(h,SW_HIDE);
@@ -2447,7 +2793,7 @@ static void Layout() {
         if(action.page==0){box=app.commandBand.buttons[action.id==ID_NEW_TAB?BandFavorites:BandToolkit];box.y+=28;}
         Place(app.ribbonButtons[i],box.x,box.y,box.w,box.h);
         ShowWindow(app.ribbonButtons[i],app.ribbonPage==action.page?SW_SHOWNA:SW_HIDE);
-        EnableWindow(app.ribbonButtons[i],!(app.job && (action.id==ID_SIZES || action.id==ID_STREAMS || action.id==ID_SEARCH || action.id==ID_PROFILES || action.id==ID_SHADOWS || action.id==ID_HISTORY || action.id==ID_COMPARE || action.id==ID_CHECKSUMS)));
+        EnableWindow(app.ribbonButtons[i],!(app.job && (action.id==ID_STREAMS || action.id==ID_SEARCH || action.id==ID_PROFILES || action.id==ID_SHADOWS || action.id==ID_COMPARE || action.id==ID_CHECKSUMS)));
     }
     SendMessageW(app.preset,CB_SETITEMHEIGHT,(WPARAM)-1,Scale(24));
     Place(app.preset,152,61,206,180); ShowWindow(app.preset,app.ribbonPage==1?SW_SHOWNA:SW_HIDE);
@@ -2461,12 +2807,12 @@ static void Layout() {
         CheckMenuItem(menu,ID_TRANSFERS,MF_BYCOMMAND|(app.showTransfers ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(menu,ID_LOG_SCALE,MF_BYCOMMAND|(app.logSizes ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(menu,ID_SIZES,MF_BYCOMMAND|(app.autoSizes ? MF_CHECKED : MF_UNCHECKED));
-        EnableMenuItem(menu,ID_SIZES,MF_BYCOMMAND|(!app.job && app.sizeService ? MF_ENABLED : MF_GRAYED));
+        EnableMenuItem(menu,ID_SIZES,MF_BYCOMMAND|(app.sizeService ? MF_ENABLED : MF_GRAYED));
     }
     for (unsigned i=0;i<2;++i) {
         Pane& p=app.panes[i]; const auto& box=app.layout.panes[i];
-        const wchar_t* names[]={L"Name",p.computer?L"Capacity":L"Size",p.computer?L"Usage":L"Visualization",p.computer?L"Available":L"Modified",L"Type",L"H",L"R",L"S",L"Access"};
-        for(int col=0;col<9;++col){LVCOLUMNW header={};header.mask=LVCF_TEXT;header.pszText=const_cast<wchar_t*>(names[col]);ListView_SetColumn(p.list,col,&header);}
+        const wchar_t* names[]={L"Name",p.computer?L"Capacity":L"Size",p.computer?L"Usage":L"Visualization",p.computer?L"Available":L"Modified",L"Type",L"H",L"R",L"S"};
+        for(int col=0;col<8;++col){LVCOLUMNW header={};header.mask=LVCF_TEXT;header.pszText=const_cast<wchar_t*>(names[col]);ListView_SetColumn(p.list,col,&header);}
         ShowPane(p,app.layout.visible[i]); if (!app.layout.visible[i]) continue;
         auto g=CalculatePaneGeometry(box,app.layout.treeWidths[i],app.showTrees,p.tabCount>1,app.showTransfers);
         app.layout.treeDividers[i]={g.tree.x+g.tree.w,g.tree.y,6,app.showTrees ? g.tree.h-12 : 0}; // the tree starts higher in a pane without a tab strip
@@ -2480,7 +2826,7 @@ static void Layout() {
         place(p.treeLabel,g.treeLabel); place(p.tree,g.tree); place(p.filter,PaneFieldText(g.filter,2)); place(p.list,g.list);
         place(p.summary,g.summary); place(p.space,g.space); place(p.spaceBar,g.spaceBar); ShowWindow(p.spaceBar,!p.computer && !p.unavailable && p.capacityKnown ? SW_SHOWNA : SW_HIDE);
         const int* columns=g.columns;
-        int driveColumns[9]={};
+        int driveColumns[8]={};
         if (p.computer) {
             const int minimumName=116;
             const int available=g.list.w>18 ? g.list.w-18 : 0;
@@ -2497,9 +2843,9 @@ static void Layout() {
             driveColumns[4]=kind;
             columns=driveColumns;
         }
-        for (unsigned c=0;c<9;++c) ListView_SetColumnWidth(p.list,c,Scale(columns[c]));
+        for (unsigned c=0;c<8;++c) ListView_SetColumnWidth(p.list,c,Scale(columns[c]));
     }
-    HWND panel[]={app.verify,app.logging,app.card,app.pause,app.cancel,app.retry};
+    HWND panel[]={app.verify,app.logging,app.card,app.pause,app.cancel,app.historyButton,app.retry};
     ShowWindow(app.summary,SW_HIDE); ShowWindow(app.current,app.showTransfers ? SW_HIDE : SW_SHOWNA); // the card shows both while the panel is open
     for (HWND control:panel) ShowWindow(control,app.showTransfers ? SW_SHOWNA : SW_HIDE);
     if (app.showTransfers) {
@@ -2507,8 +2853,10 @@ static void Layout() {
         if (compact) { Place(app.verify,13,height-98,183,25); Place(app.logging,13,height-70,183,25); Place(app.retry,13,height-42,183,25); }
         else { Place(app.verify,13,height-128,165,25); Place(app.logging,188,height-128,176,25); Place(app.retry,width-204,height-128,183,25); }
         const int cardX=compact ? 206 : 13,cardWidth=width-212-cardX; progress_card::Card running; running.permille=0; running.itemPermille=0; Place(app.card,cardX,compact ? height-96 : height-98,cardWidth,progress_card::height(running,cardWidth)); // sized for a running copy, the tallest state
-        Place(app.pause,width-205,height-70,92,29); Place(app.cancel,width-109,height-70,92,29); // 92 DIP: icon plus "Cancel" without an ellipsis at 150 %
+        for (HWND left:{app.pause,waitNow,doneOpen}) Place(left,width-205,height-94,92,29); for (HWND right:{app.cancel,waitRemove,doneClose}) Place(right,width-109,height-94,92,29); // 92 DIP: icon plus "Cancel" without an ellipsis at 150 %
+        Place(app.historyButton,width-205,height-58,188,29); Place(waitEarlier,width-205,height-58,92,29); Place(waitLater,width-109,height-58,92,29);
     } else PlaceStatusRow();
+    PlaceTransferTabs(width,height);
     InvalidateRect(app.window,nullptr,FALSE); RedrawWindow(app.window,nullptr,nullptr,RDW_UPDATENOW|RDW_ALLCHILDREN); // paint before WM_SIZE returns, no erase
 }
 static void SetView(WorkspaceView view) {
@@ -2540,7 +2888,7 @@ static void PaintBackground(HDC dc) {
         const auto& b=app.layout.panes[i]; Rectangle(dc,Scale(b.x),Scale(b.y),Scale(b.x+b.w),Scale(b.y+b.h));
         RECT band={Scale(b.x+1),Scale(b.y+2),Scale(b.x+b.w-1),Scale(b.y+(app.panes[i].tabCount>1 ? 30 : 34))}; FillRect(dc,&band,i==app.active ? app.tint : app.stripe);
     }
-    Rectangle(dc,Scale(8),Scale(height-TransfersPanelHeight(MulDiv(r.right,96,static_cast<int>(app.dpi)),height,app.showTransfers)+6),r.right-Scale(8),Scale(height-6));
+    Rectangle(dc,Scale(8),Scale(height-TransfersPanelHeight(MulDiv(r.right,96,static_cast<int>(app.dpi)),height,app.showTransfers,TabsShown())+6),r.right-Scale(8),Scale(height-6));
     HBRUSH accent=CreateSolidBrush(ACCENT); SelectObject(dc,accent); SelectObject(dc,GetStockObject(NULL_PEN));
     if (app.layout.visible[app.active]) {
         const auto& b=app.layout.panes[app.active]; Rectangle(dc,Scale(b.x),Scale(b.y),Scale(b.x+b.w),Scale(b.y+2));
@@ -2551,7 +2899,7 @@ static void PaintBackground(HDC dc) {
     }
     const auto& d=app.layout.divider;
     if (d.w>0 && d.h>0) {
-        if (app.views.current==WorkspaceView::Stacked) { MoveToEx(dc,Scale(d.x+8),Scale(d.y+4),nullptr); LineTo(dc,Scale(d.x+d.w-8),Scale(d.y+4)); }
+        if (app.layout.stacked) { MoveToEx(dc,Scale(d.x+8),Scale(d.y+4),nullptr); LineTo(dc,Scale(d.x+d.w-8),Scale(d.y+4)); }
         else { MoveToEx(dc,Scale(d.x+4),Scale(d.y+8),nullptr); LineTo(dc,Scale(d.x+4),Scale(d.y+d.h-8)); }
     }
     SelectObject(dc,oldPen); SelectObject(dc,oldBrush); DeleteObject(accent);
@@ -2579,10 +2927,12 @@ static ToolbarIcon ButtonIcon(UINT id) {
     case ID_DETAILS:return ToolbarIcon::Log;
     case ID_TREES:return ToolbarIcon::Trees;
     case ID_TRANSFERS:case ID_TRANSFER_VIEW:return ToolbarIcon::Transfers;
+    case ID_PANEL_HISTORY:return ToolbarIcon::History;
     case ID_SIZES:return ToolbarIcon::Sizes;
     case ID_FAILURES:return ToolbarIcon::Warning;
     case ID_HOME: case ID_COMPUTER:return ToolbarIcon::Computer;
     case ID_SHELL_COPY:return ToolbarIcon::Copy;
+    case ID_SORT0:case ID_SORT0+1:case ID_SORT0+2:case ID_SORT0+3:return ToolbarIcon::Stacked;
     case ID_CUT:return ToolbarIcon::Cut;
     case ID_SHELL_PASTE:return ToolbarIcon::Paste;
     case ID_DELETE:return ToolbarIcon::Delete;
@@ -2603,8 +2953,12 @@ static ToolbarIcon ButtonIcon(UINT id) {
     case ID_BACK:return ToolbarIcon::Back;
     case ID_FORWARD:return ToolbarIcon::Forward;
     case ID_COPY_ACTIVE:return ToolbarIcon::CopyRight;
-    case ID_PAUSE:return ToolbarIcon::Transfers;
-    case ID_CANCEL:case ID_EXIT:return ToolbarIcon::Close;
+    case ID_PAUSE:return app.paused ? ToolbarIcon::Play : ToolbarIcon::Pause; // the button says Resume while paused
+    case ID_CANCEL:case ID_EXIT:case ID_WAIT_REMOVE:case ID_DONE_CLOSE:return ToolbarIcon::Close;
+    case ID_WAIT_NOW:return ToolbarIcon::Play;
+    case ID_WAIT_EARLIER:return ToolbarIcon::Back;
+    case ID_WAIT_LATER:return ToolbarIcon::Forward;
+    case ID_DONE_OPEN:return ToolbarIcon::Folder;
     case ID_UNDO_RENAME:return ToolbarIcon::Rename;
     case ID_FILE_UPDATE:case ID_HELP:return ToolbarIcon::Properties;
     default:break;
@@ -2612,7 +2966,7 @@ static ToolbarIcon ButtonIcon(UINT id) {
     for(const auto& action:ribbonActions) if(action.id==id)return action.icon;
     return ToolbarIcon::Count;
 }
-static const wchar_t FluentCodes[]={0xE8DE,0xE8F5,0xE8A0,0xE8F4,0xE8AC,0xE72C,0xE734,0xE8A5,0xE8FD,0xE8AB,0xE9D2,0xE7BA,0xE7F4,0xE8C8,0xE8C6,0xE77F,0xE74D,0xE90F,0xE721,0xE946,0xE81C,0xE713,0xE8A7,0xE72B,0xE72A,0xE74A,0xE8A1,0xF16B,0xE711,0xE7C4,0xEA18,0xE8E5,0xE8AD,0xE838,0xF847,0xE7B8,0xE8DA,0xECC9}; // indexed by ToolbarIcon
+static const wchar_t FluentCodes[]={0xE8DE,0xE8F5,0xE8A0,0xE8F4,0xE8AC,0xE72C,0xE734,0xE8A5,0xE8FD,0xE8AB,0xE9D2,0xE7BA,0xE7F4,0xE8C8,0xE8C6,0xE77F,0xE74D,0xE90F,0xE721,0xE946,0xE81C,0xE713,0xE8A7,0xE72B,0xE72A,0xE74A,0xE8A1,0xF16B,0xE711,0xE7C4,0xEA18,0xE8E5,0xE8AD,0xE838,0xF847,0xE7B8,0xE8DA,0xECC9,0xE769,0xE768}; // indexed by ToolbarIcon
 static_assert(sizeof(FluentCodes)/sizeof(FluentCodes[0])==static_cast<size_t>(ToolbarIcon::Count),"one Fluent codepoint per ToolbarIcon");
 static struct GlyphSlot { int px; HFONT font; } glyphSlots[4]; // icon font per pixel size at the current DPI; font stays null when no icon font is installed
 static void FreeGlyphFonts() { for(auto& s:glyphSlots){ if(s.font)DeleteObject(s.font); s={}; } }
@@ -2664,7 +3018,7 @@ static void DrawButton(DRAWITEMSTRUCT* draw) {
     const bool on=toggled; if(setting) toggled=false;
     if ((id==ID_GO0 || id==ID_GO1) && !app.highContrast) { PaintButton(draw,app.font,app.bold,Scale(5),SURFACE,false,false,hover); return; }
     bool iconOnly=(id>=ID_VIEW_STACKED && id<=ID_VIEW_SINGLE) || (id>=ID_UP0 && id<=ID_UP1) || (id>=ID_BACK0 && id<=ID_FORWARD1) || id==ID_CLOSE_PANE0 || id==ID_CLOSE_PANE1;
-    bool band=iconOnly || id>=ID_RIBBON || id==ID_NEW_FOLDER||id==ID_SHELL_COPY||id==ID_CUT||id==ID_SHELL_PASTE||id==ID_RENAME||id==ID_DELETE||id==ID_REFRESH||id==ID_OPEN_TOOLKIT||id==ID_SUPPORT_MENU||id==ID_COMPUTER||id==ID_HOME||id==ID_SPLIT_VIEW||id==ID_TREES||id==ID_TRANSFERS||id==ID_TRANSFER_VIEW||id==ID_FAVORITES||id==ID_COPY_RIGHT||id==ID_COPY_LEFT;
+    bool band=iconOnly || (id>=ID_RIBBON && id!=ID_PANEL_HISTORY && !(id>=ID_WAIT_NOW && id<=ID_DONE_CLOSE)) || id==ID_NEW_FOLDER||id==ID_SHELL_COPY||id==ID_CUT||id==ID_SHELL_PASTE||id==ID_RENAME||id==ID_DELETE||id==ID_REFRESH||id==ID_OPEN_TOOLKIT||id==ID_SUPPORT_MENU||id==ID_COMPUTER||id==ID_HOME||id==ID_SPLIT_VIEW||id==ID_TREES||id==ID_TRANSFERS||id==ID_TRANSFER_VIEW||id==ID_FAVORITES||id==ID_COPY_RIGHT||id==ID_COPY_LEFT;
     for(const auto& action:ribbonActions)if(action.id==id)band=true;
     COLORREF fill=primary ? ACCENT : toggled ? TINT : hover || pressed ? HOVER : SURFACE;
     COLORREF edge=primary ? ACCENT : BORDER;
@@ -2686,7 +3040,7 @@ static void DrawButton(DRAWITEMSTRUCT* draw) {
     RECT r=draw->rcItem; if(band)FillRect(draw->hDC,&r,app.white); RoundRect(draw->hDC,r.left,r.top,r.right-1,r.bottom-1,Scale(5),Scale(5));
     SetBkMode(draw->hDC,TRANSPARENT); SetTextColor(draw->hDC,text);
     bool glyph=ButtonIcon(id)!=ToolbarIcon::Count; RECT label=r;
-    if (glyph) { CommandGlyph(draw->hDC,id,iconOnly ? r.left+(r.right-r.left-Scale(20))/2 : r.left+Scale(8),r.top+(r.bottom-r.top-Scale(20))/2,primary||app.highContrast ? text : disabled ? MUTED : glyphTone,!primary&&!disabled&&!app.highContrast); label.left+=Scale(36); label.right-=Scale(8); }
+    if (glyph) { CommandGlyph(draw->hDC,id,iconOnly ? r.left+(r.right-r.left-Scale(20))/2 : r.left+Scale(8),r.top+(r.bottom-r.top-Scale(20))/2,primary||app.highContrast ? text : disabled ? MUTED : glyphTone,!primary&&!disabled&&!app.highContrast); const bool narrow=(id>=ID_WAIT_NOW && id<=ID_DONE_CLOSE) || id==ID_PAUSE || id==ID_CANCEL; /* 92 DIP wide */ label.left+=Scale(narrow ? 32 : 36); label.right-=Scale(narrow ? 3 : 8); }
     if(band && !disabled && (primary||toggled)) {
         HBRUSH marker=CreateSolidBrush(text);RECT stripe={r.left+Scale(8),r.bottom-Scale(3),r.right-Scale(8),r.bottom-Scale(1)};
         FillRect(draw->hDC,&stripe,marker);DeleteObject(marker);
@@ -2751,11 +3105,11 @@ static HMENU MakeMenu() {
     AppendMenuW(commands,MF_SEPARATOR,0,nullptr);
     AppendMenuW(commands,MF_STRING,ID_COPY_ACTIVE,L"Copy from active pane\tF5");
     AppendMenuW(commands,MF_STRING,ID_COPY_RIGHT,L"Copy A to B"); AppendMenuW(commands,MF_STRING,ID_COPY_LEFT,L"Copy B to A");
-    AppendMenuW(commands,MF_SEPARATOR,0,nullptr); AppendMenuW(commands,MF_STRING,ID_PAUSE,L"Pause / resume job"); AppendMenuW(commands,MF_STRING,ID_CANCEL,L"Cancel job");
-    AppendMenuW(commands,MF_STRING,ID_DETAILS,L"Transfer details");
+    AppendMenuW(commands,MF_SEPARATOR,0,nullptr); AppendMenuW(commands,MF_STRING,ID_PAUSE,L"Pause / resume transfer"); AppendMenuW(commands,MF_STRING,ID_CANCEL,L"Cancel transfer");
+    AppendMenuW(commands,MF_STRING,ID_DETAILS,L"View last log");
     AppendMenuW(commands,MF_STRING,ID_FAILURES,L"Failed items"); AppendMenuW(commands,MF_STRING,ID_RETRY,L"Retry failed items");
     AppendMenuW(commands,MF_SEPARATOR,0,nullptr); AppendMenuW(commands,MF_STRING,ID_SAFE_REMOVE,L"Safely remove drive...");
-    AppendMenuW(commands,MF_STRING,ID_RESTART_ADMIN,L"Restart as administrator");
+    if (!IsUserAnAdmin()) AppendMenuW(commands,MF_STRING,ID_RESTART_ADMIN,L"Restart as administrator");
     AppendMenuW(view,MF_STRING,ID_BACK,L"Back\tAlt+Left"); AppendMenuW(view,MF_STRING,ID_FORWARD,L"Forward\tAlt+Right");
     AppendMenuW(view,MF_STRING,ID_HOME,L"This PC\tAlt+Home");
     AppendMenuW(view,MF_STRING,ID_FAVORITES,L"Favorites");
@@ -2771,14 +3125,14 @@ static HMENU MakeMenu() {
     if(app.hasFixmereHome) AppendMenuW(tools,MF_STRING,ID_OPEN_TOOLKIT,L"Open Fixmere Home");
     if(app.hasUninstaller) AppendMenuW(tools,MF_STRING,ID_UNINSTALLER,L"Open Fixmere Uninstaller");
     if(app.hasFixmereHome||app.hasUninstaller) AppendMenuW(tools,MF_SEPARATOR,0,nullptr);
-    AppendMenuW(tools,MF_STRING,ID_PROFILES,L"Windows / profile backup...");
-    AppendMenuW(tools,MF_STRING,ID_HISTORY,L"Completed transfers...");
+    AppendMenuW(tools,MF_STRING,ID_PROFILES,L"Profile backup...");
+    AppendMenuW(tools,MF_STRING,ID_HISTORY,L"Transfer history...");
     AppendMenuW(tools,MF_STRING,ID_COMPARE,L"Compare folders...");
     AppendMenuW(tools,MF_STRING,ID_CHECKSUMS,L"SHA-256 checksum list...");
     AppendMenuW(tools,MF_STRING,ID_UNDO_RENAME,L"Undo last multi-rename");
-    AppendMenuW(tools,MF_STRING,ID_SEARCH,L"Recursive search...\tCtrl+Shift+F");
-    AppendMenuW(tools,MF_STRING,ID_STREAMS,L"Inspect selected item's streams...");
-    AppendMenuW(tools,MF_STRING,ID_SHADOWS,L"Browse existing shadow copies...");
+    AppendMenuW(tools,MF_STRING,ID_SEARCH,L"Search files...\tCtrl+Shift+F");
+    AppendMenuW(tools,MF_STRING,ID_STREAMS,L"Data streams...");
+    AppendMenuW(tools,MF_STRING,ID_SHADOWS,L"Shadow copies...");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(tools),L"&Tools");
     AppendMenuW(menu,MF_POPUP,reinterpret_cast<UINT_PTR>(help),L"&Help");
     for (HMENU popup:{file,commands,view,tools,help})
@@ -2821,12 +3175,12 @@ static void CreateControls() {
         p.filter=Control(L"EDIT",L"",WS_TABSTOP|ES_AUTOHSCROLL,ID_FILTER0+static_cast<int>(i));
         SendMessageW(p.filter,EM_SETLIMITTEXT,127,0);
         SendMessageW(p.filter,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Filter this folder (Enter)"));
-        p.list=Control(WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS,ID_LIST0+static_cast<int>(i));
+        p.list=Control(WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS|LVS_SHAREIMAGELISTS|LVS_EDITLABELS,ID_LIST0+static_cast<int>(i));
         ListView_SetExtendedListViewStyle(p.list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_LABELTIP); Theme(p.list,L"Explorer",nullptr); // a cut-off name, such as a drive label and letter, shows in full on hover
         ListView_SetBkColor(p.list,SURFACE); ListView_SetTextBkColor(p.list,SURFACE); ListView_SetTextColor(p.list,INK);
         ListView_SetImageList(p.list,app.icons,LVSIL_SMALL);
-        const wchar_t* labels[]={L"Name",L"Size",L"Visualization",L"Modified",L"Type",L"H",L"R",L"S",L"Access"};
-        for (int c=0;c<9;++c) { LVCOLUMNW column={}; column.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT; column.pszText=const_cast<wchar_t*>(labels[c]); column.cx=120; column.fmt=c==1 ? LVCFMT_RIGHT : LVCFMT_LEFT; ListView_InsertColumn(p.list,c,&column); }
+        const wchar_t* labels[]={L"Name",L"Size",L"Visualization",L"Modified",L"Type",L"H",L"R",L"S"};
+        for (int c=0;c<8;++c) { LVCOLUMNW column={}; column.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT; column.pszText=const_cast<wchar_t*>(labels[c]); column.cx=120; column.fmt=c==1 ? LVCFMT_RIGHT : LVCFMT_LEFT; ListView_InsertColumn(p.list,c,&column); }
         ShowSortArrow(p);
         p.summary=Control(L"STATIC",L"",SS_LEFT|SS_ENDELLIPSIS,0);
         p.space=Control(L"STATIC",L"",SS_LEFT|SS_ENDELLIPSIS,0); SetFont(p.space,app.small);
@@ -2853,7 +3207,10 @@ static void CreateControls() {
     app.current=Control(L"STATIC",L"",SS_LEFT|SS_ENDELLIPSIS,0); // operations report here; empty until there is one
     app.summary=Control(L"STATIC",L"Start a transfer to review its destination and choose how to handle existing files.",SS_LEFT|SS_ENDELLIPSIS,0);
     app.card=Control(L"STATIC",L"",SS_OWNERDRAW,0);
-    app.pause=Button(L"Pause",ID_PAUSE); app.cancel=Button(L"Cancel",ID_CANCEL);
+    for (unsigned i=0;i<TransferTabs;++i) transferTabs[i]=Button(L"",static_cast<int>(ID_TRANSFER_TAB0+i));
+    waitNow=Button(L"Start",ID_WAIT_NOW); waitRemove=Button(L"Remove",ID_WAIT_REMOVE); waitEarlier=Button(L"Earlier",ID_WAIT_EARLIER); waitLater=Button(L"Later",ID_WAIT_LATER); doneOpen=Button(L"Open",ID_DONE_OPEN); doneClose=Button(L"Close",ID_DONE_CLOSE);
+    for (HWND h:{waitNow,waitRemove,waitEarlier,waitLater,doneOpen,doneClose}) ShowWindow(h,SW_HIDE); for (HWND h:transferTabs) ShowWindow(h,SW_HIDE);
+    app.pause=Button(L"Pause",ID_PAUSE); app.cancel=Button(L"Cancel",ID_CANCEL); app.historyButton=Button(L"Transfer history",ID_PANEL_HISTORY);
     app.sizeService=StartSizeService(app.window); if (!app.sizeService) app.autoSizes=false;
     EnableWindow(app.sizes,app.sizeService);
     JobControls(false); AssignSpecialFonts();
@@ -2871,7 +3228,7 @@ static void CreateControls() {
     for(unsigned v=0;v<3;++v)Hint(app.layoutViews[v],v==0?L"Stacked panes":v==1?L"Side-by-side panes":L"Single pane");
     Hint(moreButton,L"More commands: File, Commands, View, Tools and Help (Alt or F10)");
     Hint(app.trees,L"Show or hide folder navigation trees."); Hint(app.transfers,L"Show the ongoing transfer, or open completed transfers from this session.");
-    Hint(app.sizes,L"Scan visible folders in the background. Gray >= values are incomplete lower bounds.");
+    Hint(app.sizes,L"Count the size of every folder in the list, in the background. >= means Windows did not let Fixmere read part of the folder.");
     Hint(app.failures,L"Inspect failed source paths and original destinations. Retry failed starts a reviewed job.");
     Hint(app.computer,L"Open This PC and show connected drives (Alt+Home). Double-click a drive to browse.");
     for (Pane& p:app.panes) { Hint(p.up,L"Open the parent folder (Backspace)."); Hint(p.back,L"Back in this tab (Alt+Left)."); Hint(p.forward,L"Forward in this tab (Alt+Right)."); Hint(p.plus,L"New folder tab (Ctrl+T). Right-click a tab to duplicate or close it."); Hint(p.close,L"Close this pane's current tab (Ctrl+W). Keep at least one tab open."); Hint(p.filter,L"Filter this folder by filename; press Enter. Clear the text and press Enter to show all items."); Hint(p.pathEdit,L"Folder address. Ctrl+L selects it; Enter opens it."); }
@@ -2924,7 +3281,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             int x=MulDiv(static_cast<short>(LOWORD(l)),96,static_cast<int>(app.dpi));
             int y=MulDiv(static_cast<short>(HIWORD(l)),96,static_cast<int>(app.dpi));
             if (app.dragging==1) {
-                bool stacked=app.views.current==WorkspaceView::Stacked;
+                bool stacked=app.layout.stacked;
                 int length=(stacked ? app.layout.body.h : app.layout.body.w)-8;
                 int offset=stacked ? y-app.layout.body.y : x-app.layout.body.x;
                 if (length>0) app.split=ViewClamp(offset*1000/length,0,1000);
@@ -2945,7 +3302,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             int x=MulDiv(at.x,96,static_cast<int>(app.dpi)),y=MulDiv(at.y,96,static_cast<int>(app.dpi));
             bool tree=false; for (const auto& box:app.layout.treeDividers) if (ViewContains(box,x,y)) tree=true;
             if (tree || ViewContains(app.layout.divider,x,y)) {
-                SetCursor(LoadCursorW(nullptr,tree || app.views.current==WorkspaceView::Columns ? IDC_SIZEWE : IDC_SIZENS)); return TRUE;
+                SetCursor(LoadCursorW(nullptr,tree || !app.layout.stacked ? IDC_SIZEWE : IDC_SIZENS)); return TRUE;
             }
         }
         break;
@@ -2993,7 +3350,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         CommandGlyph(item->hDC,static_cast<UINT>(item->itemData),x,y,GetSysColor(grayed ? COLOR_GRAYTEXT : (item->itemState&ODS_SELECTED) && app.highContrast ? COLOR_HIGHLIGHTTEXT : COLOR_MENUTEXT),false,16); // menus use one consistent vector set, including disabled and high contrast
         return TRUE;
     }
-        if (reinterpret_cast<DRAWITEMSTRUCT*>(l)->hwndItem==app.card) PaintCard(reinterpret_cast<DRAWITEMSTRUCT*>(l)); else DrawButton(reinterpret_cast<DRAWITEMSTRUCT*>(l)); return TRUE;
+        if (reinterpret_cast<DRAWITEMSTRUCT*>(l)->hwndItem==app.card) PaintCard(reinterpret_cast<DRAWITEMSTRUCT*>(l)); else if (w>=ID_TRANSFER_TAB0 && w<ID_TRANSFER_TAB0+TransferTabs) DrawTransferTab(reinterpret_cast<DRAWITEMSTRUCT*>(l)); else DrawButton(reinterpret_cast<DRAWITEMSTRUCT*>(l)); return TRUE;
     case WM_CTLCOLORSTATIC: {
         HDC dc=reinterpret_cast<HDC>(w); HWND control=reinterpret_cast<HWND>(l); SetBkMode(dc,TRANSPARENT);
         for (unsigned i=0;i<2;++i) if (control==app.panes[i].label) {
@@ -3018,6 +3375,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     case WM_COMMAND: {
         if (app.closing || archiveDialogActive) return 0;
         int id=LOWORD(w),event=HIWORD(w);
+        if (recycling) { if (id==ID_CANCEL) recycleStop=true; return 0; }
         if (id==ID_MORE_MENU && event==BN_CLICKED) { ShowCommandMenu(); return 0; }
         if (l && event!=BN_CLICKED) { wchar_t kind[16]={}; GetClassNameW(reinterpret_cast<HWND>(l),kind,16); if(lstrcmpiW(kind,L"BUTTON")==0) return 0; }
         if ((id==ID_PATH0 || id==ID_PATH1 || id==ID_FILTER0 || id==ID_FILTER1) && (event==EN_SETFOCUS || event==EN_KILLFOCUS)) {
@@ -3033,6 +3391,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         else if (id==ID_PLUS0 || id==ID_PLUS1) { unsigned i=static_cast<unsigned>(id-ID_PLUS0); SetActivePane(i); NewTab(i); }
         else if (id==ID_NEW_TAB) NewTab(app.active);
         else if(id==ID_DUP_TAB)DuplicateTab(app.active);
+        else if(id>=ID_SORT0 && id<ID_SORT0+4)SortPane(app.panes[app.active],static_cast<int>(id-ID_SORT0));
         else if(id==ID_OPEN_TAB)OpenSelectedTab();
         else if(id==ID_CLOSE_PANE0 || id==ID_CLOSE_PANE1){unsigned i=id-ID_CLOSE_PANE0;SetActivePane(i);CloseTab(i);}
         else if(id==ID_PRESET && event==CBN_SELCHANGE){auto& p=app.panes[app.active];p.folders[p.selectedTab].inspection=static_cast<unsigned>(SendMessageW(app.preset,CB_GETCURSEL,0,0));RefreshPane(app.active,false);}
@@ -3058,10 +3417,10 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             if(app.job || CompletedJobCount()){
                 if(transferViewObserver)transferViewObserver(app.job!=nullptr);
                 else if(app.job){app.showTransfers=true;Layout();SetFocus(app.pause);}
-                else RunTool(ToolMode::History);
+                else ShowHistory();
             }
         } else if (id==ID_TRANSFERS && !app.job) { app.showTransfers=!app.showTransfers; Layout(); }
-        else if (id==ID_SIZES && app.sizeService && !app.job) {
+        else if (id==ID_SIZES && app.sizeService) {
             app.autoSizes=!app.autoSizes;
             for (unsigned i=0;i<2;++i) { if (app.autoSizes) BeginSizeScan(i); else { CancelPaneSizes(i); UpdatePaneSummary(app.panes[i]); } }
             Layout();
@@ -3088,7 +3447,7 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         else if (id==ID_UNINSTALLER && app.hasUninstaller) LaunchSuiteApplication(h,SuiteApp::Uninstaller);
         else if (id==ID_PROFILES) RunTool(ToolMode::Profiles);
         else if (id==ID_SHADOWS) RunTool(ToolMode::Shadows);
-        else if (id==ID_HISTORY) RunTool(ToolMode::History);
+        else if (id==ID_HISTORY || id==ID_PANEL_HISTORY) ShowHistory();
         else if (id==ID_COMPARE) RunTool(ToolMode::Compare);
         else if (id==ID_CHECKSUMS) RunTool(ToolMode::Checksums);
         else if (id==ID_UNDO_RENAME) UndoRename();
@@ -3116,6 +3475,11 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         }
         else if (id==ID_HELP) ShowHelp();
         else if (id==ID_DETAILS) ShowDetails();
+        else if (id>=ID_TRANSFER_TAB0 && id<ID_TRANSFER_TAB0+TransferTabs) { const unsigned at=id-ID_TRANSFER_TAB0; if (HIWORD(w)==BN_CLICKED && at<tabRows.size()) { if (MoreTransfersTab(at)) MoreTransfersMenu(at); else OpenTransferTab(tabRows[at].id); } }
+        else if (id>=ID_WAIT_NOW && id<=ID_WAIT_LATER) WaitingAction(id);
+        else if (id==ID_DONE_OPEN) { if (const auto* f=FinishedTransfer(OpenTab())) { const auto folder=f->folder; NewTab(app.active,folder.c_str()); } }
+        else if (id==ID_DONE_CLOSE) { const unsigned open=OpenTab(); finishedTabs.erase(std::remove_if(finishedTabs.begin(),finishedTabs.end(),[=](const FinishedTab& f) { return f.id==open; }),finishedTabs.end()); peekId=!app.job && !finishedTabs.empty() ? finishedTabs.back().id : 0; RefreshTransferTabs(); ShowTransferButtons(); RefreshCard(); }
+        else if ((id==ID_PAUSE || id==ID_CANCEL) && peekId) return 0; // the running one is not on the card, so its buttons are not either
         else if (id==ID_PAUSE && app.job && !app.job->canceled) {
             app.paused=!app.paused; if (app.paused) ResetEvent(app.job->pauseEvent); else SetEvent(app.job->pauseEvent);
             SetWindowTextW(app.pause,app.paused ? L"Resume" : L"Pause");
@@ -3129,6 +3493,10 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     }
     case WM_CONTEXTMENU: {
         if (app.closing) return 0;
+        for (unsigned i=0;i<TransferTabs;++i) if (reinterpret_cast<HWND>(w)==transferTabs[i] && i<tabRows.size()) {
+            POINT at={static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))}; if (at.x==-1 && at.y==-1) { RECT r={}; GetWindowRect(transferTabs[i],&r); at={r.left,r.bottom}; }
+            if (MoreTransfersTab(i)) MoreTransfersMenu(i); else TransferTabMenu(tabRows[i].id,at); return 0;
+        }
         for(unsigned i=0;i<2;++i)if(reinterpret_cast<HWND>(w)==app.panes[i].tabs){
             Pane& p=app.panes[i];POINT at={static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))};
             if(at.x==-1 && at.y==-1){RECT r={};TabCtrl_GetItemRect(p.tabs,p.selectedTab,&r);at={r.left,r.bottom};ClientToScreen(p.tabs,&at);}
@@ -3137,6 +3505,8 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         }
         for (unsigned i=0;i<2;++i) if (reinterpret_cast<HWND>(w)==app.panes[i].list) {
             POINT point={static_cast<short>(LOWORD(l)),static_cast<short>(HIWORD(l))};RECT row={};bool keep=false;
+            HWND header=ListView_GetHeader(app.panes[i].list); RECT columns={};
+            if (header && IsWindowVisible(header) && GetWindowRect(header,&columns) && PtInRect(&columns,point)) { SetActivePane(i); TrackCommandMenu(BuildSortMenu(app.panes[i].computer,app.panes[i].sortColumn),point); return 0; }
             if (point.x==-1 && point.y==-1) { // Shift+F10 or the Menu key: open beside the selected row without covering it
                 HWND list=app.panes[i].list; int at=ListView_GetNextItem(list,-1,LVNI_FOCUSED|LVNI_SELECTED); if (at<0) at=ListView_GetNextItem(list,-1,LVNI_SELECTED);
                 keep=at>=0 && ListView_EnsureVisible(list,at,FALSE) && ListView_GetItemRect(list,at,&row,LVIR_BOUNDS);
@@ -3147,6 +3517,8 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         }
         break;
     }
+    case WM_SETFOCUS: // back from another program after the focused list was read again
+        if (app.panes[app.active].list && IsWindowEnabled(app.panes[app.active].list)) SetFocus(app.panes[app.active].list); return 0;
     case WM_IMPORTED_FILES: {
         if(archiveDialogActive){FreeImportedFiles(reinterpret_cast<ImportedFiles*>(l));Status(L"Finish the archive operation before starting a transfer.");return 0;}
         auto packet=reinterpret_cast<ImportedFiles*>(l);
@@ -3198,6 +3570,20 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
                     (p.folders[p.selectedTab].filter[0] || p.folders[p.selectedTab].inspection) ? L"No items match the current filters\nClear filters to show all items." : L"This folder is empty\nDrop files here or paste copies with Ctrl+V.";
                 CopyText(empty->szMarkup,L_MAX_URL_LENGTH,text); return TRUE;
             }
+            if (n->code==LVN_GETDISPINFOW) {
+                auto& item=reinterpret_cast<NMLVDISPINFOW*>(l)->item; const auto entry=GetEntry(app.panes[i],item.iItem);
+                if ((item.mask&LVIF_TEXT) && item.pszText && item.cchTextMax>0) {
+                    if (app.panes[i].computer) *item.pszText=0; /* a drive has no folder cells */
+                    else if (entry) CellText(*entry,item.iSubItem,item.pszText,item.cchTextMax);
+                }
+                return 0;
+            }
+            if (n->code==LVN_BEGINLABELEDITW) return !inlineRename.active; // only when asked for: a slow second click on a customer's file does not start it
+            if (n->code==LVN_ENDLABELEDITW) {
+                const auto text=reinterpret_cast<NMLVDISPINFOW*>(l)->item.pszText; if (!inlineRename.active) return FALSE;
+                inlineRename.active=false; if (text && *text) { inlineRename.name=text; inlineRename.typed=true; PostMessageW(h,WM_RENAME_TYPED,0,0); } else EndInlineRename();
+                return FALSE; // the folder is read again instead
+            }
             if (n->code==NM_CUSTOMDRAW) return DrawSizeBar(reinterpret_cast<NMLVCUSTOMDRAW*>(l),app.panes[i]);
             if (n->code==NM_SETFOCUS || n->code==NM_CLICK) SetActivePane(i);
             if (n->code==NM_DBLCLK) { SetActivePane(i); EnterSelection(i); }
@@ -3209,18 +3595,17 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
                 app.shellDragging=false; FreeShellPaths(files);
                 if (app.pendingDrop) { auto pending=app.pendingDrop; app.pendingDrop=nullptr; if (!PostMessageW(h,WM_IMPORTED_FILES,0,reinterpret_cast<LPARAM>(pending))) FreeImportedFiles(pending); }
             }
-            if (n->code==LVN_ITEMCHANGED) UpdatePaneSummary(app.panes[i]);
+            if (n->code==LVN_ITEMCHANGED && (reinterpret_cast<NMLISTVIEW*>(l)->uChanged&LVIF_STATE) && !app.panes[i].summaryPosted) { // select all changes every row: one update for all of them
+                app.panes[i].summaryPosted=PostMessageW(h,WM_PANE_SUMMARY,i,0)!=FALSE; if (!app.panes[i].summaryPosted) UpdatePaneSummary(app.panes[i]);
+            }
             if (n->code==LVN_COLUMNCLICK) {
-                auto click=reinterpret_cast<NMLISTVIEW*>(l); Pane& p=app.panes[i];
-                if (click->iSubItem>=0 && (click->iSubItem==0 || click->iSubItem==1 || click->iSubItem==3 || (p.computer && click->iSubItem==2))) {
-                    unsigned column=static_cast<unsigned>(click->iSubItem);
-                    p.descending=p.sortColumn==column ? !p.descending : column==1; p.sortColumn=column;
-                    ListView_SortItems(p.list,SortEntries,reinterpret_cast<LPARAM>(&p)); ShowSortArrow(p);
-                }
+                SortPane(app.panes[i],reinterpret_cast<NMLISTVIEW*>(l)->iSubItem);
             }
         }
         return 0;
     }
+    case WM_RENAME_TYPED: FinishInlineRename(); return 0;
+    case WM_PANE_SUMMARY: if (w<2) { app.panes[w].summaryPosted=false; UpdatePaneSummary(app.panes[w]); } return 0;
     case WM_SIZE_BATCH: {
         auto batch=reinterpret_cast<SizeBatch*>(l);
         if (batch->pane<2) {
@@ -3230,9 +3615,12 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
                     const auto& result=batch->results[i];
                     int row=FindSizedRow(p,result.name); auto entry=row>=0 ? GetEntry(p,row) : nullptr;
                     if (!entry || !(entry->attributes&FILE_ATTRIBUTE_DIRECTORY)) continue;
-                    entry->size=result.bytes; entry->sizeState=result.state;
-                    if (entry->size>p.largestSize) p.largestSize=entry->size;
                     wchar_t number[48],size[64]={}; SizeText(number,48,result.bytes);
+                    if (result.state==FolderSizeState::Pending) { lstrcatW(number,L" \x2026"); ListView_SetItemText(p.list,row,1,number); continue; } // still counting
+                    entry->sizeState=result.state;
+                    if (result.state==FolderSizeState::NotScanned) { ListView_SetItemText(p.list,row,1,const_cast<wchar_t*>(L"Link")); continue; }
+                    entry->size=result.bytes;
+                    if (entry->size>p.largestSize) p.largestSize=entry->size;
                     if (result.state==FolderSizeState::Partial) { CopyText(size,64,L">= "); p.sizeIncomplete=true; }
                     lstrcatW(size,number); ListView_SetItemText(p.list,row,1,size);
                 }
@@ -3244,12 +3632,13 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         Release(batch); return 0;
     }
     case WM_JOB_FINISHED:
-        if (app.job && w==app.job->id) FinishTransfer();
+        if (RunningJob(static_cast<unsigned>(w))) FinishTransfer();
         return 0;
     case WM_DEVICECHANGE: DeviceChange(w,l); return TRUE;
     case WM_TIMER:
-        if(w==UpdateTimer){if(!app.job&&!app.queuedCount){Status(L"");FileUpdateResult(h);}return 0;}
+        if(w==UpdateTimer){if(!app.job&&!app.queuedCount&&IsWindowEnabled(h)){ /* not over another open window: Restart now closes this one */ Status(L"");FileUpdateResult(h);}return 0;}
         if(w==6){PollDirectoryListings();return 0;}
+        if(w==QuestionTimer){KillTimer(h,w);auto held=std::move(heldQuestions);heldQuestions.clear();for(const auto& m:held)PostMessageW(h,m.message,m.wParam,m.lParam);return 0;}
         if (app.cutSequence && GetClipboardSequenceNumber()!=app.cutSequence) { app.cutSequence=0; for (Pane& pane:app.panes) ListView_SetItemState(pane.list,-1,0,LVIS_CUT); }
         if (w==1) {
             if (!app.closing) StorageTick();
@@ -3260,16 +3649,25 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         return 0;
     case WM_JOB_CONFLICT: {
         auto request=reinterpret_cast<ConflictRequest*>(l);
-        if (app.job && !app.job->canceled) AskConflict(request);
+        if (HoldQuestion(message,w,l)) return 0;
+        if (const Job* j=RunningJob(static_cast<unsigned>(w)); j && !j->canceled) { CloseHistory(); AskConflict(request,j->moving); HistoryAgain(); }
         SetEvent(request->answered); return 0;
     }
     case WM_JOB_REVIEW: {
-        auto j=reinterpret_cast<Job*>(l);
-        if (j==app.job && !j->canceled) ReviewJob(j);
-        SetEvent(j->reviewEvent); return 0;
+        auto j=reinterpret_cast<Job*>(l); bool known=j==RunningJob(static_cast<unsigned>(w)),waiting=false; // a dropped one is gone: only its address is left
+        for (unsigned i=0;i<app.queuedCount;++i) waiting=waiting || app.queued[i]==j;
+        if ((!known && !waiting) || j->id!=w || HoldQuestion(message,w,l)) return 0;
+        const bool now=!j->canceled && ReviewJob(j);
+        if (!j->reviewAccepted) InterlockedExchange(&j->canceled,1); // the count may still run
+        if (!j->reviewAccepted && TakeWaiting(j)) { DropWaiting(j); return 0; }
+        if (j->reviewAccepted && j==app.job && !app.haveStats) { ShowPlanned(j); Status(L"Starting..."); }
+        SetEvent(j->reviewEvent); // its turn may have come meanwhile
+        if (now && WaitingJob(j->id) && WhyWait(j).empty() && TakeWaiting(j)) { peekId=0; StartBeside(j); }
+        RefreshTransferTabs(); RefreshCard(); return 0;
     }
     case WM_JOB_UPDATE: {
         auto u=reinterpret_cast<JobUpdate*>(l);
+        for (auto& p:parked) if (p.job->id==u->jobId && !u->scanning) { p.stats=*u; p.haveStats=true; p.trace.Add(u->completedBytes,u->activeMilliseconds,DonePart(*u)); ShowTaskbarProgress(); RefreshTransferTabs(); break; }
         if (!app.job || u->jobId!=app.job->id) { Release(u); return 0; }
         wchar_t text[256],a[32],b[32],c[32]; Number(a,32,u->copied); Number(b,32,u->skipped); Number(c,32,u->errors);
         if (u->scanning) {
@@ -3280,14 +3678,18 @@ static LRESULT CALLBACK WindowProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         if (!app.paused && !app.job->canceled) Status(u->current);
         Release(u); return 0;
     }
+    case WM_QUERYENDSESSION: return ui::endSession(h,app.job||archiveDialogActive,app.job?L"Files are still being copied or moved. Cancel the transfer in Fixmere Files first.":L"The archive window of Fixmere Files is still open. Finish or cancel it first.");
+    case WM_DROPFILES:
+        if (!PlainDrop(w)) Status(L"Nothing was copied. Drop files on an open folder or on a folder in the tree.");
+        return 0;
     case WM_CLOSE:
         if(archiveDialogActive){Status(L"Cancel or finish the archive operation before closing Fixmere Files.");return 0;}
-        if (app.shellDragging) return 0;
+        if (app.shellDragging || recycling) return 0;
         FinishTransfer(false);
         if (app.job) { UiAsk(h,L"Cancel the transfer and wait for it to stop before closing Fixmere Files.",L"Transfer in progress",MB_OK|MB_ICONINFORMATION); return 0; }
         if (app.queuedCount && !app.closing) {
             if (UiAsk(h,L"Transfers waiting in the queue have not started. Close and discard them?",L"Queued transfers",MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2)!=IDYES) return 0;
-            while (app.queuedCount) FreeJob(app.queued[--app.queuedCount]);
+            while (app.queuedCount) DropWaiting(app.queued[--app.queuedCount]);
         }
         if (!app.closing) {
             if (!app.preserveSettings && !app.executableStorageLost && !WorkspaceVolumeReadOnly() && !SaveCurrentWorkspace())
@@ -3341,6 +3743,7 @@ bool TestFileMenus(){
     HMENU m=BuildFileMenu(s);
     ok=ok && enabled(m,ID_COMPRESS) && grayed(m,ID_DECOMPRESS) && ButtonIcon(ID_COMPRESS)==ToolbarIcon::Compress && ButtonIcon(ID_DECOMPRESS)==ToolbarIcon::Extract;
     ok=ok && icons(m) && enabled(m,ID_SHELL_OPEN) && enabled(m,ID_OPEN_TAB) && enabled(m,ID_COPY_ACTIVE) && label(m,ID_COPY_ACTIVE)==L"Copy to pane B\tF5" && data(m,ID_COPY_ACTIVE)==ID_COPY_RIGHT;
+    ok=ok && enabled(m,ID_SORT0) && label(m,ID_SORT0+1)==L"Size" && label(m,ID_SORT0+3)==L"Modified" && (state(m,ID_SORT0)&MF_CHECKED) && !(state(m,ID_SORT0+1)&MF_CHECKED) && state(m,ID_SORT0+2)==0xFFFFFFFFu;
     ok=ok && enabled(m,ID_PASTE_INTO) && data(m,ID_PASTE_INTO)==ID_SHELL_PASTE;
     ok=ok && label(m,ID_SHELL_PASTE)==L"Paste here\tCtrl+V" && label(m,ID_DELETE)==L"Delete\tDelete";
     for(UINT id:{ID_SEARCH,ID_COMPARE,ID_CHECKSUMS,ID_STREAMS,ID_ACCESS,ID_SHADOWS,ID_EXPLORER,ID_ADD_FAVORITE,ID_REFRESH,ID_PROPERTIES,ID_COPY_PATH})ok=ok && enabled(m,id);
@@ -3355,14 +3758,14 @@ bool TestFileMenus(){
     ok=ok && label(GetSubMenu(m,0),ID_DELETE)==L"Delete\tDelete" && label(GetSubMenu(m,1),ID_SHELL_PASTE)==L"Paste here\tCtrl+V";
     DestroyMenu(m); commandMenu=nullptr;
     s.selected=2;s.job=true;m=BuildFileMenu(s);
-    for(UINT id:{ID_COMPRESS,ID_DECOMPRESS,ID_CUT,ID_SHELL_PASTE,ID_COPY_ACTIVE,ID_RENAME,ID_NEW_FOLDER,ID_DELETE,ID_SEARCH})ok=ok && grayed(m,id);
-    ok=ok && enabled(m,ID_SHELL_COPY) && grayed(m,ID_OPEN_TAB);
+    for(UINT id:{ID_COMPRESS,ID_DECOMPRESS,ID_CUT,ID_RENAME,ID_NEW_FOLDER,ID_DELETE,ID_SEARCH})ok=ok && grayed(m,id);
+    ok=ok && enabled(m,ID_SHELL_COPY) && enabled(m,ID_SHELL_PASTE) && enabled(m,ID_COPY_ACTIVE) && /* the next transfer can join the waiting line */ grayed(m,ID_OPEN_TAB);
     DestroyMenu(m);
     s.job=false;s.pair=false;s.active=1;m=BuildFileMenu(s);
     ok=ok && grayed(m,ID_COPY_ACTIVE) && label(m,ID_COPY_ACTIVE)==L"Copy to pane A\tF5" && data(m,ID_COPY_ACTIVE)==ID_COPY_LEFT;
     DestroyMenu(m);
     FileMenuState drive={};drive.computer=true;drive.selected=1;m=BuildFileMenu(drive);
-    ok=ok && icons(m) && enabled(m,ID_SAFE_REMOVE) && enabled(m,ID_DISKMGMT) && state(m,ID_SHELL_COPY)==0xFFFFFFFFu && state(m,ID_DELETE)==0xFFFFFFFFu;
+    ok=ok && icons(m) && enabled(m,ID_SAFE_REMOVE) && enabled(m,ID_DISKMGMT) && label(m,ID_SORT0+2)==L"Usage" && label(m,ID_SORT0+3)==L"Available" && state(m,ID_SHELL_COPY)==0xFFFFFFFFu && state(m,ID_DELETE)==0xFFFFFFFFu;
     DestroyMenu(m);
     drive.selected=0;m=BuildFileMenu(drive);
     ok=ok && grayed(m,ID_SAFE_REMOVE) && grayed(m,ID_SHELL_OPEN) && enabled(m,ID_REFRESH);
@@ -3385,6 +3788,43 @@ bool TestListCues(){
     return ok && SelectionHint(MaxSelection,none)==none && SelectionHint(1,none)==none && wcsstr(SelectionHint(MaxSelection+1,none),L"4,096");
 }
 // After a transfer the card keeps its result and shows a newer status message under it; a paused card shows no stale figures.
+bool TestStatusMessages(){
+    auto saved=static_cast<App*>(Allocate(sizeof(App)));if(!saved)return false;memcpy(saved,&app,sizeof(App));app={};
+    app.window=CreateWindowW(L"STATIC",L"",WS_POPUP,0,0,10,10,nullptr,nullptr,nullptr,nullptr);
+    app.current=CreateWindowW(L"STATIC",L"",WS_CHILD,0,0,10,10,app.window,nullptr,nullptr,nullptr);
+    HWND list=CreateWindowW(WC_LISTVIEWW,L"",WS_CHILD|LVS_REPORT,0,0,400,200,app.window,nullptr,nullptr,nullptr);
+    LVCOLUMNW column={};column.mask=LVCF_WIDTH;column.cx=100;ListView_InsertColumn(list,0,&column);
+    app.panes[0].list=list;CopyText(app.panes[0].path,PATH_LIMIT,L"Z:\\No-such-fixture");
+    for(unsigned i=0;i<=MaxSelection;++i){LVITEMW item={};item.mask=LVIF_TEXT;item.iItem=static_cast<int>(i);item.pszText=const_cast<wchar_t*>(L"x");ListView_InsertItem(list,&item);}
+    ListView_SetItemState(list,-1,LVIS_SELECTED,LVIS_SELECTED);
+    wchar_t text[1400]={};DeleteSelection(false);GetWindowTextW(app.current,text,1400);
+    const bool limit=wcsstr(text,L"4,096")!=nullptr; // one item over the limit is not "nothing selected"
+    app.bookmarkCount=12;for(auto& b:app.bookmarks)b=const_cast<wchar_t*>(L"Y:\\Kept");
+    AddFavorite();GetWindowTextW(app.current,text,1400);const bool favorites=wcsstr(text,L"12")&&!wcsstr(text,L"reset");
+    app.bookmarkCount=3;app.bookmarks[0]=Duplicate(L"Y:\\A");app.bookmarks[1]=Duplicate(L"Y:\\B");app.bookmarks[2]=Duplicate(L"Y:\\C");
+    RemoveFavorite(3);RemoveFavorite(1);bool removed=app.bookmarkCount==2&&Equal(app.bookmarks[0],L"Y:\\A")&&Equal(app.bookmarks[1],L"Y:\\C")&&!app.bookmarks[2];
+    RemoveFavorite(1);RemoveFavorite(0);removed=removed&&!app.bookmarkCount;
+    const bool undo=wcsstr(RenameFailure(true,ERROR_PARTIAL_COPY),L".fixmere-rename-")&&wcsstr(RenameFailure(false,ERROR_PARTIAL_COPY),L".fixmere-rename-")&&wcsstr(RenameFailure(true,ERROR_ACCESS_DENIED),L"Nothing was changed");
+    DestroyWindow(app.window);memcpy(&app,saved,sizeof(App));Release(saved);
+    if(!limit)ReportSelfTestDetail(L"DETAIL: deleting more than 4,096 items said nothing was selected.\r\n");
+    if(!favorites)ReportSelfTestDetail(L"DETAIL: the favorites limit said favorites are not saved.\r\n");
+    if(!removed)ReportSelfTestDetail(L"DETAIL: removing a favorite did not keep the others in order.\r\n");
+    if(!undo)ReportSelfTestDetail(L"DETAIL: a partly failed undo said nothing was changed.\r\n");
+    return limit&&favorites&&removed&&undo;
+}
+// A date shows with the clock offset of that date, as Explorer shows it: a July file read in January is not an hour off.
+bool TestFileDates(const wchar_t* root){
+    auto path=Join(root,L"dates.txt");bool ok=path!=nullptr;
+    HANDLE f=ok?CreateFileW(path,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr):INVALID_HANDLE_VALUE;if(f!=INVALID_HANDLE_VALUE)CloseHandle(f);else ok=false;
+    for(WORD month:{1,7}){
+        SYSTEMTIME utc={},local={};utc.wYear=2026;utc.wMonth=month;utc.wDay=15;utc.wHour=16;FILETIME stamp={};
+        HANDLE h=ok?CreateFileW(path,FILE_WRITE_ATTRIBUTES,0,nullptr,OPEN_EXISTING,0,nullptr):INVALID_HANDLE_VALUE;
+        ok=ok&&h!=INVALID_HANDLE_VALUE&&SystemTimeToFileTime(&utc,&stamp)&&SetFileTime(h,nullptr,nullptr,&stamp)&&SystemTimeToTzSpecificLocalTime(nullptr,&utc,&local);if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);
+        std::wstring facts;wchar_t time[48]={};if(ok){FILETIME read={};facts=FileSide(path,read).written;GetTimeFormatW(LOCALE_USER_DEFAULT,TIME_NOSECONDS,&local,nullptr,time,48);}
+        ok=ok&&time[0]&&facts.find(time)!=std::wstring::npos;
+    }
+    Release(path);return ok;
+}
 bool TestTransferCardText(){
     auto saved=static_cast<App*>(Allocate(sizeof(App)));if(!saved)return false;memcpy(saved,&app,sizeof(App));app={};
     app.current=CreateWindowW(L"STATIC",L"",WS_POPUP,0,0,10,10,nullptr,nullptr,nullptr,nullptr);
@@ -3395,7 +3835,20 @@ bool TestTransferCardText(){
     ok=ok && card.title==L"Transfer complete" && card.detail==L"Path copied: D:\\Backup\\note.txt" && card.permille==1000;
     Job job={};app.job=&job;app.paused=true;app.stats.plannedBytes=4000000;card=TransferCard(1000);
     bool pausedFigures=false;for(const auto& f:card.figures){if(f.label==std::wstring(L"Time left"))pausedFigures=f.value==L"Paused";if(f.label==std::wstring(L"Speed"))ok=ok && f.value==L"-";}
-    ok=ok && pausedFigures;
+    ok=ok && pausedFigures && ButtonIcon(ID_PAUSE)==ToolbarIcon::Play;
+    for(const auto& f:card.figures)if(f.label==std::wstring(L"Data"))ok=ok && f.value.find(L" of ")!=std::wstring::npos;
+    app.paused=false;ok=ok && ButtonIcon(ID_PAUSE)==ToolbarIcon::Pause;app.stats.completedBytes=app.stats.plannedBytes=45ull<<30;
+    for(const auto& f:TransferCard(1000).figures)if(f.label==std::wstring(L"Data"))ok=ok && f.value==L"45.0 of 45.0 GB";
+    // The graph takes the wide gap and carries the speed; a narrow card keeps the figure.
+    speedTrace.Clear();bool half=false;for(unsigned s=0;s<=1200;++s){const ULONGLONG b=s<600?s*1000ull*1000:600ull*1000*1000+(s-600)*4000ull*1000;speedTrace.Add(b,s*500,static_cast<double>(b)/3e9);if(b==1500000000ull)half=speedTrace.Line().back().at==0.5;} // half done is half way
+    const auto& line=speedTrace.Line();ok=ok && half && line.size()>=100 && line.size()<=SpeedTrace::Steps+2 && speedTrace.Now()==8000000 && speedTrace.Highest()==8000000 && line.front().at==0 && line.front().speed==2000000 && line.back().at==1 && line.back().speed==8000000;
+    app.stats.activeMilliseconds=600000;card=TransferCard(1000);bool figure=false;for(const auto& f:card.figures)figure=figure||f.label==std::wstring(L"Speed");
+    ok=ok && card.picture && progress_card::geometry(card,1000).picture.w>=220 && !figure;card=TransferCard(620);figure=false;for(const auto& f:card.figures)figure=figure||f.label==std::wstring(L"Speed");ok=ok && !card.picture && figure;
+    speedTrace.Add(0,700000,0);ok=ok && speedTrace.Now()==0 && line.back().at==1;speedTrace.Clear();
+    CompletedTransfer t;t.items=1;t.name=L"Photos";t.source=L"D:\\";t.destination=L"E:\\Backup";t.copied=5;t.verified=true;t.bytes=1<<20;t.milliseconds=2000;auto row=HistoryRow(t);
+    ok=ok && row.tone==progress_card::Good && row.result==L"5 files copied and verified" && row.title==L"Photos \u2192 E:\\Backup" && row.time==L"2 s" && row.speed==L"512 KB/s" && !row.retry && row.log.empty();
+    FailedItem failed={};failed.source=const_cast<wchar_t*>(L"D:\\a");failed.destination=const_cast<wchar_t*>(L"E:\\a");failed.error=ERROR_ACCESS_DENIED;t.failures=&failed;t.errors=1;row=HistoryRow(t);ok=ok && row.tone==progress_card::Bad && row.failures.size()==1 && !row.retry;
+    app.failed=&failed;ok=ok && HistoryRow(t).retry;auto retry=PrepareFailureRetry(app.failed,false,t.failures);ok=ok && retry && retry->first && !retry->first->next;FreeJob(retry);FailedItem other=failed;other.source=const_cast<wchar_t*>(L"D:\\b");ok=ok && !PrepareFailureRetry(app.failed,false,&other);
     DestroyWindow(app.current);memcpy(&app,saved,sizeof(App));Release(saved);return ok;
 }
 // Folder sizes find their row fast in a 30,000-row folder and by exact name; waiting keeps WM_QUIT.
@@ -3573,6 +4026,11 @@ bool TestNativeFolderTabs(const wchar_t* fixtureRoot) {
         p.selectedTab=0;Navigate(0,first,true,false);waitListing();NewTab(0);Navigate(0,second);RefreshAll();waitListing();
         bool toolNavigation=Equal(p.path,second);
         if(!toolNavigation)ReportSelfTestDetail(L"DETAIL: tool Open folder navigation was replaced by the trailing refresh.\r\n");
+        // A refresh keeps the marked row, and the folder above marks the one we came from.
+        const auto markedName=[&]{std::wstring name;int row=ListView_GetNextItem(p.list,-1,LVNI_SELECTED);auto e=row>=0&&ListView_GetSelectedCount(p.list)==1?GetEntry(p,row):nullptr;if(e)name=e->name;return name;};
+        Navigate(0,first,true,false);waitListing();ListView_SetItemState(p.list,1,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);const auto kept=markedName();RefreshAll();waitListing();
+        bool place=!kept.empty()&&markedName()==kept;auto above=ParentPath(first);Navigate(0,above,true,false);waitListing();place=place&&markedName()==Leaf(first);Release(above);
+        if(!place)ReportSelfTestDetail(L"DETAIL: the marked row was lost after a refresh or on the way up.\r\n");ok=ok&&place;
         ShowComputer(0,true,false);Navigate(0,second,true,true);DeviceChange(DBT_DEVICEREMOVECOMPLETE,reinterpret_cast<LPARAM>(&unrelated));waitListing();
         bool fromComputer=Equal(p.path,second)&&!p.computer;
         if(!fromComputer)ReportSelfTestDetail(L"DETAIL: unrelated removal replaced pending navigation from This PC.\r\n");
@@ -3642,7 +4100,9 @@ bool TestNativeFolderTabs(const wchar_t* fixtureRoot) {
             BeginSizeScan(0);
             const bool fallbackUsed=sized();
             if (!snapshotUsed || !fallbackUsed) ReportSelfTestDetail(L"DETAIL: folder sizes must use the listing snapshot or resolve the pane path on the worker.\r\n");
-            ok=ok && snapshotUsed && fallbackUsed;
+            app.deleting=true; ApplyListing(0,sizes); const bool deleteFirst=!p.sizesRunning && SizeServiceIdle(); app.deleting=false;
+            if (!deleteFirst) ReportSelfTestDetail(L"DETAIL: a folder that finishes loading during a permanent delete must not start a size scan the delete then waits for.\r\n");
+            ok=ok && snapshotUsed && fallbackUsed && deleteFirst;
             StopSizeService(); while (!SizeServiceStopped()) Sleep(2);
             MSG pending={}; while (PeekMessageW(&pending,host,WM_SIZE_BATCH,WM_SIZE_BATCH,PM_REMOVE)) Release(reinterpret_cast<void*>(pending.lParam));
             app.autoSizes=app.sizeService=false;
@@ -3720,38 +4180,86 @@ bool TestNativeStorageEvents() {
     if (job.pauseEvent) CloseHandle(job.pauseEvent);
     memcpy(&app,saved,sizeof(App)); Release(saved); return ok;
 }
+// Every answer of "File already exists" reaches the transfer; closing it cancels, and the tags name the newer file.
+bool TestConflictWindow(const wchar_t* newer,const wchar_t* older) {
+    ConflictRequest request={}; request.source=newer; request.destination=older; bool ok=true; FILETIME times[2]={{0,30000000},{0,30000000}}; times[0].dwHighDateTime+=604; // about 3 days
+    for (int i=0;i<2;++i) { HANDLE h=CreateFileW(i?older:newer,FILE_WRITE_ATTRIBUTES,0,nullptr,OPEN_EXISTING,0,nullptr); ok=ok && h!=INVALID_HANDLE_VALUE && SetFileTime(h,nullptr,nullptr,&times[i]); if (h!=INVALID_HANDLE_VALUE) CloseHandle(h); }
+    for (int policy:transfer_conflict::Order) {
+        auto s=ConflictState(&request,false); HWND h=transfer_conflict::create(nullptr,s); if (!h) return false;
+        ok=ok && s.policy==transfer_review::Skip && s.fresh.tag==L"Newer by 3 days" && s.there.tag==L"Older" && !s.fresh.size.empty();
+        SendMessageW(h,WM_COMMAND,MAKEWPARAM(transfer_review::CardId+policy,BN_CLICKED),0); SendMessageW(h,WM_COMMAND,IDOK,0); ok=ok && s.accepted && s.done && s.policy==policy;
+    }
+    std::swap(request.source,request.destination); auto s=ConflictState(&request,true); HWND h=transfer_conflict::create(nullptr,s); if (!h) return false;
+    SendMessageW(h,WM_CLOSE,0,0); ok=ok && s.done && !s.accepted && s.fresh.tag==L"Older" && s.there.tag==L"Newer by 3 days";
+    return ok && policyChoices[transfer_review::Overwrite]==ConflictChoice::OverwriteAll && policyChoices[transfer_review::Skip]==ConflictChoice::SkipAll && policyChoices[transfer_review::Newer]==ConflictChoice::UpdateNewer &&
+        policyChoices[transfer_review::KeepBoth]==ConflictChoice::KeepBoth && policyChoices[transfer_review::KeepOld]==ConflictChoice::RenameOld;
+}
+bool TestDetailWindows() { // a log in plain words, the failed files that wait for a retry, permissions and help
+    const std::wstring log=L"Fixmere Files 1.0.0\r\nTime\tAction\tPath\tWindows error\tDetails\r\n2026-12-30 07:17:29\tCOPIED_VERIFIED\tD:\\to\\a.txt\r\n2026-12-30 07:17:29\tSKIP_EXISTS\tD:\\to\\b.txt\r\n"
+        L"2026-12-30 07:17:30\tERROR\tC:\\from\\c.txt\t32\tshared\r\n2026-12-30 07:17:30\tRETRY_SOURCE\tC:\\from\\c.txt\r\n2026-12-30 07:17:30\tRETRY_DESTINATION\tD:\\to\\c.txt\r\n"
+        L"2026-12-30 07:17:30\tERROR\tC:\\from\\d.txt\t1392\tcorrupted\r\n2026-12-30 07:17:31\tSOMETHING_NEW\tD:\\to\\e.txt\r\n2026-12-30 07:17:31\tJOB_FINISHED\t\r\n";
+    transfer_details::State s; s.report=transfer_details::read(log,[](const std::wstring& p) { return p; }); const auto& r=s.report; using namespace transfer_details;
+    bool ok=r.rows.size()==5 && r.count[Done]==1 && r.count[Skipped]==1 && r.count[Failed]==2 && r.count[Note]==1 && r.finished && !r.canceled && !r.moving && r.ended==L"2026-12-30 07:17:31" && headline(r)==L"2 items failed";
+    ok=ok && r.rows[2].name==L"c.txt" && r.rows[2].what==transfer_details::reason(ERROR_SHARING_VIOLATION) && r.rows[2].where==L"C:\\from\\  \u2192  D:\\to\\c.txt" && r.rows[3].what==L"corrupted" && r.rows[4].what==L"SOMETHING_NEW" && transfer_details::read(L"",[](const std::wstring& p) { return p; }).rows.empty();
+    auto saved=app.failed; FailedItem one={}; one.source=const_cast<wchar_t*>(L"C:\\from\\c.txt"); one.destination=const_cast<wchar_t*>(L"D:\\to\\c.txt"); app.failed=&one; const auto waiting=Waiting(r); ok=ok && waiting.size()==1; app.failed=nullptr; ok=ok && Waiting(r).empty(); app.failed=saved;
+    s.canRetry=s.hasLog=true; HWND h=create(nullptr,s); if (!h) return false;
+    ok=ok && s.filter==Failed && SendMessageW(s.list,LB_GETCOUNT,0,0)==2; const size_t expected[]={5,1,1,2}; for (int i=0;i<4;++i) { SendMessageW(h,WM_COMMAND,MAKEWPARAM(FilterId+i,BN_CLICKED),0); ok=ok && s.shown.size()==expected[i] && (i || s.shown[0]==2); }
+    SendMessageW(h,WM_COMMAND,MAKEWPARAM(RetryId,BN_CLICKED),0); ok=ok && s.done && s.retry;
+    info_window::Access some; some.known=some.read=true; for (auto page:{info_window::permissions(L"C:\\from\\c.txt",some),info_window::permissions(L"C:\\from\\c.txt",{}),info_window::help(L"1.0.0")}) {
+        HWND w=info_window::create(nullptr,page); if (!w) return false; ok=ok && page.content>100 && !page.spoken.empty(); SendMessageW(page.page,WM_KEYDOWN,VK_END,0); SendMessageW(w,WM_COMMAND,IDCANCEL,0); ok=ok && page.done; }
+    const auto told=info_window::permissions(L"C:\\from\\c.txt",some).spoken; return ok && told.find(L"Read: allowed")!=std::wstring::npos && told.find(L"Delete: not allowed")!=std::wstring::npos;
+}
 bool TestNativeTransferReview() {
     unsigned savedDpi=app.dpi; HINSTANCE savedInstance=app.instance;
     app.dpi=96; app.instance=GetModuleHandleW(nullptr);
-    WNDCLASSW wc={}; wc.lpfnWndProc=TransferReviewProc; wc.hInstance=app.instance; wc.lpszClassName=L"FixmereReviewTest";
-    bool ok=RegisterClassW(&wc) || GetLastError()==ERROR_CLASS_ALREADY_EXISTS;
+    bool ok=true;
     for (int choice=0;ok && choice<6;++choice) for (unsigned moving=0;ok && moving<2;++moving) for (unsigned verify=0;ok && verify<2;++verify) {
         Job job={}; job.id=123; job.askOnConflict=true; job.moving=moving!=0;
         job.filter=categoryPatterns[choice];
-        const wchar_t* expectedFilter=job.filter;
+        const wchar_t* expectedFilter=job.filter; job.sourceLabel=const_cast<wchar_t*>(L"fixture source"); job.destinationLabel=const_cast<wchar_t*>(L"fixture target");
         if (!moving) {
-            job.sourceLabel=const_cast<wchar_t*>(L"fixture source"); job.destinationLabel=const_cast<wchar_t*>(L"fixture target");
             RememberCompletedJob(&job);
             auto repeated=RepeatCompletedJob(job.id);
             ok=repeated && repeated->filter==expectedFilter;
             if (repeated) job.filter=repeated->filter;
             FreeJob(repeated); FreeCompletedJobs();
         }
-        TransferReviewState state={}; state.job=&job; state.text=L"Disposable control fixture; no file operations.";
-        HWND h=CreateWindowW(wc.lpszClassName,L"",WS_OVERLAPPEDWINDOW,0,0,720,540,nullptr,nullptr,app.instance,&state);
+        auto state=ReviewState(&job); HWND h=transfer_review::create(nullptr,state);
         if (!h) { ok=false; break; }
-        SendMessageW(state.policy,CB_SETCURSEL,static_cast<WPARAM>(choice),0);
-        SendMessageW(state.verify,BM_SETCHECK,verify ? BST_CHECKED : BST_UNCHECKED,0);
-        ok=ok && SendMessageW(state.category,CB_GETCURSEL,0,0)==choice;
-        SendMessageW(h,WM_COMMAND,IDOK,0);
-        ok=ok && state.done && state.accepted && job.askOnConflict==(choice==0) && job.replace==(choice==1) &&
+        const bool extra=choice==3 || choice==5; if (extra && !state.more) SendMessageW(h,WM_COMMAND,transfer_review::MoreId,0);
+        SendMessageW(h,WM_COMMAND,MAKEWPARAM(transfer_review::CardId+choice,BN_CLICKED),0);
+        SendMessageW(state.verify_,BM_SETCHECK,verify ? BST_CHECKED : BST_UNCHECKED,0);
+        ok=ok && state.policy==choice && state.category==choice && SendMessageW(state.category_,CB_GETCURSEL,0,0)==choice && IsWindowEnabled(state.verify_)==(moving ? FALSE : TRUE);
+        SendMessageW(h,WM_COMMAND,IDOK,0); ApplyReview(state,&job);
+        ok=ok && state.done && job.reviewAccepted && job.askOnConflict==(choice==0) && job.replace==(choice==1) &&
             job.conflictChoice==policyChoices[choice] && job.verify==(moving || verify) && job.filter==categoryPatterns[choice];
     }
-    if (ok) {
-        Job job={}; TransferReviewState state={}; state.job=&job; state.text=L"Cancellation fixture.";
-        HWND h=CreateWindowW(wc.lpszClassName,L"",WS_OVERLAPPEDWINDOW,0,0,720,540,nullptr,nullptr,app.instance,&state);
-        if (h) { job.canceled=1; SendMessageW(h,WM_TIMER,1,0); ok=state.done && !state.accepted && !IsWindow(h); }
+    if (ok) { // a canceled job cannot be accepted, and the safe button has the first focus
+        Job job={}; job.sourceLabel=job.destinationLabel=const_cast<wchar_t*>(L"fixture"); auto state=ReviewState(&job); HWND h=transfer_review::create(nullptr,state);
+        if (h) { job.canceled=1; SendMessageW(h,WM_TIMER,1,0); ApplyReview(state,&job); ok=state.done && !job.reviewAccepted && !IsWindow(h); }
         else ok=false;
+    }
+    if (ok) { // while the files are counted a choice can be made, but only the finished count lets the transfer start
+        Job job={}; job.sourceLabel=job.destinationLabel=const_cast<wchar_t*>(L"fixture"); auto state=ReviewState(&job); state.counting=true; transfer_review::whileCounting(state.facts);
+        state.count=[&job](transfer_review::Facts& f) { if (!Counted(&job)) { CountFacts(f,&job,true); return false; } f=ReviewFacts(&job); return true; };
+        HWND h=transfer_review::create(nullptr,state); ok=h!=nullptr;
+        if (h) {
+            job.plannedFiles=7; SendMessageW(h,WM_TIMER,1,0); ok=state.counting && !IsWindowEnabled(state.start) && state.facts.amount.find(L"7 files")==0;
+            SendMessageW(h,WM_COMMAND,MAKEWPARAM(transfer_review::CardId+transfer_review::Skip,BN_CLICKED),0); SendMessageW(h,WM_COMMAND,IDOK,0); ok=ok && !state.done && IsWindow(h);
+            job.plannedFiles=9; job.collisions=2; InterlockedExchange(&job.counted,1); SendMessageW(h,WM_TIMER,1,0);
+            ok=ok && !state.counting && IsWindowEnabled(state.start) && !state.notes && state.facts.amount.find(L"9 files")==0 && !state.facts.existing.empty() && state.policy==transfer_review::Skip && transfer_review::firstFocus(state)==state.cancel;
+            SendMessageW(h,WM_COMMAND,IDOK,0); ApplyReview(state,&job); ok=ok && state.done && job.reviewAccepted && !job.askOnConflict && job.conflictChoice==ConflictChoice::SkipAll;
+        }
+        if (!ok) ReportSelfTestDetail(L"DETAIL: the transfer window must open while the files are counted and wait with the start.\r\n");
+    }
+    if (ok) { // closing "More choices" never leaves a hidden answer or file type active
+        Job job={}; job.sourceLabel=job.destinationLabel=const_cast<wchar_t*>(L"fixture"); job.conflictChoice=ConflictChoice::KeepBoth; job.filter=categoryPatterns[2]; auto state=ReviewState(&job); HWND h=transfer_review::create(nullptr,state);
+        ok=h && state.more && state.policy==3 && state.category==2; if (h) { SendMessageW(h,WM_COMMAND,transfer_review::MoreId,0); ok=ok && !state.more && state.policy==0 && state.category==0; SendMessageW(h,WM_COMMAND,IDCANCEL,0); ApplyReview(state,&job); ok=ok && !job.reviewAccepted && job.conflictChoice==ConflictChoice::KeepBoth; }
+    }
+    if (ok) { // what the screen says about a transfer that does not fit
+        Job job={}; job.moving=true; job.sourceLabel=job.destinationLabel=const_cast<wchar_t*>(L"C:\\"); job.plannedFiles=1; job.plannedBytes=1ull<<60; job.oversized=2; job.collisions=1; Task task={}; task.source=const_cast<wchar_t*>(L"C:\\a\\b.txt"); task.destination=const_cast<wchar_t*>(L"C:\\b.txt"); job.first=&task;
+        auto f=ReviewFacts(&job); ok=!f.spaceKnown && f.freeNow.find(L"no extra space")!=std::wstring::npos && f.verifyLocked && f.notes.size()==2; // a move on one drive
+        job.moving=false; f=ReviewFacts(&job); ok=ok && f.spaceKnown && f.freeAfter.find(L"too little")!=std::wstring::npos && f.notes.size()==2 && f.notes[0].level==progress_card::Bad && f.existing==L"1 file already exists" && f.from==L"C:\\a\\b.txt" && !f.verifyLocked;
     }
     app.dpi=savedDpi; app.instance=savedInstance; return ok;
 }
@@ -3786,9 +4294,6 @@ int RunApplication(ToolAction* startup) {
     wc.hIcon=LoadIconW(app.instance,MAKEINTRESOURCEW(1)); wc.hIconSm=wc.hIcon; wc.lpfnWndProc=WindowProc; wc.lpszClassName=L"FixmereFilesMain";
     if (!RegisterClassExW(&wc)) return 1;
     wc.lpszClassName=L"FixmereNameDialog"; wc.lpfnWndProc=InputProc; wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1); RegisterClassExW(&wc);
-    wc.lpszClassName=L"FixmereConflictDialog"; wc.lpfnWndProc=ConflictProc; RegisterClassExW(&wc);
-    wc.lpszClassName=L"FixmereTransferDetails"; wc.lpfnWndProc=DetailsProc; RegisterClassExW(&wc);
-    wc.lpszClassName=L"FixmereTransferReview"; wc.lpfnWndProc=TransferReviewProc; RegisterClassExW(&wc);
     int windowWidth=Scale(1240),windowHeight=Scale(820);
     RECT work={};
     if (SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0)) {
@@ -3798,6 +4303,9 @@ int RunApplication(ToolAction* startup) {
     }
     HWND h=CreateWindowExW(0,L"FixmereFilesMain",L"Fixmere - Files",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,windowWidth,windowHeight,nullptr,nullptr,app.instance,nullptr); // no menu bar: MakeMenu runs in CreateControls
     if (!h) return 1;
+    { RECT at={}; MONITORINFO monitor={sizeof(monitor)}; // Windows places it down and to the right, partly under the taskbar on a small screen
+      if (GetWindowRect(h,&at) && GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&monitor)) { const RECT& area=monitor.rcWork;
+        SetWindowPos(h,nullptr,std::max<LONG>(area.left,std::min<LONG>(at.left,area.right-(at.right-at.left))),std::max<LONG>(area.top,std::min<LONG>(at.top,area.bottom-(at.bottom-at.top))),0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE); } }
     ShowWindow(h,SW_SHOW); UpdateWindow(h); SetFocus(app.panes[0].list);
     if(updater::environment(L"FIXMERE_EDITION")==L"Files"){
         updater::homeReady({});
@@ -3819,6 +4327,10 @@ int RunApplication(ToolAction* startup) {
     MSG message={};
     while (GetMessageW(&message,nullptr,0,0)>0) {
         if(RouteSystemOverviewMessage(message))continue;
+        if (inlineRename.active && message.hwnd==ListView_GetEditControl(app.panes[inlineRename.pane].list)) { // every key is for the name
+            if (message.message==WM_KEYDOWN && message.wParam==VK_TAB) SetFocus(app.panes[inlineRename.pane].list); else { TranslateMessage(&message); DispatchMessageW(&message); }
+            continue;
+        }
         bool handled=false;
         if ((message.message==WM_KEYDOWN || message.message==WM_SYSKEYDOWN) && IsWindowEnabled(app.window) && !app.closing && MainOwnsMessage(message.hwnd,GetFocus())) {
             HWND focus=GetFocus(); bool list=false;
@@ -3830,11 +4342,14 @@ int RunApplication(ToolAction* startup) {
             else if (list && message.wParam==VK_DELETE) { DeleteSelection((GetKeyState(VK_SHIFT)&0x8000)!=0); handled=true; }
             else if (ctrl && (GetKeyState(VK_SHIFT)&0x8000) && message.wParam=='F') { RunTool(ToolMode::Search); handled=true; }
             else if (list && ctrl && message.wParam=='V') { PasteFiles(); handled=true; }
+            else if (list && ctrl && message.wParam=='Z') { UndoRename(); handled=true; }
             else if (list && alt && message.wParam==VK_RETURN) { Properties(); handled=true; }
             else if (alt && message.wParam==VK_LEFT) { History(app.active,-1); handled=true; }
             else if (alt && message.wParam==VK_RIGHT) { History(app.active,1); handled=true; }
             else if (alt && message.wParam==VK_HOME) { Navigate(app.active,ComputerLocation); handled=true; }
-            else if (ctrl && message.wParam==VK_RETURN) { OpenSelectedTab(); handled=true; }
+            else if (list && !alt) handled=ListKey(focus,message.wParam,ctrl);
+            if (handled) continue;
+            if (ctrl && message.wParam==VK_RETURN) { OpenSelectedTab(); handled=true; }
             else if (ctrl && message.wParam=='T') { if(GetKeyState(VK_SHIFT)&0x8000)DuplicateTab(app.active);else NewTab(app.active); handled=true; }
             else if (ctrl && message.wParam=='W') { CloseTab(app.active); handled=true; }
             else if (ctrl && message.wParam=='L') { SetFocus(app.panes[app.active].pathEdit); SendMessageW(app.panes[app.active].pathEdit,EM_SETSEL,0,-1); handled=true; }

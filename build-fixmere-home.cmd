@@ -48,7 +48,7 @@ if not "%errorlevel%"=="0" exit /b 1
 call "%~dp0tools\release\build-identity.cmd" || exit /b 1
 rc /nologo %FIXMERE_IDENTITY_RC% /I resources /D FIXMERE_ICON_GALLERY /fo "%OUT%\home.res" resources\app-icons.rc
 if errorlevel 1 exit /b 1
-cl /nologo %HOME_FEATURES% /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /wd4191 /Fo"%OUT%\home.obj" src\fixmere_home.cpp "%OUT%\desktop-provider.obj" "%OUT%\home.res" /link /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereHome.exe"
+cl /nologo %HOME_FEATURES% /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /wd4191 /Fo"%OUT%\home.obj" src\fixmere_home.cpp "%OUT%\desktop-provider.obj" "%OUT%\home.res" /link /dependentloadflag:0x800 /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereHome.exe"
 if errorlevel 1 exit /b 1
 link /nologo "%OUT%\home.obj" "%OUT%\desktop-provider.obj" "%OUT%\home.res" /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\FixmereHome-preview.exe"
 if errorlevel 1 exit /b 1

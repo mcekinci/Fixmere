@@ -38,7 +38,8 @@ private:
   const auto attributes=GetFileAttributesW(item.program.c_str());if(attributes==INVALID_FILE_ATTRIBUTES||(attributes&FILE_ATTRIBUTE_DIRECTORY))return L"Windows cannot find that program. Check the path.";
   if(options_.nameTaken&&options_.nameTaken(item.name,item.allUsers))return L"A startup item named \""+item.name+L"\" already exists. Choose another name.";
   return {};}
- void accept(){NewItem item;message_=check(item);if(message_.empty()){result_=item;finished_=true;}sync();}
+ void accept(){NewItem item;message_=check(item);if(message_.empty()){result_=item;finished_=true;}sync();
+  if(!finished_)SetFocus(fields_[item.program.empty()&&!item.name.empty()?Program:message_.find(L"program")!=message_.npos?Program:Name]);} // typing goes to the field that is wrong
  void browse(){wchar_t path[1024]{};OPENFILENAMEW file{sizeof(file)};file.hwndOwner=window_;file.lpstrFilter=L"Programs\0*.exe;*.com;*.bat;*.cmd\0All files\0*.*\0";file.lpstrFile=path;file.nMaxFile=static_cast<DWORD>(std::size(path));file.lpstrTitle=L"Choose the program to start";file.Flags=OFN_FILEMUSTEXIST|OFN_PATHMUSTEXIST|OFN_NOCHANGEDIR|OFN_EXPLORER|OFN_HIDEREADONLY;
   if(GetOpenFileNameW(&file)){SetWindowTextW(fields_[Program],path);message_.clear();sync();}}
  LRESULT message(UINT m,WPARAM a,LPARAM b){

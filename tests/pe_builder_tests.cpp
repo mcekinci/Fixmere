@@ -316,13 +316,21 @@ int main(){
   };
   auto fresh=[&]{
    removeTree(root/L"stick");fs::create_directories(root/L"stick");
-   FakeUsb f;f.disks={ok};f.target.root=stickRoot;return f;
+   FakeUsb f;f.disks={ok};f.target.root=stickRoot/L"";return f; /* Windows ends a volume path with a backslash */
   };
   {auto f=fresh();int last=-1;const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet,[&](int p){last=p;});
    check(o.ok&&f.target.layouts==1&&f.calls.size()==1&&contains(f.calls[0],L"format.com")&&
-     contains(f.calls[0],stickRoot.c_str())&&contains(f.calls[0],L"/FS:FAT32")&&last==1000,"the confirmed stick is partitioned, formatted by its volume path, written and read back");
+     contains(f.calls[0],stickRoot.c_str())&&!contains(f.calls[0],L"\\ /FS:")&&contains(f.calls[0],L" /FS:FAT32")&&last==1000,"the confirmed stick is partitioned, formatted by its volume path, written and read back");
    check(network_catalog::readBounded(root/L"logs"/L"build.log",4096).find("fake format output")!=std::string::npos,"format output is logged");
    check(fileSha256(root/L"stick"/L"sources"/L"boot.wim")==fileSha256(media/L"sources"/L"boot.wim")&&isFile(root/L"stick"/L"efi"/L"boot"/L"bootx64.efi"),"every staged file reaches the stick");}
+  {put(work/L"media"/L"sources"/L"boot.wim",std::string(32<<20,'w')); // one big file: progress and Cancel inside it
+   std::vector<int> copy,verify;bool reading=false;const Report phases=[&](int phase,const std::wstring&){reading=phase==Verify;};
+   auto f=fresh();const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,phases,[&](int p){(reading?verify:copy).push_back(p);});
+   check(o.ok&&copy.size()>8&&copy.back()==1000&&std::is_sorted(copy.begin(),copy.end())&&verify.size()>8&&verify.back()==1000&&std::is_sorted(verify.begin(),verify.end()),"copying and checking one big file show progress");
+   for(const bool late:{false,true}){auto g=fresh();std::atomic<bool> stop{false};reading=false;int after=0;
+    const auto c=writeUsb(work,ok,root/L"logs",g.platform(),g.target,stop,phases,[&](int p){if(stop)++after;if(reading==late&&p>100)stop=true;});
+    check(!c.ok&&c.cancelled&&c.stickErased&&!after&&contains(c.error,L"cancelled")&&contains(c.error,L"incomplete"),"Cancel stops inside the big file, while copying and while checking");}
+   put(work/L"media"/L"sources"/L"boot.wim",std::string(1<<20,'w'));}
   {auto f=fresh();f.disks[0].serial=L"OTHER";const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);
    check(!o.ok&&!f.target.layouts&&contains(o.error,L"replaced")&&!contains(o.error,L"incomplete"),"a different stick on the same number is never erased");}
   {auto f=fresh();f.disks.clear();const auto o=writeUsb(work,ok,root/L"logs",f.platform(),f.target,cancel,quiet);check(!o.ok&&!f.target.layouts&&contains(o.error,L"unplugged"),"an unplugged stick is reported before erasing");}

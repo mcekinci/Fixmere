@@ -9,11 +9,11 @@
 namespace recovery_report {
 // The three lines a customer reads: what was found, what was done, what to do next.
 inline std::wstring summary(const std::vector<offline_windows::Check>&checks,const std::vector<journal::Entry>&session){int bad=0,warn=0;std::wstring names;for(auto&c:checks){if(c.level==offline_windows::Bad){++bad;names+=(names.empty()?L"":L", ")+c.name;}warn+=c.level==offline_windows::Warn;}
- size_t live=0,undone=0;for(auto&e:session)++(e.undone?undone:live);auto n=[](size_t v,const wchar_t*one,const wchar_t*many){return std::to_wstring(v)+L" "+(v==1?one:many);};
+ size_t live=0,undone=0;for(auto&e:session)if(e.changed)++(e.undone?undone:live);auto n=[](size_t v,const wchar_t*one,const wchar_t*many){return std::to_wstring(v)+L" "+(v==1?one:many);};
  std::wstring s;
  s+=L"Found: "+(checks.empty()?std::wstring(L"no checks run"):n(bad,L"problem",L"problems")+L", "+n(warn,L"warning",L"warnings")+(names.empty()?L"":L" ("+names+L")"))+L"\r\n";
- s+=L"Done: "+(session.empty()?std::wstring(L"nothing changed"):n(live,L"change",L"changes")+L", "+std::to_wstring(undone)+L" undone")+L"\r\n";
- return s+(live?L"Next: start this Windows normally and confirm it boots\r\n":L"Next: no repair was made\r\n");}
+ s+=L"Done: "+(!live&&!undone?std::wstring(L"nothing changed"):n(live,L"change",L"changes")+L", "+std::to_wstring(undone)+L" undone")+L"\r\n";
+ return s+(live?L"Next: start this Windows normally and confirm it boots\r\n":!session.empty()&&!session.back().changed?L"Next: read the command report; no repair was made\r\n":L"Next: no repair was made\r\n");}
 inline bool save(const std::wstring& path,const std::wstring& value) {
  const auto text=report_privacy::forDestination(path,value);
  // The atomic writer appends a sibling name, which can take a valid path over MAX_PATH.

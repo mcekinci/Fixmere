@@ -242,6 +242,7 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
  // Microsoft DISM: Dism /Image:C:\ /Cleanup-Image /RevertPendingActions (offline image only)
  check(build(fs,Operation::RevertPending,L"D:\\Windows",L"",c)&&c.tool==L"C:\\Windows\\System32\\dism.exe"&&c.arguments==std::vector<std::wstring>({L"/Image:D:\\",L"/Cleanup-Image",L"/RevertPendingActions",L"/NoRestart",L"/LogPath:C:\\Logs\\a.sfc.log"}),"pending updates are reverted on the offline image only");
  check(build(fs,Operation::CheckDisk,L"D:\\Windows",L"",c)&&c.tool==L"C:\\Windows\\System32\\chkdsk.exe"&&c.arguments==std::vector<std::wstring>({L"D:",L"/F"}),"CHKDSK /F targets the drive of the offline Windows");
+ check(c.Line()==L"\"C:\\Windows\\System32\\chkdsk.exe\" D: /F"&&Argument(L"/x:a b")==L"\"/x:a b\""&&Argument(L"")==L"\"\"","CHKDSK gets its switch without quotes; an argument with a space keeps them");
  check(build(fs,Operation::CheckSurface,L"D:\\Windows",L"",c)&&c.arguments[1]==L"/R","CHKDSK /R is a separate, slower choice");
  {std::wstring e;check(!Build(fs,Operation::CheckDisk,L"D:\\Windows",L"",L"C:\\Windows\\System32",L"D:\\Logs\\a.log",c,e)&&e.find(L"another drive")!=std::wstring::npos,"CHKDSK refuses a report folder on the drive it must lock");}
  check(!build(fs,Operation::CheckDisk,L"E:\\Repair\\Windows",L"",c),"CHKDSK refuses a Windows inside a folder (a mounted image)");
@@ -310,6 +311,8 @@ int main(){unsigned count=0,failed=0;auto check=[&](bool ok,const char* label){+
    L"Windows Boot Loader\r\n-------------------\r\nidentifier              {bbbb}\r\ndescription             Old Windows\r\nosdevice                partition=Y:\r\nsystemroot              \\Windows\r\n\r\n"
    L"Windows Boot Loader\r\n-------------------\r\nidentifier              {cccc}\r\ndescription             Unlettered\r\nosdevice                partition=\\Device\\HarddiskVolume7\r\n";
   auto loaders=Loaders(store);check(loaders.size()==3&&loaders[0].id==L"{aaaa}"&&loaders[1].osdevice==L"partition=y:","boot entries are read from bcdedit /v output");
+  {auto french=store;for(size_t p;(p=french.find(L"identifier"))!=french.npos;)french.replace(p,10,L"identificateur");
+   const auto same=Loaders(french);check(same.size()==3&&same[0].id==L"{aaaa}"&&same[1].id==L"{bbbb}"&&same[2].id==L"{cccc}","boot entries are read whatever the language of bcdedit");}
   std::vector<Command> edits;const std::wstring bcd=LR"(S:\EFI\Microsoft\Boot\BCD)";
   check(BuildBcdEdits(fs,BcdEdit::RemoveDead,LR"(D:\Windows)",LR"(S:\)",true,LR"(C:\Windows\System32)",store,edits,err)&&edits.size()==1&&edits[0].arguments==std::vector<std::wstring>({L"/store",bcd,L"/delete",L"{bbbb}"}),"only the entry for a lettered drive without Windows is removed; this Windows and unlettered entries stay");
   for(bool uefi:{false,true}){

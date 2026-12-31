@@ -37,10 +37,10 @@ call :action %1
 if not "%errorlevel%"=="0" exit /b 1
 :app
 call "%~dp0..\..\..\tools\release\build-identity.cmd" || exit /b 1
-rc /nologo %FIXMERE_IDENTITY_RC% /I "..\..\..\resources" /D FIXMERE_APP_ICON=\"icons/analyzer.ico\" /fo "build-%1\app.res" "..\..\..\resources\app-icons.rc"
+rc /nologo %FIXMERE_IDENTITY_RC% /I "..\..\..\resources" /D FIXMERE_APP_ICON=\"icons/analyzer.ico\" /D "FIXMERE_APP_NAME=\"Fixmere Monitor\"" /fo "build-%1\app.res" "..\..\..\resources\app-icons.rc"
 if not "%errorlevel%"=="0" exit /b 1
 rem Compile actual sampler UI; execute only the forced synthetic preview in development.
-cl /nologo /std:c++17 /EHsc /MT /W4 /WX /utf-8 /I"..\..\..\src" process_main.cpp process_details.cpp process_connections.cpp process_snapshot.cpp process_environment.cpp process_extras.cpp environment_route.cpp ..\process-provider\process_provider.cpp ..\services\startup_services.cpp "build-%1\app.res" /Fo"build-%1\\" /Fe"build-%1\FixmereMonitor.exe" /link /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
+cl /nologo /std:c++17 /EHsc /MT /W4 /WX /utf-8 /I"..\..\..\src" process_main.cpp process_details.cpp process_connections.cpp process_snapshot.cpp process_environment.cpp process_extras.cpp environment_route.cpp ..\process-provider\process_provider.cpp ..\services\startup_services.cpp "build-%1\app.res" /Fo"build-%1\\" /Fe"build-%1\FixmereMonitor.exe" /link /dependentloadflag:0x800 /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if not "%errorlevel%"=="0" exit /b 1
 cl /nologo /std:c++17 /EHsc /MT /W4 /WX /utf-8 /I"..\..\..\src" /DPROCESSES_FORCE_PREVIEW /c process_main.cpp /Fo"build-%1\preview.obj"
 if not "%errorlevel%"=="0" exit /b 1
@@ -65,7 +65,7 @@ set "workerarch=x86"
 if /I "%~1"=="amd64" set "workerarch=x64"
 python environment_build.py prepare %1
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /EHsc /MT /W4 /WX /utf-8 environment_worker_main.cpp process_environment.cpp process_snapshot.cpp ..\integration\profile_expansion.cpp /Fo"build-%1\\" /Fe"build-%1\FixmereMonitorEnv-%workerarch%.exe" /link /largeaddressaware /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
+cl /nologo /std:c++17 /EHsc /MT /W4 /WX /utf-8 environment_worker_main.cpp process_environment.cpp process_snapshot.cpp ..\integration\profile_expansion.cpp /Fo"build-%1\\" /Fe"build-%1\FixmereMonitorEnv-%workerarch%.exe" /link /dependentloadflag:0x800 /largeaddressaware /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'"
 if errorlevel 1 exit /b 1
 python environment_build.py finish %1
 exit /b %errorlevel%

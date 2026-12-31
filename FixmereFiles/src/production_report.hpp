@@ -208,6 +208,8 @@ inline double performancePercent(){
  FreeLibrary(pdh);
  return value;
 }
+// The name of a drive's bus, or null for a drive the report leaves out (USB sticks, card readers, virtual disks).
+inline const wchar_t* busText(int bus,bool withUsb){return bus==BusTypeNvme?L"NVMe":bus==BusTypeSata?L"SATA":bus==BusTypeAta?L"ATA":bus==BusTypeSas?L"SAS":bus==BusTypeRAID?L"RAID":bus==BusTypeScsi?L"SCSI":bus==BusTypeUfs?L"UFS":bus==BusTypeMmc?L"eMMC":bus==BusTypeUsb&&withUsb?L"USB":nullptr;}
 inline Smbios readSmbios(){std::vector<BYTE> raw(GetSystemFirmwareTable('RSMB',0,nullptr,0));if(!raw.empty())raw.resize(GetSystemFirmwareTable('RSMB',0,raw.data(),DWORD(raw.size())));return parseSmbios(raw);}
 // Physical disks into f.drives (model, size, bus or RAID level); returns the name each disk number got, for otherSystems.
 inline std::map<DWORD,std::wstring> drives(Facts& f,bool withUsb=false,std::map<size_t,DWORD>* diskOfRow=nullptr){ // withUsb and diskOfRow (last row of each disk -> PhysicalDrive number) are for System Overview
@@ -215,7 +217,7 @@ inline std::map<DWORD,std::wstring> drives(Facts& f,bool withUsb=false,std::map<
   STORAGE_PROPERTY_QUERY q{StorageDeviceProperty,PropertyStandardQuery};BYTE buf[1024]{};DWORD got=0;DISK_GEOMETRY_EX g{};
   if(DeviceIoControl(h,IOCTL_STORAGE_QUERY_PROPERTY,&q,sizeof(q),buf,sizeof(buf),&got,nullptr)&&DeviceIoControl(h,IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,nullptr,0,&g,sizeof(g),&got,nullptr)){auto*d=(STORAGE_DEVICE_DESCRIPTOR*)buf;
    auto text=[&](DWORD off){std::wstring s;if(off&&off<sizeof(buf))for(const char*c=(const char*)buf+off;c<(const char*)buf+sizeof(buf)&&*c;++c)s+=wchar_t((unsigned char)*c);return tidy(s);};
-   const auto bus=d->BusType;const wchar_t*busName=bus==BusTypeNvme?L"NVMe":bus==BusTypeSata?L"SATA":bus==BusTypeAta?L"ATA":bus==BusTypeSas?L"SAS":bus==BusTypeRAID?L"RAID":bus==BusTypeScsi?L"SCSI":bus==BusTypeUfs?L"UFS":bus==BusTypeUsb&&withUsb?L"USB":nullptr;
+   const auto bus=d->BusType;const wchar_t*busName=busText(bus,withUsb);
    Raid raid;SCSI_ADDRESS a{sizeof(a)}; // shortcut: the nth RAID disk on a port is taken as the nth RAID set there; true for RST, which numbers volumes in creation order
    if(bus==BusTypeRAID&&DeviceIoControl(h,IOCTL_SCSI_GET_ADDRESS,nullptr,0,&a,sizeof(a),&got,nullptr))raid=csmiRaid(a.PortNumber,raidSeen[a.PortNumber]++);
    if(busName){auto vendor=text(d->VendorIdOffset),product=text(d->ProductIdOffset);if(vendor==L"NVMe"||vendor==L"ATA")vendor.clear();
@@ -244,7 +246,7 @@ inline Facts collect(){Facts f;const auto sm=readSmbios();
  if(sm.totalMB){f.memory=std::to_wstring(sm.totalMB)+L" MBytes"+(sm.clock?L" @ "+std::to_wstring(sm.clock)+L" MHz":L"");f.modules=sm.modules;}
  else{ULONGLONG kb=0;GetPhysicallyInstalledSystemMemory(&kb);f.memory=std::to_wstring(kb/1024)+L" MBytes";}
  struct Dx {unsigned vendor,device;unsigned long long dedicated,shared;std::wstring name;};std::vector<Dx> dx;
- if(HMODULE m=LoadLibraryW(L"dxgi.dll")){using Create=HRESULT(WINAPI*)(REFIID,void**);if(auto create=(Create)(void*)GetProcAddress(m,"CreateDXGIFactory1")){IDXGIFactory1*fac=nullptr;if(SUCCEEDED(create(__uuidof(IDXGIFactory1),(void**)&fac))){IDXGIAdapter1*a=nullptr;
+ if(HMODULE m=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)){using Create=HRESULT(WINAPI*)(REFIID,void**);if(auto create=(Create)(void*)GetProcAddress(m,"CreateDXGIFactory1")){IDXGIFactory1*fac=nullptr;if(SUCCEEDED(create(__uuidof(IDXGIFactory1),(void**)&fac))){IDXGIAdapter1*a=nullptr;
   for(UINT i=0;fac->EnumAdapters1(i,&a)!=DXGI_ERROR_NOT_FOUND;++i){DXGI_ADAPTER_DESC1 d{};if(SUCCEEDED(a->GetDesc1(&d))&&!(d.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))dx.push_back({d.VendorId,d.DeviceId,d.DedicatedVideoMemory,d.SharedSystemMemory,tidy(d.Description)});a->Release();}fac->Release();}}FreeLibrary(m);}
  const Pci*primary=nullptr;for(auto&p:pci){const bool display=p.classCode.rfind(L"03",0)==0,npu=p.name.find(L"NPU")!=std::wstring::npos||p.name.find(L"AI Boost")!=std::wstring::npos;if(!display&&!npu)continue;
   auto sub=subsystemVendor(p.subVendor);std::wstring memory;for(auto&x:dx)if(x.vendor==p.vendor&&x.device==p.device){memory=x.name+L", "+(x.dedicated>=(512ull<<20)?std::to_wstring(x.dedicated>>20)+L" MB VRAM":std::to_wstring(x.shared>>10)+L" KB SDRAM");break;}

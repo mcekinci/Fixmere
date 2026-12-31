@@ -17,7 +17,7 @@ cl /nologo /std:c++17 /utf-8 /EHsc /MT /W4 /WX /Fo"%OUT%\fixmere_crash_analyzer_
 if errorlevel 1 exit /b 1
 "%OUT%\fixmere_crash_analyzer_core-tests.exe"
 if not "%errorlevel%"=="0" exit /b 1
-cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\fixmere_crash_analyzer.obj" src\fixmere_crash_analyzer.cpp "%OUT%\fixmere_crash_analyzer.res" /link /DELAYLOAD:wevtapi.dll delayimp.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereCrashAnalyzer.exe"
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\fixmere_crash_analyzer.obj" src\fixmere_crash_analyzer.cpp "%OUT%\fixmere_crash_analyzer.res" /link /dependentloadflag:0x800 /DELAYLOAD:wevtapi.dll delayimp.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereCrashAnalyzer.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /DFIXMERE_CRASH_ANALYZER_PREVIEW /Fo"%OUT%\fixmere_crash_analyzer-preview.obj" src\fixmere_crash_analyzer.cpp "%OUT%\fixmere_crash_analyzer.res" /link /DELAYLOAD:wevtapi.dll delayimp.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\FixmereCrashAnalyzer-preview.exe"
 if errorlevel 1 exit /b 1

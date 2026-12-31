@@ -25,6 +25,9 @@ int main(){
  reset();dispatchFeature(window,*workspace::find(57664));assert(probe.shell==1&&probe.params==L"--page about");
  reset();SendMessageW(window,WM_COMMAND,35,0);assert(probe.shell==1&&probe.params==L"--page about");
  reset();activate(window,9);assert(probe.shell==1&&probe.params==L"--page preferences"); // the duplicate menu item (37) was removed in .19
+ {ui::shellRun=fakeShell;const auto guide=fullPath(L"Fixmere-Help.html");reset();SendMessageW(window,WM_COMMAND,31,0);
+  assert(probe.shell==1&&(ui::elevated()?probe.file==ui::explorerPath()&&probe.params==L"\""+guide+L"\"":probe.file==guide));}
+ for(int id:{2817,2818}){reset();dispatchFeature(window,*workspace::find(id));assert(probe.shell==1&&probe.file==ui::explorerPath()&&!probe.params.empty());} // Windows' own Explorer, by its full path
  for(int id:{113,114}){
   reset();SendMessageW(window,WM_COMMAND,MAKEWPARAM(id,BN_CLICKED),0);
   assert(probe.shell==0&&noticeText.empty());

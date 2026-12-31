@@ -21,7 +21,7 @@ set "OVERVIEW_OBJECT="
 if defined OVERVIEW_SOURCE set OVERVIEW_OBJECT="%OUT%\system_overview.obj"
 rc /nologo %FIXMERE_IDENTITY_RC% /I resources /fo "%OUT%\files.res" resources\fixmere.rc
 if errorlevel 1 (popd & exit /b 1)
-cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /GS- /GR- /Oi- /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 %OVERVIEW_DEFINITION% /Fo"%OUT%\\" /Fe"%OUT%\FixmereFiles.exe" src\core.cpp src\transfer.cpp src\folder_sizes.cpp src\settings.cpp src\shell_integration.cpp src\archive_engine.cpp src\file_commands.cpp src\tools.cpp src\toolkit.cpp src\app.cpp %OVERVIEW_SOURCE% src\icons.cpp src\selftest.cpp "%OUT%\files.res" /link /ENTRY:wWinMainCRTStartup /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /STACK:8388608 comctl32.lib gdi32.lib user32.lib kernel32.lib libucrt.lib libvcruntime.lib
+cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /GS- /GR- /Oi- /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 %OVERVIEW_DEFINITION% /Fo"%OUT%\\" /Fe"%OUT%\FixmereFiles.exe" src\core.cpp src\transfer.cpp src\folder_sizes.cpp src\settings.cpp src\shell_integration.cpp src\archive_engine.cpp src\file_commands.cpp src\tools.cpp src\toolkit.cpp src\app.cpp %OVERVIEW_SOURCE% src\icons.cpp src\selftest.cpp "%OUT%\files.res" /link /dependentloadflag:0x800 /ENTRY:wWinMainCRTStartup /SUBSYSTEM:WINDOWS /DYNAMICBASE /NXCOMPAT /STACK:8388608 comctl32.lib gdi32.lib user32.lib kernel32.lib libucrt.lib libvcruntime.lib
 set "RESULT=%errorlevel%"
 if not "%RESULT%"=="0" (popd & exit /b %RESULT%)
 rc /nologo %FIXMERE_IDENTITY_RC% /D FIXMERE_UI_TEST /I resources /fo "%OUT%\files-test.res" resources\fixmere.rc
@@ -37,7 +37,7 @@ set "RESULT=%errorlevel%"
 if not "%RESULT%"=="0" (popd & exit /b %RESULT%)
 cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /Fo"%OUT%\archive_engine-tests.obj" tests\archive_engine_tests.cpp "%OUT%\archive_engine.obj" advapi32.lib /link /SUBSYSTEM:CONSOLE /out:"%OUT%\archive_engine-tests.exe"
 if errorlevel 1 (popd & exit /b 1)
-cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /Fo"%OUT%\archive_engine_recovery-tests.obj" tests\archive_engine_recovery_tests.cpp /link /SUBSYSTEM:CONSOLE /out:"%OUT%\archive_engine_recovery-tests.exe"
+cl /nologo /utf-8 /std:c++17 /EHsc /O2 /W4 /MT /Fo"%OUT%\archive_engine_recovery-tests.obj" tests\archive_engine_recovery_tests.cpp shell32.lib /link /SUBSYSTEM:CONSOLE /out:"%OUT%\archive_engine_recovery-tests.exe"
 if errorlevel 1 (popd & exit /b 1)
 popd
 exit /b 0

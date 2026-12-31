@@ -25,6 +25,9 @@ int main() {
     assert(NameMatches(L"資料.txt",L"資料.???",false,Same));
     assert(NameMatches(L"x",L"",true,Same) && !NameMatches(L"x",L"",false,Same));
     assert(!NameMatches(L"x",L";;",false,Same));
+    assert(NameMatches(L"note 1.txt",L"note",false,Same,true) && !NameMatches(L"note 1.txt",L"note",false,Same));
+    assert(NameMatches(L"old note",L"zz;note",false,Same,true) && !NameMatches(L"note 1.txt",L"?note;note*.jpg;;",false,Same,true));
+    assert(!NameMatches(L"not",L"note",false,Same,true));
     unsigned random=7;
     for (unsigned i=0;i<25000;++i) {
         std::wstring name,pattern;

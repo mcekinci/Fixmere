@@ -199,7 +199,7 @@ inline bool extract(const fs::path& file,const fs::path& target,Mode mode){
  wchar_t system[MAX_PATH]{};
  if(!GetSystemDirectoryW(system,MAX_PATH)||!CreateDirectoryW(target.c_str(),nullptr))return false;
  return runWait(fs::path(system)/L"tar.exe",L"-xf \""+file.native()+L"\" -C \""+target.native()+
-   L"\""+(mode==Mode::Packed?L" Fixmere.exe":mode==Mode::Files?L" \"File Manager.exe\"":L""));
+   L"\""+(mode==Mode::Packed?L" Fixmere.exe \"File Manager.exe\"":mode==Mode::Files?L" \"File Manager.exe\"":L""));
 }
 // One of our own programs, by the product name in its version resource. Anything else in the folder belongs to the technician.
 inline bool ownProgram(const fs::path& path){
@@ -302,7 +302,8 @@ struct Transaction {
    auto kind=entry(path.native());
    if(kind==Entry::Directory)continue;
    if(kind!=Entry::File)return false;
-   if(mode!=Mode::Plain&&relative!=starter)continue;
+   if(mode!=Mode::Plain&&relative!=starter&&
+      !(mode==Mode::Packed&&relative==L"File Manager.exe"&&entry((root/relative).native())==Entry::File))continue; /* the Suite: File Manager.exe only where it is */
    const auto installed=relative==starter&&!starterAlias.empty()?starterAlias:relative;
    auto live=root/installed;
    auto backup=relative==starter?root/(mode==Mode::Files?L"File Manager.old.exe":L"Fixmere.old.exe"):fs::path(live.native()+L".fixmere-old");

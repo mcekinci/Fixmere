@@ -132,6 +132,12 @@ int wmain(int argc,wchar_t** argv){try{
   auto cool=heat;cool.hotShare=0;cool.cpuPeak=80;need(b::judgeHeat(cool,100,"").result=="Passed","far from the limit passes");
   cool.cpuPeak=96;need(b::judgeHeat(cool,100,"").result=="Warning","within 5 C of the limit warns");
   b::Summary none;none.drivePeak=72;auto missing=b::judgeHeat(none,-1,"PawnIO is not installed");need(missing.result=="Warning"&&missing.detail.find("not read: PawnIO is not installed")!=std::string::npos,"a hot drive warns even without the processor");
+  { /* the limits belong to the kind of drive, as in Sensors and Drive Health */
+   const auto warns=[](int peak,bool nvme){b::Summary s;s.drivePeak=peak;s.driveNvme=nvme;return b::judgeHeat(s,-1,"x").result=="Warning";};
+   need(!warns(54,false)&&warns(55,false)&&!warns(64,true)&&warns(65,true),"SATA warns from 55 C, NVMe from 65 C");
+   std::vector<b::Sample> mixed;for(int i=0;i<30;++i){b::Sample s{double(i),3000,100,true,true};s.drive=i<15?57:60;s.driveNvme=i>=15;mixed.push_back(s);}
+   const auto peak=b::summarize(mixed);need(peak.drivePeak==57&&!peak.driveNvme&&temps::overLimit({57,false})>temps::overLimit({60,true}),"the drive nearest its own limit is the one judged");
+  }
   none.drivePeak=-1;need(b::judgeHeat(none,-1,"x").result=="Skipped","nothing read is skipped, never passed");
   auto saved=heat;saved.valid=true;saved.when=b::wallClock();b::Summary back;need(b::decode(b::encode(saved),back)&&back.cpuSteady>85&&back.cpuPeak==90,"the saved run keeps its temperatures");
   b::Summary old;need(b::decode("thermal 1 1 132000000000000000 1 2500.000 4000.000 50.000 9.000 end\r\n",old)&&old.mhz==2500&&old.cpuSteady<0,"runs saved by 0.9.3 still load");
@@ -143,7 +149,7 @@ int wmain(int argc,wchar_t** argv){try{
   b::Summary roundtrip;need(b::decode(b::encode(measured),roundtrip)&&roundtrip.roomC==25&&b::resistance(roundtrip),"version 3 stores room and power");
   measured.roomC.reset();need(!b::resistance(measured),"missing room temperature suppresses resistance");
   measured.roomC=25;measured.packageWatts=0;need(!b::resistance(measured),"zero watts suppresses resistance");
-  need(!b::parseRoom(L" ")&&b::parseRoom(L" 23.5 ")==23.5&&!b::parseRoom(L"nan")&&!b::parseRoom(L"22 C"),"room accepts a plain finite number");
+  need(!b::parseRoom(L" ")&&b::parseRoom(L" 23.5 ")==23.5&&b::parseRoom(L"21,5")==21.5&&!b::parseRoom(L"1,2,3")&&!b::parseRoom(L"nan")&&!b::parseRoom(L"22 C"),"room accepts a plain finite number");
   auto later=back;later.cpuSteady=70;need(b::compare(back,later).find("steady processor temperature")!=std::string::npos,"before and after compare the temperature");}
  // Burn-in with a stand-in sensor: idle 50 C, 70 C under load.
  {face::testing::burnMillis=700;face::testing::cpuCelsius=50;
@@ -169,6 +175,7 @@ int wmain(int argc,wchar_t** argv){try{
   wchar_t saved[32768]{};GetEnvironmentVariableW(L"LOCALAPPDATA",saved,32768);SetEnvironmentVariableW(L"LOCALAPPDATA",root.c_str());
   bool installed=false;std::vector<std::wstring> ran;DWORD code=0;const auto realPresent=pawnio::present;const auto realLaunch=pawnio::launch;
   pawnio::present=[&]{return installed;};pawnio::launch=[&](std::wstring c,DWORD){ran.push_back(c);if(!code)installed=c.find(L"-install")!=std::wstring::npos;return code;};
+  need(temps::loadFailure(at+L"not-there.bin").find(L"missing")!=std::wstring::npos&&temps::loadFailure(at+L"PawnIO_setup.exe").find(L"does not support")!=std::wstring::npos,"a missing PawnIO file is not called an unsupported processor");
   std::wstring why;need(!pawnio::install(false,why,at)&&ran.empty()&&why.find(L"not the expected file")!=std::string::npos&&GetFileAttributesW(pawnio::marker().c_str())==INVALID_FILE_ATTRIBUTES,"a setup that is not the pinned file never runs");
   pawnio::expected=pawnio::sha256(at+L"PawnIO_setup.exe");
   need(pawnio::install(false,why,at)&&ran.size()==1&&ran[0].find(L"-install -silent")!=std::wstring::npos&&GetFileAttributesW(pawnio::marker().c_str())!=INVALID_FILE_ATTRIBUTES,"install runs silently and notes that it must be removed");
@@ -192,6 +199,13 @@ int wmain(int argc,wchar_t** argv){try{
   need(removed&&ran.size()==2&&ran[1].find(L"-uninstall -silent")!=std::wstring::npos&&GetFileAttributesW(pawnio::marker().c_str())==INVALID_FILE_ATTRIBUTES&&!installed,"WDIAG removes the PawnIO it installed");
   CloseHandle(gate);need(duringRemoval==WAIT_TIMEOUT&&removalTimeout==INFINITE,"PawnIO removal holds the named gate while the uninstaller runs");
   need(pawnio::install(true,why,at)&&installed&&!pawnio::removeIfOurs(at)&&installed,"a kept PawnIO is left installed");
+  // Fixmere Sensors keeps the gate as long as it is open: the cleanup gives up, and the marker is there for the next try.
+  {std::ofstream mark(pawnio::marker());mark<<"";}
+  {pawnio::Gate sensors;need(sensors.acquire(0)==WAIT_OBJECT_0,"the mock Sensors own the PawnIO gate");
+   bool gone=true;std::thread waiting([&]{gone=pawnio::removeIfOurs(at);});const DWORD ended=WaitForSingleObject(waiting.native_handle(),15000);
+   if(ended!=WAIT_OBJECT_0)sensors.release();waiting.join();
+   need(ended==WAIT_OBJECT_0&&!gone&&installed&&GetFileAttributesW(pawnio::marker().c_str())!=INVALID_FILE_ATTRIBUTES,"PawnIO cleanup does not wait for a Sensors window that stays open");}
+  DeleteFileW(pawnio::marker().c_str());
   ran.clear();need(pawnio::install(false,why,at)&&ran.empty(),"a PawnIO already there is used, not reinstalled");installed=false;
   code=5;need(!pawnio::install(false,why,at)&&why.find(L"code 5")!=std::wstring::npos&&GetFileAttributesW(pawnio::marker().c_str())==INVALID_FILE_ATTRIBUTES,"a failed install leaves no removal note");
   SetEnvironmentVariableW(L"LOCALAPPDATA",saved);pawnio::expected=pawnio::SetupSha256;pawnio::present=realPresent;pawnio::launch=realLaunch;std::filesystem::remove_all(root);}

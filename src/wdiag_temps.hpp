@@ -90,8 +90,7 @@ inline std::wstring said(DWORD code){
  if(code==WAIT_TIMEOUT)return L"the PawnIO setup did not finish within two minutes";
  return L"the PawnIO setup ended with code "+std::to_wstring(code);}
 // Installs PawnIO. Without keep, the marker is written first, so a crash still leads to removal on a later start.
-inline bool install(bool keep,std::wstring& why,const std::wstring& at=folder(),bool* installedHere=nullptr){
- if(installedHere)*installedHere=false;
+inline bool install(bool keep,std::wstring& why,const std::wstring& at=folder()){
  if(present())return true;
  const auto mark=marker();bool marked=false;
  if(!keep&&!mark.empty()){std::error_code ignored;std::filesystem::create_directories(mark.substr(0,mark.find_last_of(L'\\')),ignored);
@@ -99,13 +98,14 @@ inline bool install(bool keep,std::wstring& why,const std::wstring& at=folder(),
   if(f!=INVALID_HANDLE_VALUE){marked=true;CloseHandle(f);}
   else{why=L"Fixmere could not note that PawnIO must be removed afterwards, so it was not installed";return false;}}
  const DWORD code=runSetup(at,L"-install",120000);
- if(succeeded(code)&&present()){if(installedHere)*installedHere=true;return true;}
+ if(succeeded(code)&&present())return true;
  if(marked&&!present())DeleteFileW(mark.c_str());
  why=said(code);return false;}
-// Removes PawnIO only when this WDIAG (or an earlier one that ended early) installed it without keep.
+// Removes PawnIO only when this tool (or an earlier one that ended early) installed it without keep. Fixmere Sensors holds
+// the gate as long as it is open, so the wait is short: the marker stays, and the next start or close tries again.
 inline bool removeIfOurs(const std::wstring& at=folder()){
  const auto mark=marker();if(mark.empty()||GetFileAttributesW(mark.c_str())==INVALID_FILE_ATTRIBUTES)return false;
- Gate gate;if(gate.acquire(INFINITE)!=WAIT_OBJECT_0)return false;
+ Gate gate;if(gate.acquire(5000)!=WAIT_OBJECT_0)return false;
  if(GetFileAttributesW(mark.c_str())==INVALID_FILE_ATTRIBUTES)return false;
  // The uninstaller can still be changing the driver as long as its process is alive.
  if(present()&&!succeeded(runSetup(at,L"-uninstall",INFINITE)))return false; // the marker stays: the next start tries again
@@ -171,6 +171,8 @@ void readCores(std::vector<int>& out,const std::vector<GROUP_AFFINITY>& targets,
  }
  if(pinned)bind(original,nullptr);
 }
+// Why a module did not load: its file is gone (an antivirus may have taken it), or PawnIO refused it.
+inline std::wstring loadFailure(const std::wstring& module){return GetFileAttributesW(module.c_str())==INVALID_FILE_ATTRIBUTES?L"a PawnIO file is missing from the Fixmere folder":L"PawnIO does not support this processor";}
 struct Processor {
  pawnio::Device device;Vendor kind=Other;int limit=-1;bool ready=false;std::wstring why;
  // Opens the driver and loads the module for this processor; why says what is missing when it fails.
@@ -181,7 +183,7 @@ struct Processor {
   kind=vendor();if(kind==Other){why=L"this processor is not supported";return false;}
   if(!pawnio::present()){why=L"PawnIO is not installed";return false;}
   if(!device.open()){why=L"the PawnIO driver did not answer";return false;}
-  if(!device.load(at+(kind==Intel?L"IntelMSR.bin":L"AMDFamily17.bin"))){why=L"PawnIO does not support this processor";return false;}
+  const auto module=at+(kind==Intel?L"IntelMSR.bin":L"AMDFamily17.bin");if(!device.load(module)){why=loadFailure(module);return false;}
   ULONG64 v=0;
   if(kind==Intel){if(!device.msr(0x1A2,v)){why=L"the processor did not report its temperature limit";return false;}limit=tjMax(v);}
   ready=true;return true;
@@ -225,13 +227,15 @@ inline int graphics(){D3DKMT_ENUMADAPTERS2 list{};if(D3DKMTEnumAdapters2(&list)!
   if(D3DKMTQueryAdapterInfo(&q)==0&&p.Temperature>0&&p.Temperature<1500)hottest=(std::max)(hottest,int(p.Temperature/10));
   D3DKMT_CLOSEADAPTER close{adapters[i].hAdapter};D3DKMTCloseAdapter(&close);}
  return hottest;}
-// The hottest drive that reports a temperature, or -1. Needs administrator, like Drive Health.
-inline int drives(){int hottest=-1;unsigned char log[512];
+// The drive nearest to (or furthest over) the limit of its own kind, or -1. Needs administrator, like Drive Health.
+struct DriveHeat {int celsius=-1;bool nvme=false;};
+inline int overLimit(const DriveHeat& d){return d.celsius>0?d.celsius-int(drive_health::heatLimit(d.nvme).warn):INT_MIN;}
+inline DriveHeat drives(){DriveHeat hottest;unsigned char log[512];
  for(int n=0;n<32;++n){const auto path=L"\\\\.\\PhysicalDrive"+std::to_wstring(n);
   HANDLE h=CreateFileW(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);if(h==INVALID_HANDLE_VALUE)continue;
-  drive_health::Verdict v;
-  if(drive_health::nvmeLog(h,2,log,sizeof(log)))v=drive_health::judgeNvme(log);
+  drive_health::Verdict v;const bool nvme=drive_health::nvmeLog(h,2,log,sizeof(log));
+  if(nvme)v=drive_health::judgeNvme(log);
   else{std::vector<BYTE> a(512);if(drive_health::smartRead(h,READ_ATTRIBUTES,0,1,a.data()))v=drive_health::judgeAta(-1,a.data());}
-  CloseHandle(h);if(v.celsius>0&&v.celsius<120)hottest=(std::max)(hottest,v.celsius);}
+  CloseHandle(h);const DriveHeat d{v.celsius,nvme};if(v.celsius<120&&overLimit(d)>overLimit(hottest))hottest=d;}
  return hottest;}
 }

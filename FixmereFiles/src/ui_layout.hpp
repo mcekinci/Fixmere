@@ -4,7 +4,7 @@
 struct PaneGeometry {
     ViewRect label,tabs,plus,close,back,forward,up,drive,path,go,treeLabel,tree,filter,list,summary,space,spaceBar;
     bool driveVisible;
-    int columns[9];
+    int columns[8];
 };
 // tabs: a tab strip row above the address row; without it the pane letter, address row and "+" share one row.
 // footer: the per-pane summary and capacity line; the main window moves them into its status bar when no transfer panel hides it.
@@ -31,12 +31,12 @@ inline PaneGeometry CalculatePaneGeometry(ViewRect box,int treeWidth,bool trees,
     g.summary={x+8,footerY,g.spaceBar.x-x-24,19};
     }
     g.columns[1]=72;
-    if(listWidth>=900){g.columns[2]=100;g.columns[3]=142;g.columns[4]=92;g.columns[8]=118;}
-    else if(listWidth>=620){g.columns[2]=88;g.columns[3]=134;g.columns[4]=92;}
+    if(listWidth>=900){g.columns[2]=100;g.columns[3]=158;g.columns[4]=92;}
+    else if(listWidth>=620){g.columns[2]=88;g.columns[3]=150;g.columns[4]=92;}
     else if(listWidth>=420){g.columns[2]=76;g.columns[4]=88;}
     else if(listWidth>=270)g.columns[2]=72;
     if(listWidth>=420)g.columns[5]=g.columns[6]=g.columns[7]=28;
-    g.columns[0]=listWidth-18;for(unsigned i=1;i<9;++i)g.columns[0]-=g.columns[i];
+    g.columns[0]=listWidth-18;for(unsigned i=1;i<8;++i)g.columns[0]-=g.columns[i];
     if(g.columns[0]<60)g.columns[0]=60;
     if(!tabs)g.tabs={};
     return g;

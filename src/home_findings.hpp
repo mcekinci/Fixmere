@@ -139,7 +139,7 @@ inline void drawCard(DRAWITEMSTRUCT* item,const Board& b){
 inline void drawRow(DRAWITEMSTRUCT* item,const job_findings::Finding& f){
  const RECT r=item->rcItem;const HDC dc=item->hDC;
  const bool lit=(item->itemState&(ODS_FOCUS|ODS_SELECTED))!=0;
- HBRUSH back=CreateSolidBrush(lit?RGB(240,244,248):ui::white);FillRect(dc,&r,back);DeleteObject(back);SetBkMode(dc,TRANSPARENT);
+ HBRUSH back=CreateSolidBrush(lit&&!ui::highContrast?RGB(240,244,248):ui::white);FillRect(dc,&r,back);DeleteObject(back);SetBkMode(dc,TRANSPARENT);
  COLORREF tint{},strong{};ui::tone(tone(f),tint,strong);
  RECT bar{r.left+ui::d(8),r.top+ui::d(6),r.left+ui::d(11),r.bottom-ui::d(6)};HBRUSH mark=CreateSolidBrush(strong);FillRect(dc,&bar,mark);DeleteObject(mark);
  auto old=SelectObject(dc,ui::strong);SetTextColor(dc,ui::ink);

@@ -7,9 +7,11 @@
 #include <shlobj.h>
 #include <userenv.h>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cwchar>
 #include <cwctype>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <set>
@@ -28,12 +30,14 @@ namespace tempclean {
 struct Location{unsigned id;const wchar_t*name;std::wstring path;bool recycleBin=false;bool defaultOn=true;std::wstring note={};}; // note: why path is empty when the folder it hangs on was not trusted
 // The four folders every location hangs on. They never come from environment text (HKCU\Environment is writable by a standard user, and an elevated run inherits it).
 struct Anchors{std::wstring profile,localAppData,windows,programData;};
-struct FileIdentity{FILE_ID_INFO info{};LONGLONG size=0,lastWrite=0;bool valid=false;};
+struct FileIdentity{FILE_ID_INFO info{};LONGLONG size=0,lastWrite=0,created=0;bool valid=false;};
 struct Found{std::wstring path;ULONGLONG bytes;ULONGLONG items=1;FileIdentity identity={};}; // items: Recycle Bin entries behind a drive row
 // roots: one entry per part of Location.path, the part's resolved real path as it was at scan time ("" = skipped or not there). clean() refuses a part whose
 // root no longer resolves to the same place. notes: parts skipped on purpose ("skipped: folder is a link: ...").
-struct Scan{unsigned location;std::vector<Found> files;ULONGLONG bytes;size_t count;DWORD error;std::vector<std::wstring> roots={};std::vector<std::wstring> notes={};};
+struct Scan{unsigned location;std::vector<Found> files;ULONGLONG bytes;size_t count;DWORD error;std::vector<std::wstring> roots={};std::vector<std::wstring> notes={};size_t recent=0;bool stopped=false;}; // recent: files left out because they are newer than 24 hours; stopped: ended before everything was read, so it says nothing about the location
 struct Result{unsigned location;size_t deleted,inUse,refused;ULONGLONG freed;size_t changed=0;}; // refused: left its location, or could not be removed for any reason except "in use"
+// Shared with the window while a scan or clean runs: stop is read before every file, the counters (all locations together) move with every file. files: found, or deleted by a clean.
+struct Live{std::atomic<bool> stop{false};std::atomic<size_t> files{0},inUse{0};std::atomic<ULONGLONG> bytes{0};};
 struct Entry{std::wstring name;DWORD attrs;ULONGLONG size;};
 // Case-insensitive * and ? match (the fake's folder listing and the pattern locations use it).
 inline bool wild(const wchar_t*p,const wchar_t*s){if(!*p)return !*s;if(*p==L'*')return wild(p+1,s)||(*s&&wild(p,s+1));return *s&&(*p==L'?'||towlower(*p)==towlower(*s))&&wild(p+1,s+1);}
@@ -73,9 +77,10 @@ inline DWORD identity(HANDLE h,FileIdentity& id){
  FILE_BASIC_INFO time{};
  if(!GetFileInformationByHandleEx(h,FileStandardInfo,&size,sizeof(size))||
     !GetFileInformationByHandleEx(h,FileBasicInfo,&time,sizeof(time)))return GetLastError();
- id.size=size.EndOfFile.QuadPart;id.lastWrite=time.LastWriteTime.QuadPart;
+ id.size=size.EndOfFile.QuadPart;id.lastWrite=time.LastWriteTime.QuadPart;id.created=time.CreationTime.QuadPart;
  id.valid=true;return 0;
 }
+inline LONGLONG now(){FILETIME t{};GetSystemTimeAsFileTime(&t);return LONGLONG(ULONGLONG(t.dwHighDateTime)<<32|t.dwLowDateTime);}
 inline void scanIdentity(const std::wstring& path,FileIdentity& id){
  HANDLE h=CreateFileW(lng(path).c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                       nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
@@ -98,7 +103,7 @@ inline HRESULT recycleEmpty(const std::wstring&drive,DWORD flags){return SHEmpty
 // ---- in-memory fake ----
 namespace fake {
 inline Anchors&anchors(){static Anchors a;return a;}
-struct Node{DWORD attrs=FILE_ATTRIBUTE_NORMAL;ULONGLONG size=0;bool inUse=false;ULONGLONG id=0;LONGLONG lastWrite=0;};
+struct Node{DWORD attrs=FILE_ATTRIBUTE_NORMAL;ULONGLONG size=0;bool inUse=false;ULONGLONG id=0;LONGLONG lastWrite=0,created=0;};
 inline std::map<std::wstring,Node>&nodes(){static std::map<std::wstring,Node> m;return m;}                 // path -> file or folder
 inline std::map<std::wstring,std::wstring>&env(){static std::map<std::wstring,std::wstring> m;return m;}
 inline std::vector<std::wstring>&drives(){static std::vector<std::wstring> v;return v;}                    // fixed drives
@@ -108,13 +113,15 @@ inline std::vector<std::wstring>&listed(){static std::vector<std::wstring> v;ret
 inline std::map<std::wstring,std::wstring>&longs(){static std::map<std::wstring,std::wstring> m;return m;}   // path -> what GetLongPathName would say (default: the path)
 inline std::set<std::wstring>&noLong(){static std::set<std::wstring> s;return s;}                           // paths GetLongPathName fails for
 inline std::map<ULONG_PTR,std::wstring>&handles(){static std::map<ULONG_PTR,std::wstring> m;return m;}
+inline std::function<void()>&onFile(){static std::function<void()> f;return f;} // runs each time a scan or clean opens a file
 inline int&changes(){static int n=0;return n;}              // deletes and Recycle Bin empties; a scan must leave it at 0
 inline int&emptyCalls(){static int n=0;return n;}
 inline DWORD&lastEmptyFlags(){static DWORD f=0;return f;}
-inline void reset(){anchors()=Anchors{};nodes().clear();env().clear();drives().clear();finals().clear();longs().clear();noLong().clear();bins().clear();listed().clear();handles().clear();changes()=0;emptyCalls()=0;lastEmptyFlags()=0;}
+inline void reset(){onFile()=nullptr;anchors()=Anchors{};nodes().clear();env().clear();drives().clear();finals().clear();longs().clear();noLong().clear();bins().clear();listed().clear();handles().clear();changes()=0;emptyCalls()=0;lastEmptyFlags()=0;}
 inline void addDir(const std::wstring&p){nodes()[p].attrs=FILE_ATTRIBUTE_DIRECTORY;}
 inline void addLink(const std::wstring&p){nodes()[p].attrs=FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT;}
 inline void addFile(const std::wstring&p,ULONGLONG size,DWORD attrs=FILE_ATTRIBUTE_NORMAL){static ULONGLONG next=0;nodes()[p]={attrs,size,false,++next};}
+inline LONGLONG now(){return 134000000000000000LL;} // files without a time are old
 inline std::wstring env_(const wchar_t*name){auto i=env().find(name);return i==env().end()?std::wstring():i->second;}
 inline std::vector<std::wstring> fixedDrives(){return drives();}
 inline DWORD list(const std::wstring&dir,const std::wstring&pat,std::vector<Entry>&out){auto d=nodes().find(dir);if(d==nodes().end()||!(d->second.attrs&FILE_ATTRIBUTE_DIRECTORY))return ERROR_PATH_NOT_FOUND;listed().push_back(dir);
@@ -123,14 +130,15 @@ inline DWORD list(const std::wstring&dir,const std::wstring&pat,std::vector<Entr
 inline DWORD resolve(const std::wstring&path,std::wstring&out){if(!nodes().count(path))return ERROR_PATH_NOT_FOUND;auto f=finals().find(path);out=f==finals().end()?path:f->second;return 0;}
 inline DWORD longPath(const std::wstring&path,std::wstring&out){if(noLong().count(path))return ERROR_ACCESS_DENIED;if(!nodes().count(path))return ERROR_PATH_NOT_FOUND;auto l=longs().find(path);out=l==longs().end()?path:l->second;return 0;}
 inline DWORD attrs(const std::wstring&path,DWORD&a){auto n=nodes().find(path);if(n==nodes().end())return ERROR_FILE_NOT_FOUND;a=n->second.attrs;return 0;}
-inline DWORD open(const std::wstring&path,HANDLE&h){auto n=nodes().find(path);if(n==nodes().end())return ERROR_FILE_NOT_FOUND;if(n->second.inUse)return ERROR_SHARING_VIOLATION;static ULONG_PTR next=0;handles()[++next]=path;h=reinterpret_cast<HANDLE>(next);return 0;}
-inline void scanIdentity(const std::wstring& path,FileIdentity& id){
+inline DWORD open(const std::wstring&path,HANDLE&h){if(onFile())onFile()();auto n=nodes().find(path);if(n==nodes().end())return ERROR_FILE_NOT_FOUND;if(n->second.inUse)return ERROR_SHARING_VIOLATION;static ULONG_PTR next=0;handles()[++next]=path;h=reinterpret_cast<HANDLE>(next);return 0;}
+inline void readIdentity(const std::wstring& path,FileIdentity& id){
  const auto n=nodes().find(path);if(n==nodes().end()||(n->second.attrs&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))return;
- id.info.VolumeSerialNumber=1;std::memcpy(id.info.FileId.Identifier,&n->second.id,sizeof(n->second.id));id.size=LONGLONG(n->second.size);id.lastWrite=n->second.lastWrite;id.valid=true;
+ id.info.VolumeSerialNumber=1;std::memcpy(id.info.FileId.Identifier,&n->second.id,sizeof(n->second.id));id.size=LONGLONG(n->second.size);id.lastWrite=n->second.lastWrite;id.created=n->second.created;id.valid=true;
 }
+inline void scanIdentity(const std::wstring& path,FileIdentity& id){if(onFile())onFile()();readIdentity(path,id);}
 inline DWORD identity(HANDLE h,FileIdentity& id){
  const auto handle=handles().find(reinterpret_cast<ULONG_PTR>(h));if(handle==handles().end())return ERROR_INVALID_HANDLE;
- scanIdentity(handle->second,id);return id.valid?0:ERROR_INVALID_NAME;
+ readIdentity(handle->second,id);return id.valid?0:ERROR_INVALID_NAME;
 }
 inline DWORD finalPath(HANDLE h,std::wstring&out){auto i=handles().find(reinterpret_cast<ULONG_PTR>(h));if(i==handles().end())return ERROR_INVALID_HANDLE;auto f=finals().find(i->second);out=f==finals().end()?i->second:f->second;return 0;}
 inline DWORD dispose(HANDLE h){auto i=handles().find(reinterpret_cast<ULONG_PTR>(h));if(i==handles().end())return ERROR_INVALID_HANDLE;const auto p=i->second;
@@ -241,18 +249,23 @@ inline int partState(const Location&l,const std::wstring&base,std::wstring&real,
   bad=!((lo&&(same(real,lt)||inside(real,lt)))||(wo&&(same(real,wt)||inside(real,wt))));}
  if(bad){note=L"skipped: folder is not a safe place to clean: "+base;return 2;}return 0;}
 inline bool isLink(const std::wstring&path){DWORD a=0;return TC_SYS_ATTRS(path,a)==0&&(a&FILE_ATTRIBUTE_REPARSE_POINT)!=0;}
-inline Scan scan(const Location&l){Scan s{l.id,{},0,0,0};
- if(l.recycleBin){for(auto&d:parts(l.path)){ULONGLONG b=0,n=0;if(FAILED(TC_SYS_RECYCLE_QUERY(d,b,n))){s.notes.push_back(L"the Recycle Bin on "+d+L" could not be read");s.error=ERROR_REPARSE_POINT_ENCOUNTERED;}else if(n){s.files.push_back({d,b,n});s.bytes+=b;s.count+=size_t(n);}}return s;}
+// The two Temp folders keep files made or written in the last 24 hours: a running installer or program may still need them. Both times count, because an
+// unpacked file keeps its old write time. A time more than a day in the future is a wrong clock, not a fresh file.
+inline bool keepsRecent(unsigned id){return id==1||id==2;}
+inline bool recent(const FileIdentity&f,LONGLONG now){constexpr LONGLONG day=864000000000LL;const auto fresh=[&](LONGLONG t){return t>now-day&&t<now+day;};return f.valid&&(fresh(f.lastWrite)||fresh(f.created));}
+inline Scan scan(const Location&l,Live*live=nullptr){Scan s{l.id,{},0,0,0};const LONGLONG now=TC_SYS_NS::now();
+ const auto stop=[&]{if(live&&live->stop)s.stopped=true;return s.stopped;};const auto count=[&](size_t files,ULONGLONG bytes){s.count+=files;s.bytes+=bytes;if(live){live->files+=files;live->bytes+=bytes;}};
+ if(l.recycleBin){for(auto&d:parts(l.path)){if(stop())return s;ULONGLONG b=0,n=0;if(FAILED(TC_SYS_RECYCLE_QUERY(d,b,n))){s.notes.push_back(L"the Recycle Bin on "+d+L" could not be read");s.error=ERROR_REPARSE_POINT_ENCOUNTERED;}else if(n){s.files.push_back({d,b,n});count(size_t(n),b);}}return s;}
  if(!l.note.empty()){s.notes.push_back(l.note);if(!s.error)s.error=ERROR_REPARSE_POINT_ENCOUNTERED;}
  for(auto&seg:parts(l.path)){std::wstring base,pat;const bool recurse=splitPart(seg,base,pat);std::vector<std::wstring> todo{base};
   if(isLink(base)){s.roots.push_back(L"");s.notes.push_back(L"skipped: folder is a link: "+base);if(!s.error)s.error=ERROR_REPARSE_POINT_ENCOUNTERED;continue;}
   std::wstring real,note;const int st=partState(l,base,real,note);
   if(st){s.roots.push_back(L"");if(st==2){s.notes.push_back(note);if(!s.error)s.error=ERROR_REPARSE_POINT_ENCOUNTERED;}continue;}
   s.roots.push_back(real);
-  while(!todo.empty()){const auto dir=todo.back();todo.pop_back();std::vector<Entry> es;const DWORD e=TC_SYS_LIST(dir,pat,es);
+  while(!todo.empty()){if(stop())return s;const auto dir=todo.back();todo.pop_back();std::vector<Entry> es;const DWORD e=TC_SYS_LIST(dir,pat,es);
    if(e&&e!=ERROR_FILE_NOT_FOUND&&e!=ERROR_PATH_NOT_FOUND&&!s.error)s.error=e;
    for(auto&x:es){if(x.attrs&FILE_ATTRIBUTE_REPARSE_POINT)continue;const auto p=dir+L"\\"+x.name;
-    if(x.attrs&FILE_ATTRIBUTE_DIRECTORY){if(recurse)todo.push_back(p);}else{Found file{p,x.size};TC_SYS_NS::scanIdentity(p,file.identity);if(file.identity.valid)file.bytes=ULONGLONG(file.identity.size);s.bytes+=file.bytes;s.files.push_back(std::move(file));++s.count;}}}}
+    if(x.attrs&FILE_ATTRIBUTE_DIRECTORY){if(recurse)todo.push_back(p);}else{if(stop())return s;Found file{p,x.size};TC_SYS_NS::scanIdentity(p,file.identity);if(keepsRecent(l.id)&&recent(file.identity,now)){++s.recent;continue;}if(file.identity.valid)file.bytes=ULONGLONG(file.identity.size);count(1,file.bytes);s.files.push_back(std::move(file));}}}}
  return s;}
 
 // ---- clean ----
@@ -270,15 +283,16 @@ inline DWORD removeIn(const std::wstring&path,const std::wstring&root,const File
    e=ERROR_REVISION_MISMATCH;
  }
  if(!e)e=TC_SYS_DISPOSE(h);TC_SYS_CLOSE(h);return e;}
-inline Result clean(const Location&l,const Scan&s){Result r{l.id,0,0,0,0};
+// A stop ends it before the next file; the result then holds only what was done.
+inline Result clean(const Location&l,const Scan&s,Live*live=nullptr){Result r{l.id,0,0,0,0};const auto stop=[&]{return live&&live->stop;};
  if(l.recycleBin){const auto drives=parts(l.path);
-  for(auto&f:s.files){bool known=false;for(auto&d:drives)known=known||same(d,f.path);if(!known){++r.refused;continue;}
+  for(auto&f:s.files){if(stop())return r;bool known=false;for(auto&d:drives)known=known||same(d,f.path);if(!known){++r.refused;continue;}
    ULONGLONG bytes=0,items=0,bytesLeft=0,itemsLeft=0; /* counted now: the bin may have changed since the scan */
    if(FAILED(TC_SYS_RECYCLE_QUERY(f.path,bytes,items))){++r.refused;continue;}
    if(!items)continue;
    const bool emptied=SUCCEEDED(TC_SYS_RECYCLE_EMPTY(f.path,SHERB_NOCONFIRMATION|SHERB_NOPROGRESSUI|SHERB_NOSOUND));
    if(FAILED(TC_SYS_RECYCLE_QUERY(f.path,bytesLeft,itemsLeft))){if(!emptied){++r.refused;continue;}bytesLeft=itemsLeft=0;}
-   r.deleted+=size_t(items-(std::min)(items,itemsLeft));r.freed+=bytes-(std::min)(bytes,bytesLeft);if(!emptied||itemsLeft)++r.refused;}
+   const size_t went=size_t(items-(std::min)(items,itemsLeft));const ULONGLONG freed=bytes-(std::min)(bytes,bytesLeft);r.deleted+=went;r.freed+=freed;if(live){live->files+=went;live->bytes+=freed;}if(!emptied||itemsLeft)++r.refused;}
   return r;}
  // A part is cleaned only if its root still resolves to the place the scan saw, is not a drive or share root, and its folder is still not a link.
  struct Seg{std::wstring base,pat,root;bool recurse,ok;};std::vector<Seg> segs;const auto ps=parts(l.path);
@@ -286,15 +300,15 @@ inline Result clean(const Location&l,const Scan&s){Result r{l.id,0,0,0,0};
   if(!saved.empty()&&!shallow(saved)){g.ok=partState(l,g.base,g.root,now)==0&&same(g.root,saved)&&!isLink(g.base);}
   segs.push_back(g);}
  std::map<std::wstring,size_t> dirs; // emptied-folder candidates: folder -> segment
- for(auto&f:s.files){size_t at=segs.size();
+ for(auto&f:s.files){if(stop())return r;size_t at=segs.size();
   for(size_t i=0;i<segs.size()&&at==segs.size();++i){const auto&g=segs[i];if(!inside(f.path,g.base))continue;
    if(g.recurse||(same(f.path.substr(0,f.path.rfind(L'\\')),g.base)&&wild(g.pat.c_str(),f.path.c_str()+f.path.rfind(L'\\')+1)))at=i;}
   if(at==segs.size()||!segs[at].ok){++r.refused;continue;}
   const DWORD e=removeIn(f.path,segs[at].root,&f.identity);
-  if(!e){++r.deleted;r.freed+=f.bytes;if(segs[at].recurse)for(auto d=f.path.substr(0,f.path.rfind(L'\\'));inside(d,segs[at].base);d.resize(d.rfind(L'\\')))if(!dirs.emplace(d,at).second)break;}
+  if(!e){++r.deleted;r.freed+=f.bytes;if(live){++live->files;live->bytes+=f.bytes;}if(segs[at].recurse)for(auto d=f.path.substr(0,f.path.rfind(L'\\'));inside(d,segs[at].base);d.resize(d.rfind(L'\\')))if(!dirs.emplace(d,at).second)break;}
   else if(gone(e)){} // already gone: nothing to do
   else if(e==ERROR_REVISION_MISMATCH)++r.changed;
-  else if(busy(e))++r.inUse;else ++r.refused;}
+  else if(busy(e)){++r.inUse;if(live)++live->inUse;}else ++r.refused;}
  // Deepest first, so a folder emptied by its subfolder goes too. A folder that still holds something (a skipped file) just refuses to go.
  std::vector<std::pair<std::wstring,size_t>> order(dirs.begin(),dirs.end());std::sort(order.begin(),order.end(),[](const auto&a,const auto&b){return a.first.size()>b.first.size();});
  for(auto&d:order)removeIn(d.first,segs[d.second].root);

@@ -21,10 +21,11 @@ inline void CollectDirectory(DirectoryListing& result){
  HANDLE find=INVALID_HANDLE_VALUE;
  try{
   auto canonical=std::unique_ptr<wchar_t,void(*)(void*)>(CanonicalDirectory(result.path.c_str()),Release);if(!canonical){result.error=GetLastError();result.done=true;return;}result.canonical=canonical.get();
-  auto pattern=Join(result.canonical.c_str(),L"*");WIN32_FIND_DATAW data{};find=pattern?FindFirstFileW(pattern,&data):INVALID_HANDLE_VALUE;Release(pattern);
+  auto pattern=Join(result.canonical.c_str(),L"*");WIN32_FIND_DATAW data{};find=pattern?FindFirstFileExW(pattern,FindExInfoBasic,&data,FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH):INVALID_HANDLE_VALUE;Release(pattern);
   if(find==INVALID_HANDLE_VALUE){DWORD error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND)result.error=error;}
   else{
    do{if(result.cancelled.load())break;if(Equal(data.cFileName,L".")||Equal(data.cFileName,L".."))continue;++result.total;
+    if((data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)&&CloudTag(data.dwReserved0))data.dwFileAttributes&=~FILE_ATTRIBUTE_REPARSE_POINT; // OneDrive is no link
     if(result.scanLimit&&result.total>result.scanLimit){result.state=ListingState::RowLimit;break;}
     if(!ListingMatches(data.cFileName,result.filter))continue;ULONGLONG size=(ULONGLONG(data.nFileSizeHigh)<<32)|data.nFileSizeLow;
     if(!InspectionMatches(result.inspection,(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0,(data.dwFileAttributes&(FILE_ATTRIBUTE_HIDDEN|FILE_ATTRIBUTE_SYSTEM))!=0,size))continue;

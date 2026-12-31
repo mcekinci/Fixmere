@@ -11,12 +11,12 @@ inline constexpr const wchar_t* tileName(const wchar_t* name){
  for(unsigned i=0;i<8;++i)if(name[i]!=prefix[i])return name;
  return name+8;
 }
-// Start here (Fixmere Files, Fixmere Disk, Windows Recovery); System maintenance (Fixmere Startup, Fixmere Cleaner, Fixmere Uninstaller, Fixmere Privacy); Diagnostics (Fixmere Monitor, WDIAG, Drive Health,
+// Start here (Fixmere Files, Fixmere Disk, Windows Recovery); System maintenance (Fixmere Startup, Fixmere Cleaner, Fixmere Uninstaller, Fixmere Apps, Fixmere Privacy); Diagnostics (Fixmere Monitor, WDIAG, Drive Health,
 // Fixmere Sensors); Troubleshoot and repair (Fixmere Repair, Fixmere Latency, Fixmere Crash Analyzer, Fixmere Network, Fixmere PE); Workspace (All tools, Fixmere Logs, Preferences).
-inline constexpr std::array<int,19> cardOrder={0,10,6,1,2,3,15,17,4,11,14,5,16,13,12,18,7,8,9};
-inline constexpr std::array<int,4> groupCounts={4,4,5,3};
-// Tools that carry a "New" chip on their Home row for one release: none now.
-inline constexpr std::array<int,0> newTools={};
+inline constexpr std::array<int,20> cardOrder={0,10,6,1,2,3,19,15,17,4,11,14,5,16,13,12,18,7,8,9};
+inline constexpr std::array<int,4> groupCounts={5,4,5,3};
+// Tools that carry a "New" chip on their Home row for one release.
+inline constexpr std::array<int,1> newTools={19};
 inline constexpr unsigned Catalog=0xffff;
 inline constexpr const wchar_t* arm64ToolPath(int index){
  switch(index){
@@ -31,7 +31,7 @@ inline constexpr const wchar_t* arm64ToolPath(int index){
  default:return nullptr;
  }
 }
-inline constexpr std::array<Tool,19> tools={{
+inline constexpr std::array<Tool,20> tools={{
  {L"Fixmere Files",L"Copy and compare files.",L"..\\..\\Files\\X64\\FixmereFiles.exe",L"..\\..\\Files\\X86\\FixmereFiles.exe",102,0},
  {L"Fixmere Startup",L"Review programs and services that start with Windows.",L"FixmereStartup.exe",L"FixmereStartup.exe",113,0},
  {L"Fixmere Cleaner",L"Review temporary files before cleaning.",L"..\\..\\Support\\X64\\FixmereCleaner.exe",L"..\\..\\Support\\X86\\FixmereCleaner.exe",115,0},
@@ -51,7 +51,8 @@ inline constexpr std::array<Tool,19> tools={{
  {L"Fixmere Latency",L"Find the driver behind dropouts, lag and micro-freezes.",L"..\\..\\Support\\X64\\FixmereLatency.exe",L"..\\..\\Support\\X86\\FixmereLatency.exe",136,0},
  {L"Fixmere Monitor",L"See what slows this PC: processes, services, handles and network.",L"Processes\\FixmereMonitor.exe",L"Processes\\FixmereMonitor.exe",114,0},
  // The PE Builder is x64 only: no 32-bit path, so the tile says why on 32-bit Windows.
- {L"Fixmere PE",L"Make a Fixmere recovery USB stick or ISO from this PC's own Windows.",L"..\\..\\Support\\X64\\FixmerePEBuilder.exe",nullptr,121,0}
+ {L"Fixmere PE",L"Make a Fixmere recovery USB stick or ISO from this PC's own Windows.",L"..\\..\\Support\\X64\\FixmerePEBuilder.exe",nullptr,121,0},
+ {L"Fixmere Apps",L"Pick apps for this PC and copy the commands that install them.",L"..\\..\\Support\\X64\\FixmereApps.exe",L"..\\..\\Support\\X86\\FixmereApps.exe",137,0}
 }};
 // Leave the retired button IDs unused so a stale notification cannot run another tool.
 inline constexpr int controlId(int index){return 100+index+(index>=13?2:0);}
@@ -63,17 +64,17 @@ inline int action(int id){
 struct Link {int tool;const wchar_t* label;wchar_t glyph;const wchar_t* args;const wchar_t* x64=nullptr;const wchar_t* x86=nullptr;};
 inline constexpr unsigned FirstLink=160;
 // Fixmere Files's links open its Profile backup (customer data) and Home's own Map Network Drive.
-inline constexpr std::array<Link,8> links={{
+inline constexpr std::array<Link,9> links={{
  {0,L"Profile backup",0xE77B,L"--profile-backup"},
  {0,L"Map network drive",0xE8CE,L"--network-drives",L"FixmereHome.exe",L"FixmereHome.exe"},
- {10,L"Capture",0xE722,L"--mode capture"},{10,L"Restore",0xE777,L"--mode restore"},{10,L"Verify",0xE9D5,L"--mode verify"},{10,L"Clone",0xE8C8,L"--mode clone"},
+ {10,L"Capture",0xE722,L"--mode capture"},{10,L"Restore",0xE777,L"--mode restore"},{10,L"Clone",0xE8C8,L"--mode clone"},{10,L"Partitions",0xEDA2,L"--mode partitions"},{10,L"Verify image",0xE9D5,L"--mode verify"},
  {6,L"Account Recovery",0xE8D7,L"--account-recovery"},{6,L"Registry Viewer",0xE8F1,L"--registry-viewer"}
 }};
 inline int link(int id){return id>=int(FirstLink)&&id<int(FirstLink)+int(links.size())?id-int(FirstLink):-1;}
 inline int linkWidth(const wchar_t* label,bool glyph){return glyph?40+8*int(wcslen(label)):26+7*int(wcslen(label));} // a generous estimate of the label at 9 pt (plus its glyph), so nothing is cut
 struct Wheel {int remainder=0;int distance(int delta,unsigned lines,int page){if(!lines){remainder=0;return 0;}const int scale=lines==~0u?std::max(1,page):int(std::min(lines,100u))*18;const auto units=int64_t(remainder)+int64_t(delta)*scale;remainder=int(units%120);return int(units/120);}};
 // strip: the This PC figures; recent: the bench log card (h 0 when hidden); cards: the three Start here cards (body.tiles holds
-// the open button inside each); links: the direct links under a card's hairline; the other fifteen tools are 56 DIP rows.
+// the open button inside each); links: the direct links under a card's hairline; the other tools are 56 DIP rows.
 struct Layout {layout::Box strip,notice,findings,recent;layout::Tiles body;std::array<layout::Box,groupCounts.size()+1> groups;std::array<layout::Box,3> cards;std::array<layout::Box,links.size()> links;bool linkGlyphs=false;};
 inline constexpr int TileHeight=100,RowHeight=60,MaxRowHeight=88,LinkHeight=28;
 inline Layout geometry(int width,bool notice=false,int recentRows=0,int viewHeight=0,int noticeHeight=44,int findingsHeight=0){

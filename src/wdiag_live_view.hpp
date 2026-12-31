@@ -1,13 +1,15 @@
 #pragma once
 // The live test view: a tile per processor or memory block, or a map per disk, over the rate of the last 45 seconds.
-// During Burn-in it also shows the temperatures that were read: per processor on its tile, and the package as a line.
+// During Burn-in it also shows the temperatures and the power that were read: per processor on its tile, and a card for each.
 // Include after native_ui.hpp. Paint only, from what the workers reported (wdiag_live.hpp).
 #include "wdiag_live.hpp"
+#include "graph_line.hpp"
+#include "fixmere_sensors_core.hpp"
 #include <string>
 #include <vector>
 namespace wdiag_view {
 namespace wl=wdiag_live;
-constexpr int Height=196,Samples=90,TileSamples=24;
+constexpr int Height=212,Samples=90,TileSamples=24;
 inline std::wstring grouped(uint64_t value){
  std::wstring text=std::to_wstring(value);
  for(int at=int(text.size())-3;at>0;at-=3)text.insert(size_t(at),L",");
@@ -31,7 +33,9 @@ struct View {
  ULONGLONG began=0,at=0;
  wl::Kind kind=wl::Kind::None;
  uint64_t before=0,last[wl::MaxLanes]{};
- double rate=0,trend[Samples]{},heat[Samples]{}; // heat: processor C, 0 when not read
+ double rate=0,trend[Samples]{};
+ enum Reading {Processor,Graphics,Drives,Power,Readings};
+ int read[Readings][Samples]{}; // C or W, 0 when not read
  float history[wl::MaxLanes][TileSamples]{};
  int samples=0;
 
@@ -47,8 +51,9 @@ struct View {
   const double seconds=double(now-at)/1000.0;
   const uint64_t total=current==wl::Kind::Cpu?s.checks.load():s.bytes.load();
   rate=total>=before?double(total-before)/seconds:0;before=total;at=now;samples=(std::min)(samples+1,Samples);
-  for(int i=0;i+1<Samples;++i){trend[i]=trend[i+1];heat[i]=heat[i+1];}
-  trend[Samples-1]=rate;heat[Samples-1]=(std::max)(0,s.cpu.load());
+  for(int i=0;i+1<Samples;++i)trend[i]=trend[i+1];
+  trend[Samples-1]=rate;const int latest[Readings]={s.cpu.load(),s.gpu.load(),s.drive.load(),s.watts.load()};
+  for(int r=0;r<Readings;++r){for(int i=0;i+1<Samples;++i)read[r][i]=read[r][i+1];read[r][Samples-1]=(std::max)(0,latest[r]);}
   for(size_t lane=0,n=s.lanes.load();lane<n&&lane<wl::MaxLanes;++lane){
    const uint64_t ticks=s.ticks[lane].load();
    for(int i=0;i+1<TileSamples;++i)history[lane][i]=history[lane][i+1];
@@ -125,14 +130,8 @@ struct View {
   write(measured(s,false),right,ui::captionFont,ui::muted,DT_RIGHT);
 
   const auto what=s.kind.load();const int count=int((std::min)(s.lanes.load(),wl::MaxLanes));
-  const bool warm=s.cpu.load()>0||s.gpu.load()>0||s.drive.load()>0;
-  RECT body{area.left,top.bottom+ui::d(8),area.right,area.bottom-ui::d(warm?88:52)};
-  if(warm){ // CPU / GPU / drive now, coloured by how hot: green under 70 C, amber to 85 C, red above
-   int x=area.left;const int y=area.bottom-ui::d(84);
-   const struct {const wchar_t* name;int value;} all[]={{L"Processor",s.cpu.load()},{L"Graphics",s.gpu.load()},{L"Hottest drive",s.drive.load()}};
-   for(auto& t:all){if(t.value<=0)continue;COLORREF tint,ink;progress_card::tone(style,t.value>=85?progress_card::Bad:t.value>=70?progress_card::Warn:progress_card::Good,tint,ink);
-    const std::wstring label=std::wstring(t.name)+L"  "+std::to_wstring(t.value)+L" \u00b0C";auto old=SelectObject(dc,ui::strong);SIZE z{};GetTextExtentPoint32W(dc,label.c_str(),int(label.size()),&z);SelectObject(dc,old);
-    RECT pill{x,y,x+z.cx+ui::d(24),y+ui::d(28)};ui::roundRect(dc,pill,ui::d(14),tint,ui::highContrast?ui::ink:CLR_NONE);write(label,pill,ui::strong,ink,DT_CENTER);x=pill.right+ui::d(8);}}
+  RECT body{area.left,top.bottom+ui::d(8),area.right,area.bottom-ui::d(92)};
+  cards(dc,RECT{area.left,area.bottom-ui::d(84),area.right,area.bottom},s,what);
   if(count&&what==wl::Kind::Storage){
    const int disks=(std::min)(count,4),cells=int(wl::MapCells)/count,label=ui::d(48);
    const int height=(body.bottom-body.top)/disks;
@@ -174,51 +173,37 @@ struct View {
      const int c=what==wl::Kind::Cpu?s.heat[lane].load():0;
      write(state==wl::NotLoaded?L"Off":std::to_wstring(lane)+(c>0&&tile.right-tile.left>=ui::d(56)?L"  ·  "+std::to_wstring(c)+L"°":L""),number,ui::captionFont,ui::muted,DT_LEFT);}}}
 
-  const RECT line{area.left,area.bottom-ui::d(38),area.right,area.bottom-ui::d(2)};
-  RECT base=line;base.top=base.bottom-1;fill(base,ui::hairline());
-  const COLORREF heatColor=ui::highContrast?ui::ink:bad;
-  const auto pointX=[&](int i){return line.left+2+MulDiv(line.right-line.left-5,i,Samples-1);};
+ }
+ // A card for the work done each second, and one for each reading Burn-in has: each on its own scale.
+ void cards(HDC dc,RECT area,const wl::State& s,wl::Kind what)const{
+  using graph::Metric;struct Item {graph::Card card;int reading;double low,high;};std::vector<Item> all;
   double most=0;for(double value:trend)most=(std::max)(most,value);
   const bool work=samples&&what==kind&&most>0;
-  if(work){
-   POINT points[Samples];
-   const int first=Samples-samples;
-   for(int i=first;i<Samples;++i)points[i]={pointX(i),line.bottom-1-LONG(trend[i]/(most*1.15)*double(line.bottom-line.top))};
-   if(samples==1){
-    const auto point=points[first];const int radius=(std::max)(1,ui::d(2));
-    fill(RECT{point.x-radius,point.y-radius,point.x+radius+1,point.y+radius+1},strong);
-   }else{
-    HPEN pen=CreatePen(ui::highContrast?PS_DOT:PS_SOLID,ui::highContrast?1:(std::max)(1,ui::d(2)),strong);auto old=SelectObject(dc,pen);
-    Polyline(dc,points+first,samples);SelectObject(dc,old);DeleteObject(pen);
-   }
-  }
-  bool temperature=false;
-  if(samples&&what==kind){
-   const auto pointY=[&](double value){return line.bottom-LONG((std::clamp)(value-20,0.0,90.0)/90.0*double(line.bottom-line.top));};
-   HPEN pen=CreatePen(PS_SOLID,(std::max)(1,ui::d(2)),heatColor);auto old=SelectObject(dc,pen);
-   for(int i=0;i<Samples;++i){
-    if(heat[i]<=0)continue;
-    temperature=true;
-    if(i>0&&heat[i-1]>0){
-     MoveToEx(dc,pointX(i-1),pointY(heat[i-1]),nullptr);
-     LineTo(dc,pointX(i),pointY(heat[i]));
-    }
-    const int x=pointX(i),y=pointY(heat[i]);
-    if(i+1==Samples||heat[i+1]<=0)fill(RECT{x-2,y-2,x+3,y+3},heatColor);
-   }
-   SelectObject(dc,old);DeleteObject(pen);
-  }
-  const auto legend=[&](int left,int right,COLORREF color,const wchar_t* text,bool dotted){
-   const int y=line.top-ui::d(8),mark=ui::d(3);
-   for(int i=0;i<3;++i){
-    const int x=left+i*2*mark;
-    fill(RECT{x,y,x+(dotted?mark:2*mark),y+ui::d(2)},color);
-   }
-   write(text,RECT{left+ui::d(24),line.top-ui::d(17),right,line.top},ui::captionFont,ui::ink,DT_LEFT);
-  };
-  const int middle=line.left+(line.right-line.left)/2;
-  legend(line.left,middle,strong,what==wl::Kind::Cpu?(work?L"Verified checks/s · relative":L"Verified checks/s · waiting"):(work?L"Throughput · relative":L"Throughput · waiting"),ui::highContrast);
-  legend(middle,line.right,heatColor,temperature?L"CPU temperature · 20–110 °C":L"CPU temperature · no reading",false);
+  const auto amount=[&](double value){return what==wl::Kind::Cpu?grouped(uint64_t(value))+L"/s":grouped(uint64_t(value/1e6))+L" MB/s";};
+  {graph::Card c;c.name=what==wl::Kind::Memory?L"Memory":what==wl::Kind::Storage?L"Disk":L"CPU checks";c.shortName=what==wl::Kind::Storage?L"Disk":what==wl::Kind::Memory?L"RAM":L"Checks";
+   c.colour=graph::colour(what==wl::Kind::Memory?Metric::Memory:what==wl::Kind::Storage?Metric::Disk:Metric::Cpu);
+   c.value=work?amount(rate):L"\u2014";c.sub=work?L"Peak "+amount(most):L"Waiting";all.push_back({c,-1,0,most*1.15});}
+  const auto add=[&](int reading,int now,const wchar_t* name,const wchar_t* brief,Metric metric,const wchar_t* unit,fixmere_sensors::Limit limit={}){
+   int peak=now;for(int value:read[reading])peak=(std::max)(peak,value);
+   if(peak<=0)return;
+   graph::Card c;c.name=name;c.shortName=brief;c.colour=graph::colour(metric);c.value=now>0?std::to_wstring(now)+unit:L"\u2014";c.sub=now>0?L"Highest "+std::to_wstring(peak)+unit:L"No answer";
+   if(const int level=now>0?fixmere_sensors::level(limit,now):0){c.level=level;c.sub=L"Over "+std::to_wstring(int(level==3?limit.hot:limit.warn))+unit;}
+   all.push_back({c,reading,metric==Metric::Temperature?20.0:0.0,metric==Metric::Temperature?110.0:peak*1.15});};
+  add(Processor,s.cpu.load(),L"CPU temperature",L"CPU",Metric::Temperature,L" \u00b0C",fixmere_sensors::cpuLimit(0));
+  add(Graphics,s.gpu.load(),L"GPU temperature",L"GPU",Metric::Temperature,L" \u00b0C",fixmere_sensors::GpuTemperature);
+  add(Drives,s.drive.load(),L"Drive temperature",L"Drive",Metric::Temperature,L" \u00b0C",s.driveNvme.load()?fixmere_sensors::NvmeTemperature:fixmere_sensors::AtaTemperature);
+  add(Power,s.watts.load(),L"CPU power",L"Power",Metric::Power,L" W");
+  const int gap=ui::d(8),count=int(all.size()),width=(area.right-area.left+gap)/count;
+  for(int i=0;i<count;++i){
+   const auto& item=all[size_t(i)];const LONG left=area.left+i*width;
+   const RECT plot=graph::card(dc,RECT{left,area.top,i+1==count?area.right:left+width-gap,area.bottom},item.card);
+   if(!samples||what!=kind||(item.reading<0&&!work))continue;
+   graph::Trace trace;
+   for(int k=Samples-samples;k<Samples;++k){
+    const double value=item.reading<0?trend[k]:double(read[item.reading][k]);
+    if(item.reading>=0&&value<=0){trace.gap();continue;}
+    trace.add(plot.left+double(plot.right-plot.left)*k/(Samples-1),plot.bottom-(std::clamp)((value-item.low)/(item.high-item.low),0.0,1.0)*(plot.bottom-plot.top));}
+   graph::line(dc,plot.bottom,trace,{item.card.colour,graph::Dash::Solid,true,item.reading<0||read[item.reading][Samples-1]>0});}
  }
 };
 }

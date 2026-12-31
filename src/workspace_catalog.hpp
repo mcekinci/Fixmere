@@ -20,6 +20,7 @@ inline constexpr Feature features[]={
  {2838,L"Fixmere Cleaner",L"Fixmere tools",L"Opens Fixmere Cleaner to scan before deleting anything.",2,nullptr,nullptr,false,nullptr,false},
  {3226,L"Fixmere Repair",L"Fixmere tools",L"Review and apply Windows repairs with undo.",5,nullptr,nullptr,false,nullptr,false},
  {3156,L"Fixmere Uninstaller",L"Fixmere tools",L"Uninstall programs and review leftover files and settings.",3,nullptr,nullptr,false,nullptr,false},
+ {60040,L"Fixmere Apps",L"Fixmere tools",L"Install common programs: pick apps and copy the WinGet commands for PowerShell.",19,nullptr,nullptr,false,nullptr,false},
  {3301,L"Fixmere Privacy",L"Fixmere tools",L"Turn off ads and suggestions in Windows for this account, with undo.",15,nullptr,nullptr,false,nullptr,false},
  {3990,L"Fixmere Latency",L"Fixmere tools",L"Measure system delays read-only (audio dropouts, network drops, micro-freezes) and see which driver causes them, with what to try.",16,nullptr,nullptr,false,nullptr,false},
  {3058,L"Fixmere Startup",L"Fixmere tools",L"Review programs and services that start with Windows.",1,nullptr,nullptr,false,nullptr,false},

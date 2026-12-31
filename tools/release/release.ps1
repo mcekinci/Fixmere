@@ -35,6 +35,7 @@ if ($Edition -ceq 'Public' -and -not $LocalTest -and (!(Test-Path -LiteralPath $
 }
 $env:FIXMERE_RELEASE_VERSION = $Version
 $env:FIXMERE_RELEASE_PREVIOUS = $Previous
+$env:FIXMERE_LOCAL_TEST = if ($LocalTest) { '1' } else { '' } # only then may the old-name scan be skipped
 Set-Location $suite
 # No test may reach the settings, logs or reports of the person who builds.
 $env:LOCALAPPDATA = "$work\LocalAppData"
@@ -94,9 +95,15 @@ Step 'Fixmere Files self-tests' { Py 'fixmere_files-selftest.py' @() "$work\fixm
 foreach ($a in 'X64', 'X86') { Step "review unit tests $a" { CmdStep "$suite\build-review-unit-tests.cmd" @($a, "$work\Unit\$a") "$work\unit-$a.log" } }
 # Public tests the native suites do not cover. test_update_release.py signs and installs with throwaway keys.
 Step 'Python release tests' {
-  foreach ($test in 'network_catalog_test', 'stage_home_workspace_test', 'test_portable_paths', 'test_public_drivers', 'test_public_seed', 'test_pe_payload', 'test_stage_archive_engine', 'test_legacy_scan', 'test_bridge', 'test_source_inputs', 'test_legacy_retirement', 'test_build_evidence', 'test_candidate_restricted', 'test_release_gates') {
-    if (-not (Test-Path -LiteralPath "$suite\tests\$test.py")) { "   not in this source: $test"; continue } # a contributor's clone has no tests for private tools
-    Run python @('-B', "`"$suite\tests\$test.py`"") "$work\py-$test.log"
+  $tests = 'network_catalog_test', 'stage_home_workspace_test', 'test_portable_paths', 'test_public_drivers', 'test_public_seed', 'test_pe_payload', 'test_stage_archive_engine', 'test_legacy_scan', 'test_bridge', 'test_source_inputs', 'test_legacy_retirement', 'test_build_evidence', 'test_candidate_restricted', 'test_release_gates', 'test_load_flags' | ForEach-Object { "tests\$_.py" }
+  $tests += 'tools\private\test_public_tree_scans.py', 'tools\private\test_legacy_terms.py', 'tests\test_release_scan.ps1'
+  foreach ($test in $tests) {
+    $log = "$work\py-$([IO.Path]::GetFileNameWithoutExtension($test)).log"
+    if (-not (Test-Path -LiteralPath "$suite\$test")) {
+      if (-not $LocalTest) { throw "release test missing: $test" } # a contributor's clone has no tests for private tools
+      "   not in this source: $test"
+    } elseif ($test -like '*.ps1') { Run powershell @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$suite\$test`"") $log }
+    else { Run python @('-B', "`"$suite\$test`"") $log }
   }
   CmdStep "$here\build-update-sign.cmd" @($work) "$work\update-sign.log"
   Run python @('-B', "`"$suite\tests\test_update_release.py`"", "`"$work\update_sign.exe`"", "`"$work\update_install-tests.exe`"") "$work\py-update-release.log"
@@ -156,6 +163,8 @@ Step 'packed publisher' {
 }
 # setup-build.cmd passes the payload folder to cl unquoted, so it gets the path relative to the suite (no spaces).
 Step 'setup' { CmdStep "$here\setup-build.cmd" @("$out\Tests", "build\NativeUnifiedArchivePacked-$Version") "$work\setup-build.log"; Get-Content "$work\setup-build.log" -Tail 1 }
+# Every shipped program must take Windows DLLs from System32 only, never from the folder it lies in.
+Step 'DLL folder of the shipped programs' { Py 'check-load-flags.py' @() "$work\load-flags.log" }
 Step 'verify setup' { Py 'verify-setup.py' @() "$work\verify-setup.log" }
 Step 'setup publisher' {
   foreach ($name in 'Fixmere-Setup.exe', 'Uninstall Fixmere.exe') {

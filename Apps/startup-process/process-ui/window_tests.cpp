@@ -41,6 +41,11 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   press(PidColumn);assert(arrow(PidColumn)==HDF_SORTUP&&!arrow(NameColumn));press(PidColumn);assert(arrow(PidColumn)==HDF_SORTDOWN);
   SendMessageW(w.control(TabCpu),BM_CLICK,0,0);for(int c=0;c<ColumnCount;++c)assert(!arrow(c));
   SendMessageW(w.control(TabAll),BM_CLICK,0,0);press(NameColumn);assert(arrow(NameColumn)==HDF_SORTUP);
+  // Sort by in the menu of the list does the same without a mouse, also from a ranked view.
+  const auto order=[&](Sort by){SendMessageW(w.hwnd(),WM_COMMAND,WPARAM(200+SortFirst+static_cast<int>(by)),0);};
+  SendMessageW(w.control(TabCpu),BM_CLICK,0,0);order(Sort::Pid);assert(arrow(PidColumn)==HDF_SORTUP&&!arrow(NameColumn));
+  order(Sort::Memory);assert(arrow(MemoryColumn)==HDF_SORTUP);order(Sort::Memory);assert(arrow(MemoryColumn)==HDF_SORTDOWN);
+  order(Sort::Name);assert(arrow(NameColumn)==HDF_SORTUP);
  }
  for(int width:{640,700,1180,1280}){
   SetWindowPos(w.hwnd(),nullptr,0,0,ui::d(width),ui::d(width==640?400:680),SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
@@ -142,6 +147,9 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   copied.clear();
   SendMessageW(profile.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(profile.control(SaveReport)),BN_CLICKED),0);
   assert(asked==1&&copied.empty()); // a refused copy leaves the clipboard alone
+  {static int events=0;const auto hook=SetWinEventHook(0x8019,0x8019,nullptr,[](HWINEVENTHOOK,DWORD,HWND,LONG,LONG,DWORD,DWORD){++events;},GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);assert(hook);
+   SendMessageW(profile.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(profile.control(SaveReport)),BN_CLICKED),0);--asked;profile.refresh();drain(profile);
+   MSG m;for(int i=0;i<100&&!events;++i){while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE))DispatchMessageW(&m);Sleep(5);}UnhookWinEvent(hook);assert(events==1);} // the outcome is said once, not at every refresh
   agree=true;SendMessageW(profile.hwnd(),WM_COMMAND,MAKEWPARAM(GetDlgCtrlID(profile.control(SaveReport)),BN_CLICKED),0);
   assert(copied.find(L"Fixture User")==std::wstring::npos&&copied.find(L"%USERPROFILE%")!=std::wstring::npos);
   SendMessageW(profile.hwnd(),WM_CLOSE,0,0);
@@ -158,6 +166,16 @@ int main(){ui::awareness();unsigned calls=0;std::atomic<unsigned> signatureReads
   for(int i=0;i<100&&said==L"Crash history is still loading";++i){Sleep(30);SendMessageW(crash.hwnd(),WM_TIMER,1,0);SendMessageW(crash.hwnd(),WM_COMMAND,200+CrashHistory,0);}
   assert(said.find(L"crashed or stopped responding")!=std::wstring::npos);
   ui::taskDialog=saved;SendMessageW(crash.hwnd(),WM_CLOSE,0,0);
+ }
+ {// Open folder starts Windows' own Explorer by its full path, not whatever "explorer.exe" is found first
+  static std::wstring program,arguments;const auto shell=ui::shellRun;ui::shellRun=[](SHELLEXECUTEINFOW& e){program=e.lpFile?e.lpFile:L"";arguments=e.lpParameters?e.lpParameters:L"";return true;};
+  wchar_t own[MAX_PATH]{};GetModuleFileNameW(nullptr,own,MAX_PATH);auto fileHooks=hooks;unsigned n=0;
+  fileHooks.sample=[&](const auto&){auto s=syntheticSample(++n);for(auto& row:s.frame.rows)row.image.value=own;return s;};
+  Environment preview;preview.preview=true;Window folder;assert(folder.create(fileHooks,preview));
+  for(int i=0;i<100&&!folder.controller().row(1);++i){folder.refresh();drain(folder);}
+  assert(folder.controller().selectIdentity({102,10002}));SendMessageW(folder.hwnd(),WM_COMMAND,200+OpenFolder,0);
+  assert(program.size()>13&&program[1]==L':'&&!_wcsicmp(program.c_str()+program.size()-13,L"\\explorer.exe")&&arguments==L"/select,\""+std::wstring(own)+L"\"");
+  ui::shellRun=shell;SendMessageW(folder.hwnd(),WM_CLOSE,0,0);
  }
  {Environment preview;preview.preview=true;Window route;assert(route.create(hooks,preview));
   SendMessageW(route.hwnd(),WM_COMMAND,200+MeasureLatency,0); /* the preview starts nothing */

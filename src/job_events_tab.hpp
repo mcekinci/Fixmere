@@ -192,7 +192,7 @@ inline bool draw(LPARAM lp){
   }
  });return true;
 }
-inline void enableProduction(){reader=[](std::vector<win_events::Event>& out){readError=0;std::wstring root;
+inline void enableProduction(){if(pe_keyboard::isPE())finding_steps::runningDrive().clear();reader=[](std::vector<win_events::Event>& out){readError=0;std::wstring root;
  noOfflineTarget=!drive_history::source(root);
  if(noOfflineTarget){readError=ERROR_PATH_NOT_FOUND;return false;}
  if(!win_events::read(out,days,1000,&readError,false,&truncated,true,root))return false;
@@ -316,21 +316,15 @@ inline const win_events::Event& eventFor(const VisibleRow& row){
 }
 inline const win_events::Event* selected(){const auto* row=currentRow();return row?&eventFor(*row):nullptr;}
 inline std::uint64_t programFilter=0;
-inline std::wstring programName(const win_events::Event& e){
- if(!e.appName.empty())return e.appName;
- const std::wstring prefix=L"Faulting application name: ";
- if(e.message.compare(0,prefix.size(),prefix)!=0)return {};
- return e.message.substr(prefix.size(),e.message.find(L',',prefix.size())-prefix.size());
-}
 // A selected finding offers its tool in the detail card too, next to the advice that names it.
-inline win_events::Action actionForSelection(){
- if(const auto* f=timelineSelection())return f->action;
- const auto* e=browsing?selected():nullptr;return e?win_events::help(*e).action:win_events::Action::None;
-}
 // The event a tool opens on: a finding's first event, else the selected one.
 inline const win_events::Event* actionEvent(){
  if(const auto* f=timelineSelection();f&&!f->members.empty())return &events[f->members.front()];
  return selected();
+}
+inline win_events::Action actionForSelection(){
+ if(const auto* f=timelineSelection())return finding_steps::tool(f->action,actionEvent());
+ const auto* e=browsing?selected():nullptr;return e?finding_steps::tool(win_events::help(*e).action,e):win_events::Action::None;
 }
 // The plain meaning of a Windows Update failure code ("0x80070070" or "2147942512"), or nullptr.
 inline const wchar_t* updateCodeMeaning(const win_events::Event& e){
@@ -366,12 +360,9 @@ inline void show(bool on){
  ShowWindow(findingsTitle,on&&!busy&&!browsing&&findings.empty()?SW_SHOWNA:SW_HIDE);
  detailVisibility();
 }
-// Opens the search in the technician's browser: through Explorer when elevated, so the browser never runs as administrator.
 inline void openSearch(HWND w){
  const auto* e=selected();if(!e)return;
- const auto url=searchUrl(*e),quoted=L"\""+url+L"\"";
- const bool admin=ui::elevated();
- ShellExecuteW(w,L"open",admin?L"explorer.exe":url.c_str(),admin?quoted.c_str():nullptr,nullptr,SW_SHOWNORMAL);
+ ui::openOutside(w,searchUrl(*e));
 }
 // Plain text of one event, for Copy and Save events.
 using win_events::entryCount;
@@ -398,7 +389,7 @@ inline void showSelection(){
   const auto help=win_events::help(sample);
   SetWindowTextW(detailTitle,cardCaption(finding->label).c_str());
   const auto meaning=finding->meaning.empty()?(*help.meaning?std::wstring(help.meaning):win_events::eventLine(sample)):finding->meaning;
-  SetWindowTextW(detailMeaning,(finding->driveDetail.empty()?meaning:finding->driveDetail+L"\r\n"+meaning).c_str());
+  SetWindowTextW(detailMeaning,(finding->driveDetail.empty()?meaning:meaning+L"\r\n"+finding->driveDetail).c_str());
   SetWindowTextW(detailAdvice,!finding->advice.empty()?finding->advice.c_str():*help.advice?help.advice:L"Review the evidence and check for updates to the affected component.");
   std::wstring message;
   if(evidenceOpen){
@@ -425,7 +416,7 @@ inline void showSelection(){
   SetWindowTextW(detailTitle,summary.title.c_str());
   std::wstring meaning=help.meaning;
   if(*help.meaning)if(const auto* code=updateCodeMeaning(*e))meaning+=std::wstring(L" This time ")+code+L".";
-  if(!summary.mixed&&!e->driveDetail.empty())meaning=e->driveDetail+L"\r\n"+meaning;
+  if(!summary.mixed&&!e->driveDetail.empty())meaning+=(meaning.empty()?L"":L"\r\n")+e->driveDetail;
   SetWindowTextW(detailMeaning,meaning.c_str());SetWindowTextW(detailAdvice,help.advice);
   SetWindowTextW(messageTitle,summary.mixed?L"Group details":L"Windows message");
   const auto description=win_events::displayMessage(*e);
@@ -611,7 +602,7 @@ template<class Say> bool poll(Say say){if(!busy||work.wait_for(std::chrono::mill
   std::vector<win_events::Event> matches;
   std::copy_if(out.begin(),out.end(),std::back_inserter(matches),[](const auto& event){
    return win_events::classify(event)==win_events::ProgramCrashes&&
-          tool_links::identity(programName(event))==programFilter;
+          tool_links::identity(win_events::programName(event))==programFilter;
   });
   if(!matches.empty()){out=std::move(matches);app=true;if(!loaded)browsing=false;}
  }

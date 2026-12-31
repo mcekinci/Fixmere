@@ -169,11 +169,12 @@ private:
      push(out,cpuGroup,L"External thermal limit",Kind::Flag,(s>>2&1)?1.0:0.0,Throttle);
     }
    }
+   constexpr double maxPowerGap=10; // seconds; the counter restarts when the PC sleeps, and the difference is then no power
    ULONG64 e=0;LARGE_INTEGER now{},hz{};QueryPerformanceCounter(&now);QueryPerformanceFrequency(&hz);
    if(energyUnit>0&&cpu.device.msr(cpu.kind==temps::Intel?0x611u:0xC001029Bu,e)){
     e&=0xFFFFFFFFull;
     if(haveEnergy){const double dt=static_cast<double>(now.QuadPart-lastEnergyAt.QuadPart)/static_cast<double>(hz.QuadPart);const ULONG64 d=(e-lastEnergy)&0xFFFFFFFFull;
-     if(dt>0.2)push(out,cpuGroup,L"Package power",Kind::Power,static_cast<double>(d)*energyUnit/dt);}
+     if(dt>0.2&&dt<maxPowerGap)push(out,cpuGroup,L"Package power",Kind::Power,static_cast<double>(d)*energyUnit/dt);}
     lastEnergy=e;lastEnergyAt=now;haveEnergy=true;}
   }
   std::vector<std::pair<double,unsigned>> loads(coreTargets.size()),clocks(coreTargets.size());

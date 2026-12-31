@@ -63,8 +63,10 @@ inline constexpr wchar_t profileCheckText[]=L"Fixmere Repair checked whether Win
 struct FixRun {unsigned id=0;std::wstring name,check,result;bool ran=false,ok=false,restart=false;std::vector<std::wstring> notes;};
 struct Run {
  std::wstring id;std::uint64_t createdMs=0;bool pe=false;
+ std::uint64_t startedTick=0; // made in this window: its age does not depend on the PC clock. Never saved
  std::wstring hiveIdentity;                          // selected PE installation, independent of its mount aliases
  std::wstring from;                                  // the finding that led here (Fixmere Logs), or ""
+ std::wstring job;                                   // the job open when it ran: its Undo is reported there too
  std::vector<FixRun> fixes;
  std::vector<std::shared_ptr<Change>> changes;
  bool undoSaveFailed=false;                         // the latest Undo could not update History
@@ -81,8 +83,10 @@ inline bool reversible(const Change& c){
  }
 }
 inline size_t open(const Run& r){size_t n=0;for(auto& c:r.changes)n+=c->state==State::Done&&reversible(*c);return n;}
+// Technicians correct a wrong PC clock: a run dated in the future, and a run of this window, stay undoable.
 inline bool withinUndoLimit(const Run& r,std::uint64_t now=job_findings::detail::nowMs()){
- return r.createdMs&&now>=r.createdMs&&now-r.createdMs<=keepMs;
+ if(r.startedTick)return GetTickCount64()-r.startedTick<=keepMs;
+ return r.createdMs&&(now<r.createdMs||now-r.createdMs<=keepMs);
 }
 inline bool undoable(const Run& r,std::uint64_t now=job_findings::detail::nowMs()){
  return !r.damaged&&(!r.pe||!r.hiveIdentity.empty())&&withinUndoLimit(r,now)&&open(r)>0;
@@ -195,7 +199,7 @@ inline bool adminOnly=true;
 inline std::string serialise(const Run& r){
  using namespace detail;
  std::wstring t=L"Fixmere Repair undo 1\n";
- t+=join({L"run",r.id,std::to_wstring(r.createdMs),flag(r.pe),r.from,r.hiveIdentity});
+ t+=join({L"run",r.id,std::to_wstring(r.createdMs),flag(r.pe),r.from,r.hiveIdentity,r.job});
  for(auto& f:r.fixes){
   t+=join({L"fix",std::to_wstring(f.id),flag(f.ran),flag(f.ok),flag(f.restart),f.name,f.check,f.result});
   for(auto& n:f.notes)t+=join({L"note",n});
@@ -238,7 +242,7 @@ inline bool parse(std::string_view bytes,Run& r){
   bool ok=true;for(auto& x:raw){std::wstring y;ok=ok&&unescape(x,y);f.push_back(std::move(y));}
   if(!ok){bad();continue;}
   const auto& tag=f[0];
-  if(tag==L"run"&&(f.size()==5||f.size()==6)){std::uint64_t ms=0;if(!job_findings::detail::hexId(f[1])||!number(f[2],ms)){bad();continue;}r.id=f[1];r.createdMs=ms;r.pe=f[3]==L"1";r.from=job_findings::detail::hexId(f[4])?f[4]:L"";if(f.size()==6)r.hiveIdentity=f[5];}
+  if(tag==L"run"&&f.size()>=5&&f.size()<=7){std::uint64_t ms=0;if(!job_findings::detail::hexId(f[1])||!number(f[2],ms)){bad();continue;}r.id=f[1];r.createdMs=ms;r.pe=f[3]==L"1";r.from=job_findings::detail::hexId(f[4])?f[4]:L"";if(f.size()>5)r.hiveIdentity=f[5];if(f.size()>6&&job_findings::detail::jobId(f[6]))r.job=f[6];}
   else if(tag==L"fix"&&f.size()==8){FixRun x;DWORD id=0;if(!dword(f[1],id)){bad();continue;}x.id=id;x.ran=f[2]==L"1";x.ok=f[3]==L"1";x.restart=f[4]==L"1";x.name=f[5];x.check=f[6];x.result=f[7];r.fixes.push_back(std::move(x));}
   else if(tag==L"note"&&f.size()==2&&!r.fixes.empty())r.fixes.back().notes.push_back(f[1]);
   else if(tag==L"change"&&f.size()==13){

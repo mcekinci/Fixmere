@@ -73,7 +73,9 @@ inline std::wstring Quote(const std::wstring& value){
  for(auto c:value){if(c==L'\\'){++back;continue;}if(c==L'"'){r.append(back*2+1,L'\\');r+=c;}else{r.append(back,L'\\');r+=c;}back=0;}
  r.append(back*2,L'\\');r+=L'"';return r;
 }
-struct Command { std::wstring tool;std::vector<std::wstring> arguments;std::wstring facts,targetIdentity,sourceIdentity;DiskIdentity disk;BootCodeIdentity bootCode;std::wstring Line()const{std::wstring s=Quote(tool);for(auto& a:arguments)s+=L" "+Quote(a);return s;} };
+// Only where it is needed: CHKDSK refuses a quoted switch ("/F").
+inline std::wstring Argument(const std::wstring& value){return value.empty()||value.find_first_of(L" \t\"")!=value.npos?Quote(value):value;}
+struct Command { std::wstring tool;std::vector<std::wstring> arguments;std::wstring facts,targetIdentity,sourceIdentity;DiskIdentity disk;BootCodeIdentity bootCode;std::wstring Line()const{std::wstring s=Quote(tool);for(auto& a:arguments)s+=L" "+Argument(a);return s;} };
 inline bool Build(FileSystem& fs,Operation op,const std::wstring& rawTarget,const std::wstring& rawSource,const std::wstring& system32,const std::wstring& operationLog,Command& out,std::wstring& error){
  if(op!=Operation::VerifyFiles&&op!=Operation::CheckStore&&op!=Operation::ScanStore&&op!=Operation::RepairFiles&&op!=Operation::RepairStore&&op!=Operation::RevertPending&&op!=Operation::CheckDisk&&op!=Operation::CheckSurface){error=L"Unknown operation.";return false;}
  Target t;if(!ValidateWindows(fs,rawTarget,t,error))return false;
@@ -167,11 +169,12 @@ inline bool RecheckMbr2Gpt(FileSystem& fs,const std::wstring& windows,const Comm
  return false;
 }
 // Boot entries from `bcdedit /enum all /v`: identifier and osdevice of every entry that starts an operating system.
+// The identifier is the first line of an entry; its name is in the language of Windows, so it is read by place.
 struct Loader {std::wstring id,osdevice,description,systemroot;};
 inline std::vector<Loader> Loaders(const std::wstring& output){std::vector<Loader> list;Loader current;auto flush=[&]{if(!current.id.empty()&&!current.osdevice.empty())list.push_back(current);current={};};
  for(size_t at=0;at<=output.size();){auto end=output.find(L'\n',at);if(end==std::wstring::npos)end=output.size();auto line=output.substr(at,end-at);at=end+1;if(!line.empty()&&line.back()==L'\r')line.pop_back();
   if(line.rfind(L"---",0)==0){flush();continue;}auto space=line.find(L' ');if(line.empty()||iswspace(line[0])||space==std::wstring::npos)continue;auto key=Lower(line.substr(0,space));auto value=line.substr(line.find_first_not_of(L' ',space));
-  if(key==L"identifier")current.id=Lower(value);else if(key==L"osdevice")current.osdevice=Lower(value);else if(key==L"description")current.description=value;else if(key==L"systemroot")current.systemroot=Lower(value);}
+  if(current.id.empty())current.id=Lower(value);else if(key==L"osdevice")current.osdevice=Lower(value);else if(key==L"description")current.description=value;else if(key==L"systemroot")current.systemroot=Lower(value);}
  flush();return list;}
 inline std::wstring LoaderWindows(const Loader&l){if(l.osdevice.size()!=12||l.osdevice.rfind(L"partition=",0)!=0||!iswalpha(l.osdevice[10])||l.osdevice[11]!=L':'||l.systemroot.empty()||l.systemroot[0]!=L'\\')return L"";
  auto path=l.osdevice.substr(10)+l.systemroot;if(!SafeLocal(path)||path.find(L"..")!=path.npos||path.find(L"/")!=path.npos)return L"";return Lower(path);}

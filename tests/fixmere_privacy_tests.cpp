@@ -12,6 +12,10 @@ static std::wstring label(HWND window){wchar_t text[64]{};GetWindowTextW(window,
 #include <cstdio>
 #include <iterator>
 #include <map>
+#pragma comment(lib,"oleacc.lib")
+static int heard=0;static HWND listened=nullptr;static void CALLBACK onLive(HWINEVENTHOOK,DWORD,HWND h,LONG,LONG,DWORD,DWORD){if(h==listened)++heard;}
+static std::wstring spoken(HWND h){IAccessible* a=nullptr;VARIANT self{};self.vt=VT_I4;BSTR s=nullptr;if(FAILED(AccessibleObjectFromWindow(h,DWORD(OBJID_CLIENT),IID_IAccessible,reinterpret_cast<void**>(&a))))return {};a->get_accName(self,&s);a->Release();std::wstring out=s?s:L"";SysFreeString(s);return out;}
+static void pumpFor(int& flag){MSG m{};for(int i=0;i<60;++i){while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}if(flag)return;Sleep(5);}}
 int main(){int failures=0;auto check=[&](bool ok,const char* what){if(!ok){std::printf("FAIL %s\n",what);++failures;}};
  std::map<std::wstring,DWORD> reg;bool refuse=false;std::wstring refusedName,unreadableName;
  fixmere_privacy::read=[&](const std::wstring& k,const std::wstring& n,DWORD& v){auto it=reg.find(k+L"|"+n);if(n==unreadableName||it==reg.end())return false;v=it->second;return true;};
@@ -90,6 +94,12 @@ int main(){int failures=0;auto check=[&](bool ok,const char* what){if(!ok){std::
  {const auto key=std::wstring(all[9].values[0].key)+L"|"+all[9].values[0].name;texts[key]=L"set by policy";
   check(!fixmere_privacy::apply({{9,true}},why)&&why.find(L"unexpected type")!=std::wstring::npos&&reg.count(key)==0&&texts[key]==L"set by policy","a value of another type is left unchanged, not overwritten and later deleted by Undo");texts.clear();}
  // Native controls use the same in-memory registry as the core cases above.
+ {const auto screen=fixmere_privacy::screenAccount(),own=fixmere_privacy::ownAccount();const auto slash=own.find(L'\\');check(slash!=std::wstring::npos&&slash>0&&slash+1<own.size(),"Windows names the account this program runs as, with its domain");
+  std::printf("this session: the two accounts are %s\n",screen.empty()?"not both known":_wcsicmp(screen.c_str(),own.c_str())?"different":"the same");}
+ std::wstring screenName=L"PC\\admin";fixmere_privacy::ownAccount=[]{return std::wstring(L"PC\\Admin");};fixmere_privacy::screenAccount=[&]{return screenName;};
+ check(fixmere_privacy::otherAccount().empty(),"the same account in other letters is no warning");screenName.clear();check(fixmere_privacy::otherAccount().empty(),"an unknown account is no warning");
+ screenName=L"DOMAIN\\admin";check(!fixmere_privacy::otherAccount().empty(),"the same name in another domain is another account");
+ screenName=L"admin";check(fixmere_privacy::otherAccount().empty(),"a Microsoft account is the local account of that name");screenName=L"other";check(!fixmere_privacy::otherAccount().empty(),"another Microsoft account is another account");screenName=L"PC\\admin";
  reg.clear();check(fixmere_privacy::apply({{0,true}},why),"seed last Apply");
  ui::taskDialog=confirm;
  INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
@@ -137,6 +147,17 @@ int main(){int failures=0;auto check=[&](bool ok,const char* what){if(!ok){std::
  refusedName.clear();SendMessageW(app.apply,BM_CLICK,0,0);
  check(changes()==0&&fixmere_privacy::matches(all[settings],false),"retry finishes the group and clears its pending choice");
  DestroyWindow(w);
+ {// Somebody else is signed in: the banner names both accounts in every state; the focus and the screen reader follow Apply.
+  const auto shows=[](const wchar_t* part){wchar_t text[1024]{};GetWindowTextW(app.banner,text,1024);return wcsstr(text,part)!=nullptr;};
+  reg.clear();app=App{};HWND s=CreateWindowW(cls.lpszClassName,L"",WS_POPUP,-20000,0,900,820,nullptr,nullptr,cls.hInstance,nullptr);check(!shows(L"signed in")&&shows(L"Turn a switch off"),"equal accounts: the banner is as before");DestroyWindow(s);
+  screenName=L"PC\\bob";app=App{};s=CreateWindowW(cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,-20000,0,900,820,nullptr,nullptr,cls.hInstance,nullptr);
+  const auto both=[&]{return shows(L"PC\\Admin")&&shows(L"PC\\bob");};check(both()&&bannerLine().find(L"PC\\bob")!=std::wstring::npos,"the banner names both accounts");
+  SetActiveWindow(s);SendMessageW(app.toggles[1],BM_CLICK,0,0);check(both(),"also with a pending change");SetFocus(app.apply);
+  const auto hook=SetWinEventHook(0x8019,0x8019,nullptr,onLive,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);listened=app.banner;heard=0;SendMessageW(app.apply,BM_CLICK,0,0);pumpFor(heard);
+  check(!IsWindowEnabled(app.apply)&&GetFocus()&&IsWindowEnabled(GetFocus()),"the keyboard works after Apply is disabled");
+  check(heard==1&&both()&&spoken(app.banner).find(L"1 change applied")!=std::wstring::npos,"Apply is announced once");UnhookWinEvent(hook);
+  SendMessageW(app.toggles[2],BM_CLICK,0,0);check(spoken(app.banner).find(L"pending change")!=std::wstring::npos,"later banner texts are read too");
+  DestroyWindow(s);screenName=L"PC\\admin";app=App{};}
  {// A small window: the page follows the focus and a resize, while Apply and Undo stay in view.
   app=App{};HWND s=CreateWindowW(cls.lpszClassName,L"",WS_POPUP|WS_VSCROLL,0,0,700,430,nullptr,nullptr,cls.hInstance,nullptr);
   const HWND page=GetParent(app.toggles.back());

@@ -99,6 +99,9 @@ int main(){
  check(drop.level==3&&drop.headline==L"Network drops: 4 of 60 gateway replies lost"&&has(drop.observed,L"highest gateway ping 5.0 ms, 4 lost"),"a network drop leads the verdict when drivers stay calm");
  check(has(drop.related,L"stayed normal around the 2 seconds")&&has(drop.next,L"wired Ethernet"),"calm drivers around a drop point outside the PC");
  check(has(judge(busy,pinged).related,L"1 of 2 seconds with lost or slow gateway replies came within a second"),"a busy network driver next to a lost reply is reported");
+ // Ordinary traffic adds up over a second, but no single time is long: the driver is not named next to a lost reply.
+ Stats traffic;for(int t=0;t<20;++t){traffic.add(Kind::Wake,t,300.0);for(int n=0;n<100;++n)traffic.add(Kind::Dpc,t+0.005*n,20.0,L"ndis.sys");traffic.addPing(t,t==8||t==9?-1.0:4000.0);}
+ check(networkMatch(traffic).problems==2&&networkMatch(traffic).covered==2&&networkMatch(traffic).nearby==0,"ordinary traffic is not a busy network driver");
  check(networkLevel(silent)==0&&judge(silent,pinged).level==1&&has(report(silent,pinged,L"t",L"pc"),L"may ignore ping"),"a gateway that ignores ping is not judged");
  check(networkLevel(slow)==2&&judge(slow,pinged).headline==L"Gateway ping reached 120.0 ms","one slow reply is borderline");
  net.markSymptom(5.3);
@@ -106,6 +109,10 @@ int main(){
  check(has(netReport,L"Gateway ping: 192.168.1.1 (Wi-Fi) · 60 sent, 4 lost, 1 drop (longest 3 replies in a row)")&&has(netReport,L"0:05 · 3 gateway replies lost")&&has(report(calm,run,L"t",L"pc"),L"Gateway ping: no IPv4 default gateway"),"report states the gateway result and lost replies near a mark");
  Stats invalidPing;
  check(!invalidPing.addPing(-1.0,4000.0)&&!invalidPing.addPing(1.0,2e7)&&!invalidPing.pingSent(),"invalid pings do not count");
+ // A router and an address that never answer ignore ping: nothing is called lost next to a symptom.
+ {Stats blocked;for(int t=0;t<20;++t){blocked.add(Kind::Wake,t,300.0);blocked.addPing(t,-1.0);blocked.addInternetPing(t,-1.0);}blocked.markSymptom(10.0);
+  Run ran;ran.phase=RunPhase::Finished;ran.seconds=20.0;ran.wakeStarted=ran.pingStarted=ran.internetStarted=true;
+  const auto text=report(blocked,ran,L"now",L"PC");check(!has(text,L"replies lost")&&!has(text,L"reply lost"),"a silent router is not reported as lost replies");}
  // Internet ping: losses while the gateway answers are past the router; losses with the gateway are the local link.
  Run webRun=pinged;webRun.internetStarted=true;webRun.internet=L"1.1.1.1 (Cloudflare)";
  Stats beyond,local,blocked,spiky;

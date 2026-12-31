@@ -9,6 +9,7 @@ void FreeImportedFiles(ImportedFiles* files);
 using DropDestination=wchar_t* (*)(POINT point);
 using DropFeedback=void (*)(const wchar_t* destination);
 bool StartShellIntegration(HWND owner,const HWND* targets,unsigned count,DropDestination resolve,DropFeedback feedback=nullptr);
+bool PlainDrop(WPARAM drop);
 void StopShellIntegration();
 bool DragShellFiles(const ShellPaths& files);
 bool CopyShellFiles(HWND owner,const ShellPaths& files,bool cut=false);

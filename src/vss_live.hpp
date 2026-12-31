@@ -7,6 +7,7 @@
 #include <vss.h>
 #include <vswriter.h>
 #include <vsbackup.h>
+#include "error_text.hpp"
 #include "locked_ntfs.hpp"
 #pragma comment(lib,"vssapi.lib")
 #pragma comment(lib,"ole32.lib")
@@ -14,7 +15,6 @@ namespace live {
 struct Volume {std::wstring name,fs,letter,label;uint64_t start=0,length=0;bool bitlocker=false,locked=false,snapshot=false,mapped=false;uint64_t excluded=0;bool coldBoot=false,bootStore=false;};
 inline std::string hr(const char*step,HRESULT h){char b[96];sprintf_s(b,"%s failed (0x%08lX).",step,static_cast<unsigned long>(h));return b;}
 inline void native64(){BOOL wow=FALSE;diskclone::need(!IsWow64Process(GetCurrentProcess(),&wow)||!wow,"An in-use volume needs a VSS snapshot, which needs the 64-bit Fixmere build; VSS is unavailable to 32-bit programs on 64-bit Windows.");}
-inline std::string narrow(const std::wstring&s){std::string n;for(wchar_t c:s)n+=char(c&0x7f);return n;}
 /* A volume without extents is skipped only when Windows names its device and that device is not the source disk. */
 inline bool sourceExtentQueryRequired(const STORAGE_DEVICE_NUMBER&number,DWORD bytes,DWORD disk){
  return bytes<sizeof(number)||(number.DeviceType!=FILE_DEVICE_CD_ROM&&number.DeviceNumber==disk);

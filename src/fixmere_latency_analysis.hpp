@@ -93,8 +93,8 @@ inline std::array<Fitness,UseCount> fitness(const Stats& s,const Run& run,const 
     if(timed)take(AreaId::Drivers,gradeBy(driverPeak,2*Bad,4*Bad));break;
    case Use::General: // only stalls and outages a person notices
     if(timed)take(AreaId::Drivers,gradeBy(driverPeak,4*Bad,10000.0));
-    take(AreaId::Gateway,s.pingDrops()?Grade::Problem:area(card,AreaId::Gateway).grade==Grade::NotMeasured?Grade::NotMeasured:Grade::Good);
-    take(AreaId::Internet,s.internetDrops()?Grade::Problem:area(card,AreaId::Internet).grade==Grade::NotMeasured?Grade::NotMeasured:Grade::Good);
+    take(AreaId::Gateway,area(card,AreaId::Gateway).grade==Grade::NotMeasured?Grade::NotMeasured:s.pingDrops()?Grade::Problem:Grade::Good);
+    take(AreaId::Internet,area(card,AreaId::Internet).grade==Grade::NotMeasured?Grade::NotMeasured:s.internetDrops()?Grade::Problem:Grade::Good);
     take(AreaId::Wifi,s.drops()?Grade::Problem:area(card,AreaId::Wifi).grade==Grade::Problem?Grade::Watch:area(card,AreaId::Wifi).grade==Grade::NotMeasured?Grade::NotMeasured:Grade::Good);
     capped(AreaId::Cpu,cpuLevel(s)==3?Grade::Problem:Grade::Watch);break;
   }
@@ -111,7 +111,7 @@ inline std::array<Fitness,UseCount> fitness(const Stats& s,const Run& run,const 
 inline std::vector<std::size_t> problemSeconds(const Stats& s,AreaId id){
  std::vector<std::size_t> out;const auto& list=s.seconds();const double wifi=s.medianWifi(),spike=s.medianInternet()+InternetSpike;
  const bool gateway=s.pingReplies()>0,internet=s.internetReplies()>0;
- const auto familyOver=[&](const Second& b,const wchar_t* sample){for(const auto& [file,micros]:b.driverMicros)if(micros>=Good&&sameFamily(file,sample))return true;return false;};
+ const auto familyOver=[&](const Second& b,const wchar_t* sample){for(const auto& file:b.driverOver)if(sameFamily(file,sample))return true;return false;};
  for(std::size_t sec=0;sec<list.size();++sec){
   const auto& b=list[sec];bool hit=false;
   switch(id){
@@ -163,10 +163,11 @@ inline std::optional<std::size_t> chartSecond(int x,int left,int right,double sp
  const auto second=x==right?static_cast<std::size_t>(std::ceil(span))-1:static_cast<std::size_t>(span*(x-left)/(right-left));
  return second<count?std::optional<std::size_t>(second):std::nullopt;
 }
-inline std::array<std::wstring,6> secondDetails(const Second& b,std::size_t second){
+inline std::array<std::wstring,6> secondDetails(const Stats& s,std::size_t second){
+ const auto& b=s.seconds()[second];
  const auto reading=[](const Peak& p){return p.measured()?millis(p.micros):std::wstring(L"not measured");};
  const auto driver=[&](Kind k){const auto& p=b.peak(k);return (p.file.empty()?L"":p.file+L" ")+reading(p);};
- const auto ping=[&](const Peak& p,std::uint32_t lost){return lost?std::wstring(L"lost"):reading(p);};
+ const auto ping=[&](const Peak& p,std::uint32_t lost,bool answers){return lost?std::wstring(answers?L"lost":L"does not answer ping"):reading(p);};
  const auto& wake=b.peak(Kind::Wake);const auto kind=topDriverKind(b);
  const auto& top=b.peak(kind);const auto& other=b.peak(kind==Kind::Dpc?Kind::Isr:Kind::Dpc);
  const bool held=b.cpuLimit>=0.0&&b.cpuLimit<100.0;
@@ -179,7 +180,7 @@ inline std::array<std::wstring,6> secondDetails(const Second& b,std::size_t seco
  else if(b.wifiDown)cause=L"Wi-Fi link dropped";
  return {elapsedText(static_cast<double>(second)),L"Wake-up "+reading(wake),
   L"DPC "+driver(Kind::Dpc)+L"  |  ISR "+driver(Kind::Isr),
-  L"Gateway "+ping(b.ping,b.pingLost)+L"  |  Internet "+ping(b.internet,b.internetLost),
+  L"Gateway "+ping(b.ping,b.pingLost,s.pingReplies()>0)+L"  |  Internet "+ping(b.internet,b.internetLost,s.internetReplies()>0),
   cpu+L"  |  Wi-Fi "+(b.wifi>=0.0?percentText(b.wifi):L"not measured"),cause};
 }
 inline std::vector<Finding> findings(const Stats& s,const Run& run,const Scorecard& card){
@@ -244,7 +245,7 @@ inline std::vector<Finding> findings(const Stats& s,const Run& run,const Scoreca
    case AreaId::Gateway:{
     const auto match=networkMatch(s);
     f.title=s.pingDrops()?L"Local network drops: "+std::to_wstring(s.pingLost())+L" of "+std::to_wstring(s.pingSent())+L" gateway replies lost":L"Gateway slow: up to "+millis(s.highestPing());
-    f.evidence=area(card,AreaId::Gateway).value+linkWifi()+(match.nearby?L"; "+std::to_wstring(match.nearby)+L" came next to a wake-up spike or a busy network driver":L"")+L".";
+    f.evidence=area(card,AreaId::Gateway).value+linkWifi()+(match.nearby?L"; "+std::to_wstring(match.nearby)+L" came next to a wake-up spike or a slow network driver":L"")+L".";
     f.cause=airLinked||nearby(seconds,wifiSeconds)*2>seconds.size()?L"Wi-Fi link":match.nearby*2>match.problems?L"this PC's network driver":L"local network: link, cable or router";
     if(run.wifiStarted)f.steps.push_back(L"Run Fixmere Latency on wired Ethernet next to the router: if replies are still lost, it is the router or cable; if not, the Wi-Fi link.");
     else f.steps.push_back(L"Try another network cable and router port, then measure again.");
@@ -256,7 +257,7 @@ inline std::vector<Finding> findings(const Stats& s,const Run& run,const Scoreca
     f.evidence=area(card,AreaId::Internet).value;
     if(web.problems)f.evidence+=L"; the router answered normally in "+std::to_wstring(web.beyond)+L" and also failed in "+std::to_wstring(web.local)+L" of "+countText(web.problems,L"problem second",L"problem seconds");
     f.evidence+=L".";
-    if(web.beyond&&!web.local){f.cause=L"internet provider or line";f.steps={L"Contact the internet provider with this report: the router answered while the internet did not.",L"Measure again at another time of day to see whether it follows busy hours.",L"Restart the modem/router once, then measure again."};}
+    if(web.beyond>web.local){f.cause=L"internet provider or line";f.steps={L"Contact the internet provider with this report: the router answered while the internet did not.",L"Measure again at another time of day to see whether it follows busy hours.",L"Restart the modem/router once, then measure again."};}
     else if(web.local){f.cause=L"local link: Wi-Fi, cable or router";f.steps={run.wifiStarted?L"Run Fixmere Latency on wired Ethernet next to the router to separate the Wi-Fi from the router.":L"Try another network cable and router port.",L"Restart the router and check for a firmware update."};}
     else{f.cause=L"not placed: the gateway does not answer ping";f.steps={L"Measure again on wired Ethernet next to the router.",L"If it continues, contact the internet provider with this report."};}
     f.fixed=L"Next run: no lost internet replies and no spikes.";break;}
@@ -299,7 +300,7 @@ inline std::wstring results(const Stats& s,const Run& run,const std::optional<Su
  const auto card=scorecard(s,run);std::wstring out=L"Scorecard\r\n";
  for(const auto& a:card){
   out+=std::wstring(areaName(a.id))+L": "+gradeName(a.grade)+L" · "+a.value;
-  if(previous){const auto& before=previous->areas[static_cast<std::size_t>(a.id)];const auto c=compare(before.first,a.grade);if(c!=Change::None)out+=std::wstring(L" · ")+changeName(c)+L" than the last run ("+gradeName(before.first)+L")";}
+  if(previous){const auto& before=previous->areas[static_cast<std::size_t>(a.id)];const auto c=compare(before.first,a.grade);if(c!=Change::None)out+=std::wstring(L" · ")+changeName(c)+(c==Change::Same?L" as":L" than")+L" the last run ("+gradeName(before.first)+L")";}
   out+=L"\r\n";
  }
  if(previous)out+=L"Last run: "+previous->when+L"\r\n";

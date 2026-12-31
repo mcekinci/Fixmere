@@ -20,6 +20,7 @@
 #include <cctype>
 #include <cwctype>
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "ui_choice.hpp"
 #include "hive_chooser.hpp"
 #include "tool_links.hpp"
@@ -376,7 +377,7 @@ static bool checkingUpdates=false;
 static std::wstring downloadNotice;
 static std::wstring cardTitle;static int sweep=0; // no total is known: the card's bar sweeps
 static progress_card::Card workCard(){progress_card::Card c;c.title=cardTitle;wchar_t t[512]{};GetWindowTextW(noticeLabel,t,512);c.detail=t;c.indeterminate=true;c.sweep=sweep;return c;}
-static void working(bool on,const wchar_t*title=L""){HWND w=GetParent(progressCard);cardTitle=title;if(!on)checkingUpdates=false;sweep=0;if(on){for(auto c:{installButton,rollbackButton})if(c){EnableWindow(c,FALSE);ShowWindow(c,SW_HIDE);}SetTimer(w,3,120,nullptr);SetWindowTextW(progressCard,progress_card::summary(workCard()).c_str());}else{KillTimer(w,3);showSelection();}networkLayout(w);}
+static void working(bool on,const wchar_t*title=L""){HWND w=GetParent(progressCard);cardTitle=title;if(!on)checkingUpdates=false;sweep=0;if(on){for(auto c:{installButton,rollbackButton})if(c){EnableWindow(c,FALSE);ShowWindow(c,SW_HIDE);}SetTimer(w,3,120,nullptr);SetWindowTextW(progressCard,progress_card::summary(workCard()).c_str());}else{KillTimer(w,3);showSelection();}networkLayout(w);ui::refocus(scanButton);} // the list, a switch or a hidden Install may have had the focus
 struct ImportRun {std::atomic<bool> cancel{false},done{false};std::wstring result;bool success=false;};
 static std::shared_ptr<ImportRun> importRun;
 static void tell(HWND w,PCWSTR icon,const wchar_t*instruction,const std::wstring& content);
@@ -480,14 +481,14 @@ static void importFrom(HWND w,const fs::path& source){
   if(!testRoot.empty())root=testRoot;
 #endif
   if(root.empty()){SetWindowTextW(noticeLabel,L"Fixmere Network could not find local storage for the driver package.");return;}
-  std::thread([pending,source,root]{try{auto target=driver_import::Stage(source,root,pending->cancel);pending->success=true;pending->result=L"Package ready. Scan validates signed network and Bluetooth packages and exact hardware matches. No driver was installed.\r\n"+target.wstring();}catch(const driver_import::ImportSpace& space){pending->result=L"Not enough free space on "+space.drive+L" to import this package. Free space on the import drive or choose a smaller driver package, then try again.";}catch(const driver_import::ImportBusy&){pending->result=L"The driver import folder is busy or could not be opened. Wait for any other Fixmere Network import to finish, then try again.";}catch(const driver_import::PathTooLong&){pending->result=net_windows::pathTooLong;}catch(...){pending->result=pending->cancel?L"Import cancelled. Incomplete staging is outside the scanned package folder; no driver was installed.":L"Import failed. Choose a separate complete network or Bluetooth driver package. Reparse points are rejected. Incomplete staging is outside the scanned package folder; no driver was installed.";}pending->done=true;}).detach();
+  std::thread([pending,source,root]{stay_awake::Scope awake;try{auto target=driver_import::Stage(source,root,pending->cancel);pending->success=true;pending->result=L"Package ready. Scan validates signed network and Bluetooth packages and exact hardware matches. No driver was installed.\r\n"+target.wstring();}catch(const driver_import::ImportSpace& space){pending->result=L"Not enough free space on "+space.drive+L" to import this package. Free space on the import drive or choose a smaller driver package, then try again.";}catch(const driver_import::ImportBusy&){pending->result=L"The driver import folder is busy or could not be opened. Wait for any other Fixmere Network import to finish, then try again.";}catch(const driver_import::PathTooLong&){pending->result=net_windows::pathTooLong;}catch(...){pending->result=pending->cancel?L"Import cancelled. Incomplete staging is outside the scanned package folder; no driver was installed.":L"Import failed. Choose a separate complete network or Bluetooth driver package. Reparse points are rejected. Incomplete staging is outside the scanned package folder; no driver was installed.";}pending->done=true;}).detach();
   importRun=pending;for(auto c:{scanButton,folderButton,filterButton,virtualButton,installButton})EnableWindow(c,FALSE);SetWindowTextW(importButton,L"Cancel import");SetWindowTextW(noticeLabel,L"Copying the complete package in the background. Cancel stops copying; no driver will be installed.");working(true,L"Copying driver package");SetTimer(w,2,100,nullptr);
  }catch(...){SetWindowTextW(noticeLabel,L"The import worker could not start. Try Add drivers again.");}
 }
 static void pollImport(HWND w){
  if(!importRun || !importRun->done.load())return;auto completed=importRun;importRun.reset();KillTimer(w,2);
  if(closeRequested){DestroyWindow(w);return;}
- for(auto c:{scanButton,folderButton,filterButton,virtualButton})EnableWindow(c,TRUE);SetWindowTextW(importButton,L"Add drivers...");working(false);SetWindowTextW(statusBox,completed->result.c_str());SetWindowTextW(noticeLabel,completed->success?L"Import complete. Scan devices to validate signed packages and matches.":completed->result.c_str());
+ for(auto c:{scanButton,folderButton,filterButton,virtualButton})EnableWindow(c,TRUE);SetWindowTextW(importButton,L"Add drivers...");working(false);SetWindowTextW(statusBox,completed->result.c_str());SetWindowTextW(noticeLabel,completed->success?L"Import complete. Scan devices to validate signed packages and matches.":completed->result.c_str());ui::announce(noticeLabel);
 }
 
 static void addCell(int row,int column,const std::wstring& text){ListView_SetItemText(listBox,row,column,const_cast<wchar_t*>(text.c_str()));}
@@ -734,7 +735,7 @@ static void install(HWND w,const fs::path& inf,const std::wstring& adapter,const
   auto held=new std::shared_ptr<DeviceJob>(deviceJob);child=CreateThread(nullptr,0,deviceWorker,held,0,nullptr);
   if(!child){delete held;deviceJob.reset();tell(w,TD_ERROR_ICON,L"The installation could not start",L"Nothing was installed.");return;}
   installLog=std::move(log);
-  busy=true;for(auto c:{installButton,rollbackButton,scanButton,importButton,folderButton,filterButton,virtualButton})EnableWindow(c,FALSE);
+  busy=true;stay_awake::set(true);for(auto c:{installButton,rollbackButton,scanButton,importButton,folderButton,filterButton,virtualButton})EnableWindow(c,FALSE);
   SetWindowTextW(noticeLabel,L"Windows is changing the driver of the selected adapter only. Please wait.");working(true,restoring?L"Rolling back driver":L"Installing driver");SetTimer(w,1,500,nullptr);return;}
  const auto sys=net_windows::directoryPath(GetSystemDirectoryW);
  const auto tool=fs::path(sys)/network_mode::tool(pe);
@@ -904,7 +905,7 @@ static void showDrvloadResult(DWORD code,DWORD readError){
   std::wstring(code?L"Drvload did not load the driver. Exit code ":L"Drvload loaded the driver. Exit code ")+std::to_wstring(code)+L".";
  const auto details=outcome+L"\r\nScan again and check adapter state.\r\nLog: "+lastLog.wstring();
  SetWindowTextW(statusBox,details.c_str());
- SetWindowTextW(noticeLabel,readError?L"Driver load result could not be read. See the details.":code?L"Driver load failed. See the details.":L"Driver loaded. Scan devices again to check the adapter.");
+ SetWindowTextW(noticeLabel,readError?L"Driver load result could not be read. See the details.":code?L"Driver load failed. See the details.":L"Driver loaded. Scan devices again to check the adapter.");ui::announce(noticeLabel);
 }
 #include "network_catalog_fixmere_network.hpp"
 static bool catalogActive(){return bool(catalogRun);}
@@ -1245,7 +1246,7 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
      DestroyMenu(menu);if(!pick)return 0;dir=availableRoots[pick-1];
     }
    }
-   if((INT_PTR)ShellExecuteW(w,L"open",dir.c_str(),nullptr,nullptr,SW_SHOWNORMAL)<=32)
+   if(!network_catalog::directoryExists(dir)||!ui::openOutside(w,dir.wstring())) // Explorer shows Documents for a folder that is not there
     tell(w,TD_INFORMATION_ICON,L"Package folder is unavailable",L"Download the driver pack or add a driver package first.");
    return 0;
   }
@@ -1276,16 +1277,17 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
    const int selection=ListView_GetNextItem(listBox,-1,LVNI_SELECTED);
    working(false);renderRows(selection);
    if(rows.empty())SetWindowTextW(emptyLabel,L"The scan did not finish. Try Scan devices again.");
-   return 0;}
+   ui::announce(noticeLabel);return 0;}
   working(false);inventory=std::move(result->value);renderRows(0);refreshCommands();
   if(catalogRescan){catalogRescan=false;beginScan(w,{},true);return 0;}if(!inventory.note.empty()&&(inventory.longPaths||inventory.devices.empty()||(inventory.pack.empty()&&!inventory.searched&&std::none_of(inventory.devices.begin(),inventory.devices.end(),[](const Device& d){return d.problem!=0;}))))SetWindowTextW(noticeLabel,inventory.note.c_str());
+  if(!pendingInstall.active)ui::announce(noticeLabel);
   if(pendingInstall.active){auto pending=pendingInstall;pendingInstall.active=false;bool allowed=false;std::wstring adapter,before;for(auto& match:inventory.matches){auto& device=inventory.devices[match.device];auto& package=inventory.packages[match.package];if(device.instance==pending.instance&&package.inf==pending.inf&&(!package.healthyCompatible||!peSession())){allowed=true;adapter=device.name;before=device.driver.inf;break;}}if(allowed){
    const auto inf=result->peSnapshot?result->peInf:pending.inf;
    install(w,inf,adapter,pending.instance,before,false,std::move(result->peSnapshot));
-  }else SetWindowTextW(noticeLabel,inventory.longPaths?net_windows::pathTooLong:L"The selected match is no longer eligible. Review the refreshed adapter list.");}return 0;}
+  }else{SetWindowTextW(noticeLabel,inventory.longPaths?net_windows::pathTooLong:L"The selected match is no longer eligible. Review the refreshed adapter list.");ui::announce(noticeLabel);}}return 0;}
  case WM_TIMER:if(wp==4){pollCatalog(w);return 0;}if(wp==2){pollImport(w);return 0;}if(wp==3){sweep=(sweep+60)%1000;InvalidateRect(progressCard,nullptr,FALSE);if(scanning)refreshCommands();return 0;}if(child&&WaitForSingleObject(child,0)==WAIT_OBJECT_0){DWORD code=0,readError=0;auto job=deviceJob;deviceJob.reset();if(job)code=job->result.error;else if(!GetExitCodeProcess(child,&code)){readError=GetLastError();if(!readError)readError=ERROR_GEN_FAILURE;}CloseHandle(child);child=nullptr;runningPeSnapshot.reset();
   inventory.complete=false;inventory.note=L"Scan devices again to refresh adapter state.";
- if(job){KillTimer(w,1);busy=false;for(auto c:{scanButton,importButton,folderButton,filterButton,virtualButton})EnableWindow(c,TRUE);working(false);EnableWindow(installButton,FALSE);EnableWindow(rollbackButton,FALSE);
+ if(job){KillTimer(w,1);busy=false;stay_awake::set(false);for(auto c:{scanButton,importButton,folderButton,filterButton,virtualButton})EnableWindow(c,TRUE);working(false);EnableWindow(installButton,FALSE);EnableWindow(rollbackButton,FALSE);
   wchar_t hex[16];swprintf_s(hex,L"0x%08lX",code);
   auto said=code?job->result.step+L" failed (Windows error "+hex+L")."+(code==ERROR_REQUEST_ABORTED?L" Nothing was installed.":L""):std::wstring(job->restoring?L"The previous driver was put back.":L"The driver was installed on this adapter.")+(job->result.reboot?L" Restart to finish.":L"")+(job->restoring?L"":job->undoSaved?L" Roll back is available after scanning again.":L" No rollback was saved.")+L"\r\nThis confirms the driver change, not that the adapter works. Scan again and check its state.";
   const auto logLine=utf8(said)+ "\r\n";
@@ -1294,9 +1296,10 @@ static LRESULT CALLBACK wnd(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
    said+=L"\r\nThe final result could not be written to the log.";
   installLog.reset();
   said+=L"\r\nLog: "+lastLog.wstring();SetWindowTextW(statusBox,said.c_str());
-  SetWindowTextW(noticeLabel,code?L"The driver was not changed successfully. The details give the reason.":job->result.reboot?L"Driver changed. Restart to finish, then scan again.":L"Driver changed. Scan devices again to see whether the adapter works.");return 0;}
- KillTimer(w,1);busy=false;for(auto c:{scanButton,importButton,folderButton,filterButton,virtualButton})EnableWindow(c,TRUE);working(false);
+  SetWindowTextW(noticeLabel,code?L"The driver was not changed successfully. The details give the reason.":job->result.reboot?L"Driver changed. Restart to finish, then scan again.":L"Driver changed. Scan devices again to see whether the adapter works.");ui::announce(noticeLabel);return 0;}
+ KillTimer(w,1);busy=false;stay_awake::set(false);for(auto c:{scanButton,importButton,folderButton,filterButton,virtualButton})EnableWindow(c,TRUE);working(false);
  showDrvloadResult(code,readError);}return 0;
+ case WM_QUERYENDSESSION:return ui::endSession(w,busy,L"Fixmere Network is still changing a driver. Stopping now can leave this PC without a network.");
  case WM_CLOSE:if(catalogRun){cancelCatalog();closeRequested=true;return 0;}if(importRun){importRun->cancel=true;closeRequested=true;SetWindowTextW(noticeLabel,L"Cancelling import before closing...");return 0;}if(busy){tell(w,TD_INFORMATION_ICON,L"A driver operation is still running",L"Wait for it to finish before closing Fixmere Network.");return 0;}if(scanning){closeRequested=true;ShowWindow(w,SW_HIDE);return 0;}DestroyWindow(w);return 0;
  case WM_DESTROY:ui::cleanup();PostQuitMessage(0);return 0;
  }return DefWindowProcW(w,msg,wp,lp);}
@@ -1756,6 +1759,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){linkedDriver=t
  if(removePack){
   ui::awareness();INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
   const auto root=network_catalog::sharedRoot();
+  if(GetFileAttributesW(root.c_str())==INVALID_FILE_ATTRIBUTES&&(GetLastError()==ERROR_FILE_NOT_FOUND||GetLastError()==ERROR_PATH_NOT_FOUND)){tell(nullptr,TD_INFORMATION_ICON,L"There is no shared driver pack on this PC",L"Nothing was removed.");return 0;}
   if(!network_catalog::prepareShared(root,false)){
    tell(nullptr,TD_WARNING_ICON,L"Shared pack unavailable",L"Check administrator permission and whether a safe shared pack exists.");return 1;
   }

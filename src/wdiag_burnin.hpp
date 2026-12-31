@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 #include "atomic_text_save.hpp"
+#include "fixmere_sensors_core.hpp"
+#include "local_time.hpp"
 #pragma comment(lib,"wevtapi.lib")
 namespace burnin {
 constexpr int LoadVersion=1; // raise when the load changes: runs of different versions are not compared
@@ -44,7 +46,7 @@ inline void loadAvx(Answer& out){
  _mm256_zeroupper();}
 inline bool same(const Answer& a,const Answer& b){return !memcmp(a.data(),b.data(),sizeof(a));}
 
-struct Sample {double second=0,mhz=0,limit=0;bool loaded=false,ac=true;int cpu=-1,gpu=-1,drive=-1;bool hot=false;double packageWatts=0;}; // 0 or -1: not measured
+struct Sample {double second=0,mhz=0,limit=0;bool loaded=false,ac=true;int cpu=-1,gpu=-1,drive=-1;bool hot=false;double packageWatts=0;bool driveNvme=false;}; // 0 or -1: not measured
 
 // % Processor Performance and % Performance Limit need no driver and no administrator rights. WinPE may lack them.
 struct Meter {
@@ -131,11 +133,12 @@ inline std::wstring interrupted(const std::wstring& path){
  return said;}
 
 struct Summary {bool valid=false,ac=true;int version=LoadVersion;double mhz=0,firstMhz=0,heldShare=0,rate=0;ULONGLONG when=0;
- double cpuIdle=-1,cpuSteady=-1,cpuPeak=-1,hotShare=0;int gpuPeak=-1,drivePeak=-1;
+ double cpuIdle=-1,cpuSteady=-1,cpuPeak=-1,hotShare=0;int gpuPeak=-1,drivePeak=-1;bool driveNvme=false;
  double packageWatts=0,pairedCPU=-1;std::optional<double> roomC;}; // temperatures in C, -1 when not read
 inline bool validRoom(double c){return std::isfinite(c)&&c>=-273.15;}
 inline std::optional<double> parseRoom(const std::wstring& text){
- const auto* begin=text.c_str();wchar_t* end=nullptr;const double value=std::wcstod(begin,&end);
+ auto number=text;if(const auto comma=number.find(L',');comma!=number.npos)number[comma]=L'.'; // a decimal comma counts too
+ const auto* begin=number.c_str();wchar_t* end=nullptr;const double value=std::wcstod(begin,&end);
  if(begin==end||!validRoom(value))return {};
  while(std::iswspace(*end))++end;
  return *end?std::nullopt:std::optional<double>(value);
@@ -146,12 +149,13 @@ inline std::optional<double> resistance(const Summary& s){
  return (s.pairedCPU-*s.roomC)/s.packageWatts;
 }
 // Steady figures are the mean of the last two minutes under load; the first ten seconds show what short turbo reached.
+inline int driveWarn(bool nvme){return int((nvme?fixmere_sensors::NvmeTemperature:fixmere_sensors::AtaTemperature).warn);}
 inline Summary summarize(const std::vector<Sample>& samples){
  Summary s;double begin=-1,end=-1;
  for(auto& x:samples)if(x.loaded){if(begin<0)begin=x.second;end=x.second;}
  if(begin<0)return s;
  double sum=0,heat=0,cool=0,power=0,pairedHeat=0,pairedPower=0;int n=0,held=0,measured=0,hot=0,warm=0,idle=0,read=0,powered=0,paired=0;
- for(auto& x:samples){s.gpuPeak=(std::max)(s.gpuPeak,x.gpu);s.drivePeak=(std::max)(s.drivePeak,x.drive);
+ for(auto& x:samples){s.gpuPeak=(std::max)(s.gpuPeak,x.gpu);if(x.drive>0&&(s.drivePeak<0||x.drive-driveWarn(x.driveNvme)>s.drivePeak-driveWarn(s.driveNvme))){s.drivePeak=x.drive;s.driveNvme=x.driveNvme;}
   if(!x.loaded&&x.cpu>0&&x.second<begin){cool+=x.cpu;++idle;}}
  for(auto& x:samples)if(x.loaded){
   s.ac=s.ac&&x.ac;
@@ -202,7 +206,7 @@ inline Heat judgeHeat(const Summary& s,int limit,const std::string& why){
   if(s.hotShare>=1){h.result="Warning";sprintf_s(text,"%.0f",s.hotShare);h.detail+=std::string(" It was at its heat limit and slowed itself for ")+text+"% of the load: check the cooler, fans and thermal paste.";}
   else if(limit>0&&s.cpuPeak>=limit-5){h.result="Warning";h.detail+=" It came within 5 C of its limit: check the cooler, fans and thermal paste.";}}
  if(s.gpuPeak>0)h.detail+=" Graphics peak "+std::to_string(s.gpuPeak)+" C.";
- if(s.drivePeak>0){h.detail+=" Hottest drive "+std::to_string(s.drivePeak)+" C.";if(s.drivePeak>=70){h.result="Warning";h.detail+=" A drive at 70 C or more needs more airflow.";}}
+ if(s.drivePeak>0){h.detail+=" Drive peak "+std::to_string(s.drivePeak)+" C.";if(const int warn=driveWarn(s.driveNvme);s.drivePeak>=warn){h.result="Warning";h.detail+=" This kind of drive needs more airflow from "+std::to_string(warn)+" C.";}}
  return h;}
 inline bool saveText(const std::wstring& path,const std::string& text){
  return atomic_text_save::save_bytes(path,text);
@@ -238,8 +242,8 @@ struct RunPair {
  bool ready()const{return before&&after&&before!=after;}
 };
 inline std::string runDate(ULONGLONG when){
- FILETIME utc{DWORD(when),DWORD(when>>32)},local{};SYSTEMTIME t{};
- if(!FileTimeToLocalFileTime(&utc,&local)||!FileTimeToSystemTime(&local,&t))return "Undated";
+ const FILETIME utc{DWORD(when),DWORD(when>>32)};SYSTEMTIME t{};
+ if(!localTime(utc,t))return "Undated";
  char stamp[40];sprintf_s(stamp,"%04u-%02u-%02u %02u:%02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);
  return stamp;
 }

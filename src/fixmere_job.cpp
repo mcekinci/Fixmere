@@ -44,6 +44,8 @@ enum View {EventsView,PrefsView,AboutView};
 std::wstring viewMessages[3];
 int currentView(){return page==LogPage?EventsView:page==SettingsPage?PrefsView:AboutView;}
 void sayFor(int view,const std::wstring& s){viewMessages[view]=s;if(view==EventsView){job_events::setBanner(s);if(currentView()==view&&job_events::relayout)job_events::relayout();}if(currentView()==view)SetWindowTextW(status,s.c_str());}
+// The end of a read: also said to screen readers, on the line under the title because the banner may be hidden.
+void eventsRead(const std::wstring& s){sayFor(EventsView,s);if(currentView()==EventsView)ui::announce(subtitle,s.c_str());}
 void say(const std::wstring&s){sayFor(currentView(),s);}
 std::wstring moduleDir(){wchar_t p[32768]{};GetModuleFileNameW(nullptr,p,32768);std::wstring s=p;return s.substr(0,s.find_last_of(L'\\')+1);}
 bool rawClipboard(const std::wstring&s){bool ok=false;const SIZE_T bytes=(s.size()+1)*sizeof(wchar_t);HGLOBAL m=GlobalAlloc(GMEM_MOVEABLE,bytes);if(!m)return false;if(void*p=GlobalLock(m)){memcpy(p,s.c_str(),bytes);GlobalUnlock(m);
@@ -175,7 +177,7 @@ void openEventTool(win_events::Action action,const win_events::Event* event){
  switch(action){
  case win_events::Action::DriveHealth:{
   name=L"FixmereDisk.exe";
-  const auto volume=event?tool_links::volume(win_events::storageTarget(event->message).label):0;
+  const auto volume=event?tool_links::volume(win_events::storageTarget(*event).label):0;
   args=volume?tool_links::encode(Kind::Volume,volume):L"--drive-health";break;
  }
  case win_events::Action::Recovery:name=L"FixmereWindowsRecovery.exe";break;
@@ -186,12 +188,8 @@ void openEventTool(win_events::Action action,const win_events::Event* event){
  case win_events::Action::Fix:
   name=L"FixmereRepair.exe";
   if(event){
-   const auto repair=win_events::failedUpdate(*event)?9002u:
-       win_events::has(event->provider,L"DNS Client")?9015u:
-       win_events::has(event->provider,L"Service Control Manager")?3391u:0u;
-   const auto* entry=win_events::knowledgeEntry(*event);
    // The run links back to the selected Fixmere Logs finding (findings board).
-   args=tool_links::withFrom(tool_links::encode(Kind::Repair,entry&&entry->repair?entry->repair:repair),job_events::selectedFindingId());
+   args=tool_links::withFrom(tool_links::encode(Kind::Repair,finding_steps::repair(*event,job_events::timelineSelection(),job_events::events)),job_events::selectedFindingId());
   }
   break;
  case win_events::Action::Diagnostics:group=L"Legacy";name=L"FixmereHardwareDiagnostics.exe";break;
@@ -331,7 +329,7 @@ bool pinnedPrefs(HWND c){return c==prefsFooter||c==generalSave;} /* Reload saved
 void scrollTo(int next){next=std::clamp(next,0,std::max(0,content-viewH));if(next==scroll)return;const int from=scroll;scroll=next;ui::scrollPage(window,from,next,pinnedPrefs);SCROLLINFO si{sizeof(si),SIF_POS};si.nPos=scroll;SetScrollInfo(window,SB_VERT,&si,TRUE);}
 void windowIcon(){const int id=page==LogPage?123:page==SettingsPage?112:101;SendMessageW(window,WM_SETICON,ICON_BIG,(LPARAM)ui::icon(id,32));SendMessageW(window,WM_SETICON,ICON_SMALL,(LPARAM)ui::icon(id,16));} // the taskbar tells the three pages apart
 void setPage(Page p){page=p;windowIcon();ui::composite(window,p!=LogPage);SetPropW(ui::brandControl,L"FixmereIconId",(HANDLE)(INT_PTR)(p==LogPage?123:p==SettingsPage?112:101)); /* About keeps the Fixmere mark; the program's own icon is the Fixmere Logs's */ui::symbolSize(ui::brandControl,40); // the page's own header icon, as on its Home card
- const auto heading=p==LogPage?L"Fixmere Logs":p==SettingsPage?L"Preferences":L"About Fixmere";SetWindowTextW(title,heading);SetWindowTextW(subtitle,p==LogPage?L"Windows errors and warnings from the last 7 days.":p==SettingsPage?L"Where reports are saved, and how Home looks.":L"Version details and third-party notices.");SetWindowTextW(window,p==LogPage?L"Fixmere - Logs":p==SettingsPage?L"Fixmere - Preferences":L"Fixmere - About");for(int i=0;i<3;++i){if(i==int(p))SetPropW(nav[i],L"FixmerePrimary",(HANDLE)1);else RemovePropW(nav[i],L"FixmerePrimary");InvalidateRect(nav[i],nullptr,FALSE);}
+ const auto heading=p==LogPage?L"Fixmere Logs":p==SettingsPage?L"Preferences":L"About Fixmere";SetWindowTextW(title,heading);SetWindowTextW(subtitle,p==LogPage?L"Windows errors and warnings from the last 7 days.":p==SettingsPage?L"Where reports are saved, and how Home looks.":L"Version details and third-party notices.");ui::named(subtitle,text(subtitle).c_str());SetWindowTextW(window,p==LogPage?L"Fixmere - Logs":p==SettingsPage?L"Fixmere - Preferences":L"Fixmere - About");for(int i=0;i<3;++i){if(i==int(p))SetPropW(nav[i],L"FixmerePrimary",(HANDLE)1);else RemovePropW(nav[i],L"FixmerePrimary");InvalidateRect(nav[i],nullptr,FALSE);}
  ui::choose(job_events::tabs,2,job_events::app?1:0);
  scroll=0;gliding=false;KillTimer(window,18);if(p==LogPage&&!job_events::loaded){job_events::load([](const std::wstring& s){sayFor(EventsView,s);});armPolling();}if(p==SettingsPage)loadMetadata();SetWindowTextW(status,viewMessages[currentView()].c_str());layout();}
 void fonts(){SendMessageW(sharedHelp,WM_SETFONT,WPARAM(ui::body),TRUE);SendMessageW(pcLabel,WM_SETFONT,WPARAM(ui::section),TRUE);SendMessageW(pcHelp,WM_SETFONT,WPARAM(ui::body),TRUE);for(HWND c:{subtitle,status})SendMessageW(c,WM_SETFONT,WPARAM(c==status?ui::captionFont:ui::body),TRUE);SendMessageW(title,WM_SETFONT,WPARAM(ui::title),TRUE);
@@ -351,7 +349,7 @@ void create(HWND w){window=w;ui::init(w);ui::surface(w);title=ui::text(w,L"Fixme
  job_events::create(w);job_events::clipboard=toClipboard;job_events::relayout=[]{if(page==LogPage)layout();};const wchar_t*names[]={L"Fixmere Logs",L"Preferences",L"About"};for(int i=0;i<3;++i){nav[i]=ui::button(w,names[i],NavFirst+i,i==0);SetPropW(nav[i],L"FixmereNav",(HANDLE)1);ShowWindow(nav[i],SW_HIDE);}
  createPreferences(w);
  // The folder is shown read-only and saved as soon as it is chosen or cleared, like every other preference (one save model).
- folderLabel=ui::text(w,L"Report folder",0,ui::strong);folderNote=ui::text(w,L"The activity log, and tools that save a report without asking where, use this folder.",0,ui::captionFont);ui::secondary(folderNote);folderEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0,0,1,1,w,(HMENU)FolderEdit,nullptr,nullptr);ui::field(folderEdit);
+ folderLabel=ui::text(w,L"Report folder",0,ui::strong);folderNote=ui::text(w,L"The activity log, and tools that save a report without asking where, use this folder.",0,ui::captionFont);ui::secondary(folderNote);folderEdit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_TABSTOP|ES_AUTOHSCROLL|ES_READONLY,0,0,1,1,w,(HMENU)FolderEdit,nullptr,nullptr);ui::field(folderEdit);SendMessageW(folderEdit,EM_SETCUEBANNER,TRUE,LPARAM(L"Not chosen: tools ask where to save"));
  const wchar_t*prefActions[]={L"Choose folder...",L"Clear folder",L"Third-party notices"};for(int i=0;i<3;++i)prefButtons[i]=ui::button(w,prefActions[i],FolderBrowse+i,i==0);prefButtons[3]=ui::button(w,L"Copy details",CopyDetails);aboutLinks[0]=ui::button(w,L"Project page on GitHub",ProjectPage);aboutLinks[1]=ui::button(w,L"Report a problem",ReportProblem);for(HWND l:aboutLinks)SetPropW(l,L"FixmereLink",(HANDLE)1);
 #if defined(_M_ARM64)
  const wchar_t* architecture=L"64-bit (ARM64)";
@@ -396,7 +394,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
  case WM_SIZE:if(window)layout();return 0;
  case WM_QUERYENDSESSION:return queryEndSession(w);
  case WM_ENDSESSION:endSession(w,a!=FALSE);return 0;
- case WM_TIMER:if(a==18){const int before=scroll;scrollTo(ui::glideStep(scroll,glideTarget));if(scroll==glideTarget||scroll==before){KillTimer(w,18);gliding=false;}return 0;}if(sessionEnding)return 0;if(a==17){job_events::poll([](const std::wstring& s){sayFor(EventsView,s);});pollPreferences();pollEventSave();if(!sessionEndBlocked())clearSessionReason(w);if(closePending&&!preferencesBusy&&!eventsSaving)requestClose();
+ case WM_TIMER:if(a==18){const int before=scroll;scrollTo(ui::glideStep(scroll,glideTarget));if(scroll==glideTarget||scroll==before){KillTimer(w,18);gliding=false;}return 0;}if(sessionEnding)return 0;if(a==17){job_events::poll(eventsRead);pollPreferences();pollEventSave();if(!sessionEndBlocked())clearSessionReason(w);if(closePending&&!preferencesBusy&&!eventsSaving)requestClose();
    if(IsWindow(w)&&!job_events::busy&&!preferencesBusy&&!eventsSaving&&!closePending)KillTimer(w,17);}return 0;
  case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(b)->ptMinTrackSize={ui::d(720),ui::d(480)};return 0;
  case WM_DPICHANGED:{ui::init(w,HIWORD(a));windowIcon();fonts();job_events::groupIcons();ui::symbolSize(ui::brandControl,40);auto r=reinterpret_cast<RECT*>(b);SetWindowPos(w,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);layout();return 0;}
@@ -479,18 +477,24 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
   switch(id){
 case FolderBrowse:{std::wstring f;if(pickFolder(f)){SetWindowTextW(folderEdit,f.c_str());savePrefs();}break;}
    case PrefsSave:SetWindowTextW(folderEdit,L"");savePrefs();break; /* Clear folder: tools ask for a folder again */
-   case ProjectPage:case ReportProblem:{if(!io.real)break;const std::wstring url=std::wstring(projectUrl)+(id==ReportProblem?L"/issues":L"");if(INT_PTR(ShellExecuteW(w,L"open",url.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)say(L"The browser could not open. The address is in the details above.");break;}
+   case ProjectPage:case ReportProblem:{if(!io.real)break;const std::wstring url=std::wstring(projectUrl)+(id==ReportProblem?L"/issues":L"");if(!ui::openOutside(w,url))say(L"The browser could not open. The address is in the details above.");break;}
    case CopyDetails:say(toClipboard(text(aboutText))?L"Details copied.":L"The details could not be copied. Try again.");break;
-   case Notices:{if(!io.real)break;const auto p=runtimeRoot()+L"THIRD-PARTY-NOTICES.txt";if(GetFileAttributesW(p.c_str())==INVALID_FILE_ATTRIBUTES||INT_PTR(ShellExecuteW(w,L"open",p.c_str(),nullptr,nullptr,SW_SHOWNORMAL))<=32)say(L"The notices file is not in this Fixmere folder.");break;}}
+   case Notices:{if(!io.real)break;const auto p=runtimeRoot()+L"THIRD-PARTY-NOTICES.txt";if(GetFileAttributesW(p.c_str())==INVALID_FILE_ATTRIBUTES||!ui::openOutside(w,p))say(L"The notices file is not in this Fixmere folder.");break;}}
   return 0;}
  case WM_CLOSE:if(sessionEnding)DestroyWindow(w);else requestClose();return 0;
  case WM_DESTROY:clearSessionReason(w);KillTimer(w,17);ui::cleanup();PostQuitMessage(0);return 0;}
  return DefWindowProcW(w,m,a,b);}
+// F5 presses Refresh in Logs, when it can be pressed.
+bool refreshKey(const MSG& m){
+ if(m.message!=WM_KEYDOWN||m.wParam!=VK_F5||page!=LogPage)return false;
+ if(IsWindowEnabled(job_events::buttons[0]))SendMessageW(window,WM_COMMAND,job_events::Refresh,0);
+ return true;
+}
 Page pageFrom(const wchar_t*line){int n=0;Page p=InvalidPage;if(auto args=CommandLineToArgvW(line,&n)){if(n==1||(n>=2&&wcsncmp(args[1],L"--route-",8)==0))p=LogPage;else if(n==3&&!_wcsicmp(args[1],L"--page")){p=!_wcsicmp(args[2],L"log")?LogPage:!_wcsicmp(args[2],L"preferences")?SettingsPage:!_wcsicmp(args[2],L"about")?AboutPage:InvalidPage;}LocalFree(args);}return p;}
 }
 #ifndef FIXMERE_JOB_TEST
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){const auto page=job::pageFrom(GetCommandLineW());if(page==job::InvalidPage){ui::notify(nullptr,L"Fixmere",L"Unknown or incomplete page.",L"Use --page log, preferences or about.",TD_ERROR_ICON);return ERROR_INVALID_PARAMETER;}job::enableProduction();job_events::enableProduction();job_events::programFilter=tool_links::route(tool_links::Kind::Program);ui::awareness();CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE);INITCOMMONCONTROLSEX c{sizeof(c),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&c);
  WNDCLASSW wc{};wc.hInstance=instance;wc.lpfnWndProc=job::proc;wc.lpszClassName=L"FixmereJob";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hbrBackground=HBRUSH(COLOR_WINDOW+1);wc.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));if(!RegisterClassW(&wc))return 1;
  HWND w=CreateWindowExW(WS_EX_COMPOSITED,wc.lpszClassName,L"Fixmere - Logs",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN|WS_VSCROLL,CW_USEDEFAULT,CW_USEDEFAULT,1000,780,nullptr,nullptr,instance,nullptr);if(!w)return 1;ui::initialSize(w,1000,780);job::setPage(page);ShowWindow(w,show);
- MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}CoUninitialize();return int(m.wParam);}
+ MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){if(job::refreshKey(m))continue;if(!IsDialogMessageW(w,&m)){TranslateMessage(&m);DispatchMessageW(&m);}}CoUninitialize();return int(m.wParam);}
 #endif

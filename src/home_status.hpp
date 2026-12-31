@@ -41,8 +41,9 @@ inline bool filler(const std::wstring& text){std::wstring key;for(auto c:text){i
 // The newest three activity log rows (date to the minute, operation, image, result), from text already read. The same operation,
 // image and result in a row (a tool failing again and again) is one line with its count and the newest time.
 // since: "2026-12-19 14:02"; older rows stay in the log only.
+inline std::wstring plainResult(const std::wstring& r);
 inline std::vector<Recent> recentRows(const std::wstring& csv,const std::wstring& since=L""){std::vector<Recent> out;for(const auto& row:bench_log::rows(csv)){if((row[0].empty()&&row[1].empty())||row[0]<since)continue;
- if(!out.empty()&&out.back().operation==row[1]&&out.back().image==row[2]&&out.back().result==row[6]){++out.back().count;continue;}if(out.size()==3)break;out.push_back({row[0].substr(0,16),row[1],row[2],row[6]});}return out;}
+ if(!out.empty()&&out.back().operation==row[1]&&out.back().image==row[2]&&plainResult(out.back().result)==plainResult(row[6])){++out.back().count;continue;}if(out.size()==3)break;out.push_back({row[0].substr(0,16),row[1],row[2],row[6]});}return out;}
 inline std::wstring readLog(const std::wstring& path){HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);if(h==INVALID_HANDLE_VALUE)return L"";
  LARGE_INTEGER size{};std::string data;if(GetFileSizeEx(h,&size)){const LONGLONG keep=std::min<LONGLONG>(size.QuadPart,1<<20);LARGE_INTEGER from{};from.QuadPart=size.QuadPart-keep; // the tail is enough for the newest rows
   data.resize(size_t(keep));DWORD got=0;if(!SetFilePointerEx(h,from,nullptr,FILE_BEGIN)||!ReadFile(h,data.data(),DWORD(keep),&got,nullptr))data.clear();else data.resize(got);if(from.QuadPart){const auto cut=data.find('\n');data=cut==std::string::npos?"":data.substr(cut+1);}}
@@ -50,9 +51,9 @@ inline std::wstring readLog(const std::wstring& path){HANDLE h=CreateFileW(path.
 // The real collector (production and preview builds). Tests leave the hook empty, so no fixture reads this PC.
 inline int systemDriveHealth(wchar_t drive);
 // Home's crash, restart and storage counts from the last 7 days of events; Fixmere Logs reads the same window and groups the same way.
-inline void countEvents(Figures& f,const std::vector<win_events::Event>& events){f.crashes=f.storage=0;f.restarts=0;int disk=-1;bool oneDisk=true;for(auto& e:events){if(e.level>2)continue;const int g=win_events::classify(e);if(g==win_events::Storage||g==win_events::Hardware){f.storage+=int(e.times);
-  const auto at=e.message.find(L"Harddisk");if(g==win_events::Storage&&at!=std::wstring::npos&&iswdigit(e.message[at+8])){const int n=_wtoi(e.message.c_str()+at+8);if(disk<0)disk=n;else if(disk!=n)oneDisk=false;}else oneDisk=false;}} // \Device\Harddisk2\DR12 names Disk 2; an event naming no disk means the count is not one disk's
-  if(disk>=0&&oneDisk)f.storageDisk=L"Disk "+std::to_wstring(disk);
+inline void countEvents(Figures& f,const std::vector<win_events::Event>& events){f.crashes=f.storage=0;f.restarts=0;std::wstring disk;bool oneDisk=true;for(auto& e:events){const int g=win_events::classify(e);if((e.level<=2&&(g==win_events::Storage||g==win_events::Hardware))||win_events::storageProblem(e)){f.storage+=int(e.times);
+  const auto name=g==win_events::Storage?win_events::storageTarget(e.message).label:L"";if(name.rfind(L"Disk ",0)==0&&(disk.empty()||disk==name))disk=name;else oneDisk=false;}} // \Device\Harddisk2\DR12 names Disk 2; an event naming no disk means the count is not one disk's
+  if(oneDisk)f.storageDisk=disk;
   // Count incidents the way Fixmere Logs does: one blue screen writes several log entries (Kernel-Power 41, BugCheck 1001).
   for(const auto& group:win_events::restartGroups(events))++(win_events::isCrashGroup(events,group)?f.crashes:f.restarts);}
 inline void collect(Figures& f){
@@ -94,7 +95,7 @@ inline Cell cell(int index){
   return {f.totalBytes?gb(f.freeBytes)+L" free":L"-",std::wstring(L"of ")+(f.totalBytes?gb(f.totalBytes):L"?")+L" on "+f.drive+L":"+health,tone,f.health>=0?std::wstring(L"on ")+f.drive+L":"+health:std::wstring()};}
  case 2:if(f.crashes>0||f.restarts>0)return {std::to_wstring(f.crashes+f.restarts),crashLabel(f.crashes,f.restarts),3}; // a crash outranks disk and driver errors
   {const std::wstring where=f.storageDisk.empty()||f.storage<=0?L"":L" on "+f.storageDisk;
-  return {f.storage<0?L"-":std::to_wstring(f.storage),(f.storage==1?L"disk or driver error this week":L"disk and driver errors this week")+where,f.storage>0?2:f.storage==0?1:-1,(f.storage==1?L"disk/driver error":L"disk/driver errors")+where};}
+  return {f.storage<0?L"-":std::to_wstring(f.storage),(f.storage==1?L"disk or driver problem this week":L"disk and driver problems this week")+where,f.storage>0?2:f.storage==0?1:-1,(f.storage==1?L"disk/driver problem":L"disk/driver problems")+where};}
  default:return f.problems==0&&f.warnings>0?Cell{std::to_wstring(f.warnings),f.warnings==1?L"item to check in Fixmere Repair":L"items to check in Fixmere Repair",2}: /* warnings are "worth a look" in Fixmere Repair, not suggested fixes */
   Cell{f.problems<0?L"-":std::to_wstring(f.problems),f.problems==1?L"problem Fixmere Repair can repair":L"problems Fixmere Repair can repair",f.problems>0?3:f.problems==0?1:-1,f.problems==1?L"fixable problem":L"fixable problems"};
  }
@@ -133,7 +134,7 @@ inline int resultTone(std::wstring r){for(auto& c:r)c=wchar_t(towlower(c));if(co
  r.find(L"complete")!=std::wstring::npos||r.find(L"intact")!=std::wstring::npos||r.find(L"exported")!=std::wstring::npos||r.find(L"verified")!=std::wstring::npos||r.find(L"passed")!=std::wstring::npos||r.find(L"freed")!=std::wstring::npos||r.find(L"success")!=std::wstring::npos||r.find(L"done")!=std::wstring::npos||r==L"ok"?1:0;}
 // The chip's tone: an exit code is a success (0), a cancel (1223) or a failure; other results keep resultTone.
 inline int shownTone(const std::wstring& r){if(r.rfind(L"exit code ",0)!=0)return resultTone(r);const int code=_wtoi(r.c_str()+10);return code==0?1:code==1223?2:3;}
-inline std::wstring plainResult(const std::wstring& r){if(r.rfind(L"exit code ",0)!=0)return r;const int code=_wtoi(r.c_str()+10);/* only codes with one meaning for every tool; a tool's own 2 or 5 (CHKDSK, DISM) is not Windows' "file not found" or "access denied" */const wchar_t* what=code==0?L"Finished":code==1?L"Failed":code==1223?L"Cancelled":code==3010?L"Restart needed":nullptr;return what?std::wstring(what)+L" ("+r+L")":r;}
+inline std::wstring plainResult(const std::wstring& r){if(r.rfind(L"failed: ",0)==0)return L"Failed"; /* the failed step (a registry path) is in the activity log */ if(r.rfind(L"exit code ",0)!=0)return r;const int code=_wtoi(r.c_str()+10);/* only codes with one meaning for every tool; a tool's own 2 or 5 (CHKDSK, DISM) is not Windows' "file not found" or "access denied" */const wchar_t* what=code==0?L"Finished":code==1?L"Failed":code==1223?L"Cancelled":code==3010?L"Restart needed":nullptr;return what?std::wstring(what)+L" ("+r+L")":r;}
 // "Recent at this bench": a heading, then one line per row: when, operation, image and the result as a toned chip at the right.
 inline void drawRecent(DRAWITEMSTRUCT* item){
  const RECT r=item->rcItem;const HDC dc=item->hDC;HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&r,back);DeleteObject(back);SetBkMode(dc,TRANSPARENT);

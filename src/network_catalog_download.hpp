@@ -74,13 +74,15 @@ struct Http {
  Http(const Http&)=delete;
  Http& operator=(const Http&)=delete;
 };
+// The whole transfer: at least two minutes, and time for the size at 32 KB/s. A stalled connection ends earlier, at the 8-second receive limit.
+inline std::uint64_t downloadMs(std::uint64_t bytes){return (std::max)(std::uint64_t(120000),bytes/32);}
 inline std::uint64_t fetch(std::string_view url,std::uint64_t maximum,std::string body,
                            std::ostream& out,const Cancel& cancel,bool cabinet,const ByteProgress& progress={}){
  active(cancel);
  check(cabinet?allowedDownload(url):url==dialog,"Catalog URL is outside the allow-list.");
  const auto slash=url.find('/',8);
  const std::wstring host(url.begin()+8,url.begin()+slash),path(url.begin()+slash,url.end());
- const auto expires=GetTickCount64()+(cabinet?120000:20000);
+ const auto began=GetTickCount64();auto expires=began+(cabinet?downloadMs(maximum):20000);
  Http session(WinHttpOpen(L"Fixmere/" FIXMERE_VERSION_TEXT,WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                           WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
  check(WinHttpSetTimeouts(session.handle,8000,8000,8000,8000)!=FALSE,"Could not set Catalog timeouts.");
@@ -108,6 +110,7 @@ inline std::uint64_t fetch(std::string_view url,std::uint64_t maximum,std::strin
   wchar_t* end=nullptr;
   const auto count=wcstoull(header,&end,10);
   check(end!=header&&!*end&&count&&count<=maximum,"Catalog response exceeds its size limit.");
+  if(cabinet)expires=began+downloadMs(count);
  }else check(GetLastError()==ERROR_WINHTTP_HEADER_NOT_FOUND,"Invalid Catalog response length.");
  char buffer[65536];
  std::uint64_t total=0;

@@ -2,6 +2,7 @@
 // What Windows recorded recently, read only: Critical, Error and Warning events from the System and Application
 // logs, grouped by what they usually mean, with a plain-English hint for the events a bench technician meets most.
 #include "knowledge_base.hpp"
+#include "local_time.hpp"
 #include <windows.h>
 #include <winevt.h>
 #include <algorithm>
@@ -14,22 +15,37 @@
 #include <tuple>
 #include <vector>
 #pragma comment(lib,"wevtapi.lib")
+#pragma comment(lib,"user32.lib")
 
 namespace win_events {
 enum Group {Crashes,ProgramCrashes,Storage,Hardware,Updates,Network,Services,Apps,Other,GroupCount};
 // Fixmere Logs has two tabs: Windows itself (System events) and programs (App events).
 inline bool appGroup(int g){return g==ProgramCrashes||g==Apps||g==Other;}
 inline const wchar_t* groupName(int g){static const wchar_t* n[]={L"Windows crashes and unexpected shutdowns",L"Program crashes",L"Disks and storage",L"Hardware and drivers",L"Windows Update",L"Network",L"Services",L"Apps",L"Other"};return n[std::clamp(g,0,GroupCount-1)];}
-struct Event {std::int64_t time=0;int level=0;unsigned id=0;std::wstring log,provider,message;unsigned times=1;std::wstring bugcheckCode,classGuid,installResult,updateName,updateCode,updateGuid,corruptionState,appName,dumpName;std::array<std::uint64_t,4> parameters{};std::wstring storageXml,driveName,driveDetail;}; // time: FILETIME ticks (UTC), the newest when times>1
+struct Event {std::int64_t time=0;int level=0;unsigned id=0;std::wstring log,provider,message;unsigned times=1;std::wstring bugcheckCode,classGuid,installResult,updateName,updateCode,updateGuid,corruptionState,appName,dumpName;std::array<std::uint64_t,4> parameters{};std::wstring storageXml,driveName,driveDetail;std::wstring disk;}; // time: FILETIME ticks (UTC), the newest when times>1; disk: "Disk 2" from the event data, for messages in another language
 
 inline constexpr std::wstring_view unnamedDrive=L" (disk or volume not named)"; // replaced by nameDrive before display
-inline std::wstring lower(std::wstring s){for(auto& c:s)c=wchar_t(std::towlower(c));return s;}
+// towlower only knows A to Z here (no locale is set); Windows does the other letters.
+inline std::wstring lower(std::wstring s){bool more=false;for(auto& c:s){if(c>=L'A'&&c<=L'Z')c=wchar_t(c+32);else more=more||c>127;}if(more)CharLowerBuffW(s.data(),DWORD(s.size()));return s;}
 inline bool has(const std::wstring& s,const wchar_t* part){return lower(s).find(lower(part))!=std::wstring::npos;}
 inline bool is(const std::wstring& s,const wchar_t* name){return _wcsicmp(s.c_str(),name)==0;}
 
+// "Delayed Write Failed" as this Windows says it: the {title} of STATUS_LOST_WRITEBEHIND_DATA in ntdll. Empty when Windows has no such text.
+inline std::wstring& lostWriteTitle(){
+ static std::wstring title=[]{
+  wchar_t text[512]{};const auto ntdll=GetModuleHandleW(L"ntdll.dll");
+  for(DWORD language:{DWORD(GetSystemDefaultUILanguage()),DWORD(0)})
+   if(FormatMessageW(FORMAT_MESSAGE_FROM_HMODULE|FORMAT_MESSAGE_IGNORE_INSERTS,ntdll,0xC0000222,language,text,512,nullptr)){
+    const std::wstring s=text;const auto end=s.find(L'}');
+    if(s[0]==L'{'&&end!=s.npos&&end>1)return s.substr(1,end-1);
+   }
+  return std::wstring();}();
+ return title;
+}
 inline bool delayedWrite(const Event& e){
  return (has(e.provider,L"Ntfs")&&e.id==50)||
-  ((is(e.provider,L"Application Popup")||is(e.provider,L"Microsoft-Windows-Application-Popup"))&&e.id==26&&has(e.message,L"Delayed Write Failed"));
+  ((is(e.provider,L"Application Popup")||is(e.provider,L"Microsoft-Windows-Application-Popup"))&&e.id==26&&
+   (has(e.message,L"Delayed Write Failed")||(!lostWriteTitle().empty()&&has(e.message,lostWriteTitle().c_str()))));
 }
 inline int classify(const Event& e){const auto& p=e.provider;
  if((has(p,L"Kernel-Power")&&e.id==41)||(is(p,L"EventLog")&&e.id==6008)||has(p,L"BugCheck")||has(p,L"WER-SystemErrorReporting"))return Crashes;
@@ -38,7 +54,7 @@ inline int classify(const Event& e){const auto& p=e.provider;
  // "disk", "Ntfs" or "Microsoft-Windows-Ntfs"; names that start with one ("stornvme", "iaStorAC") count too
  for(auto s:{L"disk",L"Ntfs",L"volmgr",L"volsnap",L"partmgr",L"stornvme",L"storahci",L"storport",L"iaStor",L"nvme",L"Chkdsk"})if(lower(p).rfind(lower(s),0)==0||has(p,(std::wstring(L"-")+s).c_str()))return Storage;
  for(auto s:{L"WHEA",L"Kernel-Power",L"Kernel-PnP",L"Display",L"nvlddmkm",L"amdkmdag",L"igfx",L"DriverFrameworks",L"UserPnp",L"DeviceSetupManager",L"USB",L"Kernel-Processor-Power",L"ACPI",L"Thermal"})if(has(p,s))return Hardware;
- for(auto s:{L"WindowsUpdateClient",L"Servicing",L"UpdateOrchestrator",L"WindowsUpdate",L"Store"})if(has(p,s))return Updates;
+ for(auto s:{L"WindowsUpdateClient",L"Servicing",L"UpdateOrchestrator",L"WindowsUpdate",L"Store"})if(has(p,s)&&!has(p,L"Restore"))return Updates;
  for(auto s:{L"Tcpip",L"DNS Client",L"Dhcp",L"NetBT",L"WLAN",L"NDIS",L"NlaSvc",L"Netwtw",L"e1d",L"rt640",L"Network"})if(has(p,s))return Network;
  if(is(p,L"Service Control Manager")||has(p,L"DistributedCOM")||has(p,L"GroupPolicy")||
     has(p,L"Group Policy")||has(p,L"Time-Service"))return Services;
@@ -51,7 +67,11 @@ inline bool blueScreen(const Event& e){return e.id==1001&&(has(e.provider,L"BugC
 inline bool unexpectedShutdown(const Event& e){return (has(e.provider,L"Kernel-Power")&&e.id==41)||(is(e.provider,L"EventLog")&&e.id==6008);}
 inline bool failedUpdate(const Event& e){return has(e.provider,L"WindowsUpdateClient")&&(e.id==20||e.id==25||e.id==31);}
 
+inline bool ntfsCorruption(const Event& e);
+// Ntfs 98 is a health report: "is healthy, no action is needed" as well as damage.
+inline bool healthyVolume(const Event& e){return e.id==98&&has(e.provider,L"Ntfs")&&(e.corruptionState==L"0"||(e.corruptionState.empty()&&has(e.message,L"no action is needed")));} // an unknown state is not called healthy
 inline const knowledge::EventEntry* knowledgeEntry(const Event& e){
+ if(healthyVolume(e))return nullptr;
  return knowledge::event(e.provider,e.id,e.id==26&&delayedWrite(e),e.id==129&&classify(e)==Storage);
 }
 inline Help help(const Event& e){
@@ -106,10 +126,18 @@ inline UpdateFailure updateFailure(const std::wstring& m){
  while(!name.empty()&&(name.back()==L'.'||iswspace(name.back())))name.pop_back();
  return {readableUpdateName(std::move(name)),m.substr(n,colon-n)};
 }
-inline std::wstring updateTitle(const std::wstring& m){
- const auto update=updateFailure(m);
+// The event's own fields fill in what a message in another language does not give.
+inline UpdateFailure updateFailure(const Event& e){
+ auto update=updateFailure(e.message);
+ if(!failedUpdate(e)||e.id!=20)return update; /* 25 and 31 are not about installing */
+ if(update.name.empty()&&usableText(e.updateName)&&e.updateName!=e.updateGuid)update.name=readableUpdateName(e.updateName);
+ if(update.code.empty()&&e.updateCode.find_first_not_of(L"0123456789abcdefABCDEFxX")==std::wstring::npos)update.code=e.updateCode;
+ return update;
+}
+inline std::wstring updateTitle(const Event& e){
+ const auto update=updateFailure(e);
  if(update.name.empty())return {};
- return update.name+(has(update.name,L"update")?L" failed (":L" update failed (")+update.code+L")";
+ return update.name+(has(update.name,L"update")?L" failed":L" update failed")+(update.code.empty()?L"":L" ("+update.code+L")");
 }
 inline std::wstring driverPath(const Event& e){
  if(e.id!=219||!has(e.provider,L"Kernel-PnP"))return {};
@@ -118,19 +146,27 @@ inline std::wstring driverPath(const Event& e){
  const auto end=e.message.find_first_of(L" \r\n\t,.;\"'",start);
  return e.message.substr(start,end==e.message.npos?end:end-start);
 }
-inline std::wstring title(const Event& e){if(!e.message.empty()&&!usableText(e.message))return genericEvent(e);if(auto driver=driverPath(e);!driver.empty())return L"A driver didn't load: "+driver;if(oneCause(e))return L"A program blocked the removal of a device";if(auto u=updateTitle(e.message);!u.empty())return u;const wchar_t* lead=L"Faulting application name: ";const auto n=wcslen(lead);if(e.message.compare(0,n,lead)==0){const auto end=e.message.find(L',',n);if(end!=std::wstring::npos)return e.message.substr(n,end-n)+L" crashed";}
+inline bool programCrash(const Event& e){return e.id==1000&&is(e.provider,L"Application Error");}
+// The program an event is about: Windows' own field first, then the English message.
+inline std::wstring programName(const Event& e){
+ if(!e.appName.empty())return e.appName;
+ const std::wstring lead=L"Faulting application name: ";
+ if(e.message.compare(0,lead.size(),lead)!=0)return {};
+ return e.message.substr(lead.size(),e.message.find(L',',lead.size())-lead.size());
+}
+inline std::wstring title(const Event& e){if(programCrash(e)&&usableText(e.appName))return e.appName+L" crashed";if(!e.message.empty()&&!usableText(e.message))return genericEvent(e);if(auto driver=driverPath(e);!driver.empty())return L"A driver didn't load: "+driver;if(oneCause(e))return L"A program blocked the removal of a device";if(auto u=updateTitle(e);!u.empty())return u;if(e.appName.empty())if(const auto name=programName(e);!name.empty())return name+L" crashed";
  const auto first=e.message.find_first_not_of(L" \t\r\n:;,.-");if(first==std::wstring::npos)return L"";const auto end=e.message.find_first_of(L"\r\n",first);return end==std::wstring::npos?e.message.substr(first):e.message.substr(first,end-first);}
 inline const wchar_t* levelName(int level){return level==1?L"Critical":level==2?L"Error":level==3?L"Warning":L"Information";}
 inline int tone(int level){return level<=2?3:level==3?2:0;} // ui::chip tones: 3 problem, 2 warning
 
 // "Today 14:02", "Yesterday 09:10", "Mon 3 Nov 14:02" (local time); now is passed in so tests can pin it.
-inline std::wstring whenText(std::int64_t ticks,std::int64_t now){auto local=[](std::int64_t t,SYSTEMTIME& s){FILETIME u{DWORD(t),DWORD(std::uint64_t(t)>>32)},l{};return FileTimeToLocalFileTime(&u,&l)&&FileTimeToSystemTime(&l,&s);};
+inline std::wstring whenText(std::int64_t ticks,std::int64_t now){auto local=[](std::int64_t t,SYSTEMTIME& s){return localTime(FILETIME{DWORD(t),DWORD(std::uint64_t(t)>>32)},s);};
  SYSTEMTIME t{},n{},y{};if(!local(ticks,t)||!local(now,n)||!local(now-864000000000ll,y))return L"";wchar_t clock[8]{};swprintf_s(clock,L"%02u:%02u",t.wHour,t.wMinute);
  auto same=[](const SYSTEMTIME& a,const SYSTEMTIME& b){return a.wYear==b.wYear&&a.wMonth==b.wMonth&&a.wDay==b.wDay;};
  if(same(t,n))return std::wstring(L"Today ")+clock;if(same(t,y))return std::wstring(L"Yesterday ")+clock;
  static const wchar_t* day[]={L"Sun",L"Mon",L"Tue",L"Wed",L"Thu",L"Fri",L"Sat"};static const wchar_t* month[]={L"Jan",L"Feb",L"Mar",L"Apr",L"May",L"Jun",L"Jul",L"Aug",L"Sep",L"Oct",L"Nov",L"Dec"};
  wchar_t b[40]{};swprintf_s(b,L"%s %u %s %s",day[t.wDayOfWeek%7],t.wDay,month[(t.wMonth+11)%12],clock);return b;}
-inline std::wstring timeText(std::int64_t ticks){FILETIME utc{DWORD(ticks),DWORD(std::uint64_t(ticks)>>32)},local{};SYSTEMTIME t{};if(!FileTimeToLocalFileTime(&utc,&local)||!FileTimeToSystemTime(&local,&t))return L"";
+inline std::wstring timeText(std::int64_t ticks){SYSTEMTIME t{};if(!localTime(FILETIME{DWORD(ticks),DWORD(std::uint64_t(ticks)>>32)},t))return L"";
  wchar_t b[32]{};swprintf_s(b,L"%04u-%02u-%02u %02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute);return b;}
 
 // Rows keep every original record. Channel and severity are independent parts of the key.
@@ -287,9 +323,16 @@ inline StorageTarget storageTarget(const std::wstring& message){
   if(at==low.npos)continue;
   auto end=at+prefix.size();
   while(end<low.size()&&low[end]>=L'0'&&low[end]<=L'9')++end;
-  if(end>at+prefix.size())return {message.substr(at,end-at),L""};
+  // Harddisk2 and "Disk 2" are the same disk: one name, so one finding.
+  if(end>at+prefix.size())return {prefix==L"harddisk"?L"Disk "+message.substr(at+prefix.size(),end-at-prefix.size()):message.substr(at,end-at),L""};
  }
  return {};
+}
+// The message first; the event data names the disk where the message says it in another language.
+inline StorageTarget storageTarget(const Event& e){
+ auto target=storageTarget(e.message);
+ if(target.label.empty())target.label=e.disk;
+ return target;
 }
 
 struct RowSummary {std::wstring title,items;bool mixed=false;};
@@ -305,7 +348,7 @@ inline RowSummary summarizeRow(const Row& row,const std::vector<Event>& all){
  }
 
  const auto group=classify(e);
- const auto update=updateFailure(e.message);
+ const auto update=updateFailure(e);
  const bool updateGroup=group==Updates&&(failedUpdate(e)||!update.name.empty());
  bool allUpdates=updateGroup,sharedCode=!update.code.empty();
  bool allDelayed=group==Storage,allFiles=group==Storage;
@@ -314,12 +357,12 @@ inline RowSummary summarizeRow(const Row& row,const std::vector<Event>& all){
  for(auto i:row.members){
   const auto& member=all[i];
   if(updateGroup){
-   const auto failure=updateFailure(member.message);
+   const auto failure=updateFailure(member);
    allUpdates=allUpdates&&!failure.name.empty();
    sharedCode=sharedCode&&is(failure.code,update.code.c_str());
    add(names,failure.name);
   }else if(group==Storage){
-   const auto target=storageTarget(member.message);
+   const auto target=storageTarget(member);
    allDelayed=allDelayed&&delayedWrite(member);
    allFiles=allFiles&&!target.file.empty();
    add(volumes,target.label);
@@ -417,6 +460,9 @@ inline bool flushFailed(const Event& e){
  return (has(e.provider,L"Ntfs")&&(e.id==57||e.id==140))||
   (has(e.provider,L"Ntfs")&&has(e.message,L"failed to flush")&&has(e.message,L"transaction log"));
 }
+// Records that a disk check repairs. The finding's tool and its steps use the same test.
+inline bool fileSystemDamage(const Event& e){return has(e.provider,L"Ntfs")&&(e.id==55||e.id==98||e.id==137)&&!healthyVolume(e);}
+inline bool lostWrite(const Event& e){return delayedWrite(e)||flushFailed(e);}
 inline bool ntfsCorruption(const Event& e){
  return has(e.provider,L"Ntfs")&&(e.id==55||(e.id==98&&
   (!e.corruptionState.empty()?e.corruptionState!=L"0":
@@ -453,7 +499,7 @@ inline std::wstring eventLine(const Event& e){
  if(driverInstall(e))return L"Driver installation or update";
  if(is(e.provider,L"Display")&&e.id==4101)return L"Graphics driver stopped responding (4101)";
  if(failedUpdate(e)){
-  auto failure=updateFailure(e.message);
+  auto failure=updateFailure(e);
   if(!e.updateCode.empty())failure.code=e.updateCode;
   if(!usableText(failure.code)||failure.code.find_first_not_of(L"0123456789abcdefABCDEFxX")!=failure.code.npos)return L"Update failed (event "+std::to_wstring(e.id)+L")";
   return L"Update attempt failed ("+(failure.code.empty()?std::wstring(L"code unavailable"):failure.code)+L")";
@@ -497,7 +543,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
   if(label.size()==2&&label.back()==L':')volumeLetters[storageTarget(message.substr(device)).label].insert(label);
  }
  const auto volumeFor=[&](const Event& e){
-  auto label=storageTarget(e.message).label;
+  auto label=storageTarget(e).label;
   if(const auto it=volumeLetters.find(lower(label));it!=volumeLetters.end()&&it->second.size()==1)
    label=*it->second.begin();
   return label;
@@ -602,7 +648,7 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
   auto meaning=L"The "+type+L" driver change at "+timeText(install.time)+L" likely contributed to "+
    entryCount(members.size())+L" from "+timeText(all[members.front()].time)+L" to "+timeText(all[members.back()].time)+L".";
   members.insert(members.begin(),item.first);
-  add(L"New driver, then problems",Action::Recovery,std::move(meaning),
+  add(L"New driver, then problems",Action::None,std::move(meaning),
       L"Review the device in Device Manager. Try the last working driver or a driver from the device maker.",std::move(members));
  }
 
@@ -664,6 +710,11 @@ inline std::vector<Finding> timelineFindings(const std::vector<Event>& all){
  return result;
 }
 
+// A storage event worth a finding: every error, and the warnings for retried reads, removed disks and delayed writes.
+inline bool storageProblem(const Event& e){
+ return classify(e)==Storage&&(!has(e.provider,L"volmgr")||help(e).action!=Action::BlueScreens)&&
+  (e.level<=2||((e.id==153||e.id==157||delayedWrite(e))&&*help(e).meaning));
+}
 inline std::vector<Finding> findings(const std::vector<Event>& all){
  std::map<std::pair<FindingKind,std::wstring>,Finding> found;
  std::vector<bool> crashReports(all.size());
@@ -674,18 +725,17 @@ inline std::vector<Finding> findings(const std::vector<Event>& all){
   if(crashReports[index]){kind=BlueScreen;label=L"Windows recorded blue-screen reports";action=Action::BlueScreens;}
   else if(unexpectedShutdown(e)){kind=Shutdown;label=L"Windows recorded unexpected-shutdown entries";action=Action::BlueScreens;}
   else if(failedUpdate(e)){kind=Update;label=L"Windows Update recorded failures";action=Action::Fix;}
-  else if(is(e.provider,L"Application Error")&&e.id==1000&&e.message.rfind(L"Faulting application name: ",0)==0){
-   kind=Program;key=title(e);label=usableText(e.message)?key+L" repeatedly":L"Repeated application crashes (event 1000)";
-  }else if(classify(e)==Storage&&(!has(e.provider,L"volmgr")||help(e).action!=Action::BlueScreens)&&
-           (e.level<=2||((e.id==153||e.id==157||delayedWrite(e))&&*help(e).meaning))){
+  else if(programCrash(e)&&!programName(e).empty()){
+   kind=Program;key=title(e);label=usableText(e.appName)||usableText(e.message)?key+L" repeatedly":L"Repeated application crashes (event 1000)";
+  }else if(storageProblem(e)){
    kind=has(e.provider,L"Ntfs")||delayedWrite(e)?FileSystem:Disk;
-   key=storageTarget(e.message).label;
+   key=storageTarget(e).label;
    label=kind==FileSystem?L"Windows reported file-system problems":L"Windows reported storage problems";
    label+=key.empty()?std::wstring(unnamedDrive):L" on "+volumeName(key);
-   action=kind==FileSystem?Action::Recovery:Action::DriveHealth;
+   action=fileSystemDamage(e)?Action::Recovery:Action::DriveHealth;
   }else continue;
   auto [at,added]=found.try_emplace({kind,lower(key)},Finding{label,action,0,e.time,e.time,{},{},{},{}});
-  auto& f=at->second;f.members.push_back(index);f.times+=e.times;f.first=(std::min)(f.first,e.time);f.last=(std::max)(f.last,e.time);
+  auto& f=at->second;if(action==Action::Recovery)f.action=action;f.members.push_back(index);f.times+=e.times;f.first=(std::min)(f.first,e.time);f.last=(std::max)(f.last,e.time);
  }
  auto result=timelineFindings(all);
  for(auto& entry:found)if(entry.first.first!=Program||entry.second.times>1)result.push_back(std::move(entry.second));
@@ -755,6 +805,9 @@ inline std::vector<Finding> incidents(const std::vector<Event>& all,std::vector<
    if(timeline)f.lines.push_back(timeText(all[m].time)+L"  "+eventLine(all[m]));
   }
   nameDrive(f,all);
+  // A disk check fits the damage that is left in this finding; lost writes come first, as in the steps.
+  const auto holds=[&](auto test){return std::any_of(f.members.begin(),f.members.end(),[&](auto m){return test(all[m]);});};
+  if(f.action==Action::Recovery&&(holds(lostWrite)||!holds(fileSystemDamage)))f.action=Action::DriveHealth;
   result.push_back(std::move(f));
  }
  return result;
@@ -857,6 +910,14 @@ inline std::wstring logPath(const std::wstring& root,std::wstring channel){
  if(slash!=channel.npos)channel.replace(slash,1,L"%4");
  return root+L"\\System32\\winevt\\Logs\\"+channel+L".evtx";
 }
+// The first value of an event's data, for Windows 10, which gives these values no name.
+inline std::wstring firstValue(const std::wstring& xml){
+ auto at=xml.find(L"<Data");
+ if(at==xml.npos||(at=xml.find(L'>',at))==xml.npos||xml[at-1]==L'/')return {};
+ auto value=xml.substr(at+1,xml.find(L'<',at)-at-1);
+ for(size_t p=0;(p=value.find(L"&amp;",p))!=value.npos;++p)value.replace(p,5,L"&");
+ return value;
+}
 inline std::wstring eventXml(EVT_HANDLE event){
  DWORD bytes=0,count=0;
  EvtRender(nullptr,event,EvtRenderEventXml,0,nullptr,&bytes,&count);
@@ -899,6 +960,8 @@ inline bool read(std::vector<Event>& out,int days=7,size_t cap=1000,DWORD* error
     if(timelineEvidence){
      readTimelineFields(eventData.h,event.h,e);
      if(classify(e)==Storage||oneCause(e)||(e.id==219&&has(e.provider,L"Kernel-PnP")))e.storageXml=eventXml(event.h);
+     if(is(e.provider,L"disk"))e.disk=storageTarget(firstValue(e.storageXml)).label;
+     if(e.appName.empty()&&programCrash(e))e.appName=firstValue(eventXml(event.h));
      if(e.level>3&&!defender&&!(driverInstall(e)||powerContext(e)||delayedWrite(e)||ntfsCorruption(e)||
         (e.id==162&&has(e.provider,L"volmgr"))||knowledgeEntry(e)))continue;
     }

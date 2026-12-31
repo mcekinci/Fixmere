@@ -36,15 +36,15 @@ inline std::wstring format(Kind k,double v){
 // 0 within limits, 2 past warn, 3 past hot.
 inline int level(const Limit& l,double v){if(!l.set())return 0;if(l.low)return v<=l.hot?3:v<=l.warn?2:0;return l.hot>0.0&&v>=l.hot?3:l.warn>0.0&&v>=l.warn?2:0;}
 
-struct Sample {double at=0.0,value=0.0;};
+struct Sample {double at=0.0,value=0.0;bool gap=false;}; // gap: a tick before this one had no reading
 struct Event {std::wstring time,description;};
 struct Series {
  std::wstring group,name;Kind kind=Kind::Temperature;Limit limit;
- double last=0.0,low=0.0,high=0.0,sum=0.0;std::uint64_t count=0;bool fresh=false; // fresh: read in the latest tick
+ double last=0.0,low=0.0,high=0.0,sum=0.0;std::uint64_t count=0;double read=0.0;bool fresh=false; // fresh: read in the latest tick
  std::deque<double> recent; // the last minute, oldest first, for the trend line
  std::vector<Sample> history;
  double stride=1.0,previous=0.0;
- bool seen=false;
+ bool seen=false,missed=false; // missed: a tick without a reading since the last kept sample
  std::uint64_t activations=0;
  std::wstring lastActive;
  double average()const{return count?sum/static_cast<double>(count):0.0;}
@@ -75,7 +75,7 @@ public:
     rows_.insert(rows_.begin()+static_cast<std::ptrdiff_t>(at),s);index_.clear();for(std::size_t i=0;i<rows_.size();++i)index_[key(rows_[i].group,rows_[i].name)]=i;
     it=index_.find(k);
    }
-   auto& s=rows_[it->second];s.limit=r.limit;s.last=r.value;s.fresh=true;s.low=std::min(s.low,r.value);s.high=std::max(s.high,r.value);s.sum+=r.value;++s.count;
+   auto& s=rows_[it->second];if(!s.count)s.low=s.high=r.value;s.limit=r.limit;s.last=r.value;s.read=elapsed_;s.fresh=true;s.low=(std::min)(s.low,r.value);s.high=(std::max)(s.high,r.value);s.sum+=r.value;++s.count;
    s.recent.push_back(r.value);while(s.recent.size()>TrendLength)s.recent.pop_front();
    const bool active=r.value>=0.5,previousActive=s.previous>=0.5;
    const auto addEvent=[&](const std::wstring& label){
@@ -93,16 +93,18 @@ public:
     // Keep the first point and progressively thin older samples. The live point remains available separately.
     if(s.history.empty()||elapsed_-s.history.back().at>=s.stride){
      if(s.history.size()>=2048){
-      for(std::size_t i=1;i<1024;++i)s.history[i]=s.history[2*i];
-      s.history.resize(1024);s.stride*=2.0;
+      for(std::size_t i=1;i<1024;++i){const bool gap=s.history[2*i-1].gap;s.history[i]=s.history[2*i];s.history[i].gap|=gap;}
+      s.missed|=s.history.back().gap;s.history.resize(1024);s.stride*=2.0;
      }
-     s.history.push_back({elapsed_,r.value});
+     s.history.push_back({elapsed_,r.value,s.missed});s.missed=false;
     }
    }
    s.previous=r.value;s.seen=true;
   }
+  for(auto& s:rows_)s.missed|=!s.fresh;
  }
- void reset(){for(auto& s:rows_){s.low=s.high=s.last;s.sum=s.last;s.count=s.fresh?1:0;}}
+ void pause(){for(auto& s:rows_)s.missed=true;} // the time until the next tick was not read
+ void reset(){for(auto& s:rows_){s.low=s.high=s.last;s.sum=s.fresh?s.last:0.0;s.count=s.fresh?1:0;}}
  double elapsed()const{return elapsed_;}
  const std::deque<Event>& events()const{return events_;}
  const std::vector<Series>& rows()const{return rows_;}
@@ -110,7 +112,7 @@ public:
  const Series* find(const std::wstring& group,const std::wstring& name)const{const auto it=index_.find(key(group,name));return it==index_.end()?nullptr:&rows_[it->second];}
  // The hottest fresh temperature in a group whose name starts with prefix (for the headline), or nullptr.
  const Series* hottest(const std::wstring& prefix)const{const Series* best=nullptr;for(const auto& s:rows_)if(s.fresh&&s.kind==Kind::Temperature&&s.group.rfind(prefix,0)==0&&(!best||s.last>best->last))best=&s;return best;}
- int worst()const{int w=0;for(const auto& s:rows_)w=std::max(w,s.level());return w;}
+ int worst()const{int w=0;for(const auto& s:rows_)w=(std::max)(w,s.level());return w;}
 };
 
 // The colour family of a reading: the same family keeps one colour on tiles, rows and the timeline.
@@ -127,6 +129,11 @@ inline Family family(const Series& s){
   case Kind::Percent:return s.name.find(L"Power")!=std::wstring::npos?Family::Power:Family::Load;
   default:return Family::Other;
  }
+}
+// The banner's sentence for a reading past its limit; a yes/no reading has no number to name.
+inline std::wstring alarmText(const Series& s,int level){
+ const auto text=s.group+L": "+s.name;if(s.kind==Kind::Flag)return text;
+ return text+L" at "+format(s.kind,s.last)+(s.limit.low?(level==3?L", below its limit":L", getting low"):level==3?L", over its limit":L", running high");
 }
 // One word beside a reading past its limit, so the state is never shown by colour alone.
 inline const wchar_t* statusWord(const Series& s){
@@ -186,6 +193,12 @@ inline std::vector<SeriesKey> presetSeries(const Board& board,Preset preset,cons
  }
  return result;
 }
+// The graph keeps its lines while a reading is missed or another drive becomes the hottest; it changes only to show more.
+inline bool showsMore(const std::vector<SeriesKey>& picked,const std::vector<SeriesKey>& next){return next.size()>picked.size();}
+// The same number of lines is taken only when a device in the graph has given no reading for 30 seconds: it was unplugged.
+inline bool replaces(const Board& board,const std::vector<SeriesKey>& picked,const std::vector<SeriesKey>& next){
+ return next.size()==picked.size()&&next!=picked&&std::any_of(picked.begin(),picked.end(),[&](const SeriesKey& k){const auto* s=board.find(k.first,k.second);return !s||board.elapsed()-s->read>30.0;});
+}
 // Series of one kind share a scale. Each series gets its scale's place: 0 is labelled on the left, 1 on the right,
 // 2 in its legend chip.
 inline std::vector<int> scaleSlots(const std::vector<Kind>& kinds){
@@ -209,16 +222,16 @@ inline bool corePart(const std::wstring& name,int& core,int& part){
  part=rest==L" load"?0:rest==L" clock"?1:rest==L" temperature"?2:-1;
  return part>=0;
 }
-template<class Pick> std::vector<ViewRow> viewRows(const Board& b,Pick pickGroup,bool temperaturesOnly,const std::set<std::wstring>& openCores,const std::set<std::wstring>& folded={}){
+template<class Pick> std::vector<ViewRow> viewRows(const Board& b,Pick pickGroup,const std::set<std::wstring>& openCores,const std::set<std::wstring>& folded={}){
  std::vector<ViewRow> v;const auto& rows=b.rows();const auto& groups=b.groups();
  for(std::size_t g=0;g<groups.size();++g){
   if(!pickGroup(groups[g]))continue;
   const auto header=v.size();v.push_back({RowType::Header,g});
   std::map<int,ViewRow> cores;
   for(std::size_t i=0;i<rows.size();++i){
-   if(rows[i].group!=groups[g]||(temperaturesOnly&&rows[i].kind!=Kind::Temperature))continue;
+   if(rows[i].group!=groups[g])continue;
    int core=0,part=0;
-   if(!temperaturesOnly&&corePart(rows[i].name,core,part)){
+   if(corePart(rows[i].name,core,part)){
     auto& c=cores[core];c.type=RowType::Core;c.index=g;c.core=core;(part==0?c.load:part==1?c.clock:c.temperature)=i;continue;
    }
    v.push_back({RowType::Sensor,i});

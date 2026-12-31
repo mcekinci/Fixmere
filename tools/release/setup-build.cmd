@@ -17,7 +17,7 @@ set "CL_FLAGS=%FIXMERE_IDENTITY_CL% /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W4 
 rc /nologo %FIXMERE_IDENTITY_RC% /fo "%OUT%icon.res" "%OUT%icon.rc" || exit /b 1
 set "ADMIN=/manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'""
 set "USER=/manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'""
-cl %CL_FLAGS% /DFAST_UNINSTALL /Fo"%OUT%uninstall.obj" /Fe"%OUT%Uninstall Fixmere.exe" src\fast_bootstrap.cpp "%OUT%icon.res" /link /subsystem:windows %ADMIN% /dynamicbase /nxcompat || exit /b 1
+cl %CL_FLAGS% /DFAST_UNINSTALL /Fo"%OUT%uninstall.obj" /Fe"%OUT%Uninstall Fixmere.exe" src\fast_bootstrap.cpp "%OUT%icon.res" /link /dependentloadflag:0x800 /subsystem:windows %ADMIN% /dynamicbase /nxcompat || exit /b 1
 rem Trusted Signing (tools\sign_files.py; skipped with a warning when not configured): the uninstaller before Setup embeds it.
 python tools\sign_files.py "%OUT%Uninstall Fixmere.exe" || exit /b 1
 > "%OUT%setup.rc" echo 1 ICON "%ROOTF%/resources/icons/fixmere.ico"
@@ -25,7 +25,7 @@ python tools\sign_files.py "%OUT%Uninstall Fixmere.exe" || exit /b 1
 >>"%OUT%setup.rc" echo 300 RCDATA "%OUTF%Uninstall Fixmere.exe"
 >>"%OUT%setup.rc" echo #include "%ROOTF%/resources/version.rc2"
 rc /nologo %FIXMERE_IDENTITY_RC% /D FIXMERE_SETUP /fo "%OUT%setup.res" "%OUT%setup.rc" || exit /b 1
-cl %CL_FLAGS% /DFAST_SETUP /Fo"%OUT%setup.obj" /Fe"%OUT%Fixmere-Setup.exe" src\fast_bootstrap.cpp "%OUT%setup.res" %PAY%\payload.res /link /subsystem:windows %ADMIN% /dynamicbase /nxcompat || exit /b 1
+cl %CL_FLAGS% /DFAST_SETUP /Fo"%OUT%setup.obj" /Fe"%OUT%Fixmere-Setup.exe" src\fast_bootstrap.cpp "%OUT%setup.res" %PAY%\payload.res /link /dependentloadflag:0x800 /subsystem:windows %ADMIN% /dynamicbase /nxcompat || exit /b 1
 python tools\sign_files.py "%OUT%Fixmere-Setup.exe" || exit /b 1
 rem test copies: no elevation, so tests never touch Program Files or HKLM
 cl %CL_FLAGS% /DFAST_UNINSTALL /Fo"%OUT%uninstall-test.obj" /Fe"%OUT%uninstall-test.exe" src\fast_bootstrap.cpp "%OUT%icon.res" /link /subsystem:windows %USER% || exit /b 1

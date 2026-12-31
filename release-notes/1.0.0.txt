@@ -1,0 +1,300 @@
+Fixmere 1.0.0
+
+IN SHORT
+- The first full version of Fixmere: the public beta (0.9.x) ends here.
+- Partitions is new in Fixmere Disk: create, resize, format and delete partitions, with a plan you review before anything is written.
+- Fixmere Apps is new: tick the programs you want on a PC and Windows installs them for you through WinGet.
+- Monitor, WDIAG, Sensors and Latency now draw the same clear graphs, with one colour per kind of value.
+- More than 100 errors are corrected, most of them in Repair, Uninstaller, Files, Disk and Latency.
+- Setup and all programs are better protected on a PC that other people use too.
+- Copies in Files bring everything: protected folders, files in use, and what links lead to.
+- Fixmere works better with the keyboard alone, with a screen reader and on Windows in other languages.
+- Cleaner keeps Temp files of the last 24 hours, and a favorite in Files can be removed again.
+
+PARTITIONS (NEW PAGE IN FIXMERE DISK)
+- The new page Partitions shows every disk as a map. It can create, grow, shrink, format, rename and delete partitions, change a drive letter, empty a disk and set it up as GPT or MBR.
+- You first collect the changes in a plan and see how the disk will look. Nothing is written until you press Review and apply. The review names the disk, its size and serial number, and every partition that loses its files.
+- "Fixmere suggests" lists what it finds on the disk, for example free space that is not used, a partition that is not aligned, or a Recovery partition that is almost full.
+- A step that is not possible says why. The Windows you are running, its start partition and the page file are protected.
+- The disk is read when you open the review, and its partitions are checked again just before writing. If the partitions changed in between, nothing is written.
+- Only NTFS partitions can grow or shrink, and a partition grows only into free space directly after it. Partitions are not moved.
+- Tried on virtual disks and on a real USB stick, with GPT and MBR, NTFS, exFAT and FAT32.
+
+APPS (NEW TOOL)
+- Fixmere Apps sets up a PC with the programs you want: tick them, press Copy commands and paste into PowerShell. Microsoft's WinGet then downloads and installs them one after another. Fixmere itself installs nothing.
+- 273 apps in 11 groups with their logos, a search, and quick picks: Fresh PC, Office, Technician, Developer and Gaming. The list comes from the open-source project OpenWin.
+- Apps that are already on the PC say "Installed". This is a hint from the names in Windows, so an app can be missed.
+- Save set keeps your selection in a small text file, for example on a USB stick. Open set ticks the same apps on the next PC. Only apps from Fixmere's own list are accepted from such a file.
+- In a normal PowerShell window Windows asks for permission per app, and that question may only blink in the taskbar. Terminal (Admin) asks once, but a few apps, such as Rufus, refuse to install that way.
+- The commands are always visible before you copy them. They accept each app's licence for you, and the window says so.
+- PixelPerch is in the list too. It is not in WinGet, so its card opens the maker's page.
+- You find it in Home under System maintenance, and in the search.
+- Needs WinGet (Windows 10 version 1809 or later) and internet. It does not work in Fixmere PE.
+
+FILES (NEW TRANSFER SCREENS)
+- New: a copy now brings everything by default. There is nothing to switch on.
+  - Folders and files that belong to another user or to Windows are read with the right Windows gives administrators for backups. Before, they failed with "Access is denied". Their permissions on the original stay as they are.
+  - Files another program has open are copied as they are at that moment, and the list marks them. A file that is completely locked, such as an open Outlook file, is read from a temporary Windows snapshot that disappears after the transfer.
+  - Links and junctions are no longer left out. What they lead to is copied in their place. If it is already part of the copy, the link is made again and leads into the copy, so nothing is copied twice and no endless loop appears.
+- New: when a transfer ends, Files checks that every file it counted arrived with the right name and size. A file that is missing or has the wrong size is listed as an error.
+- Changed: a file that is saved again or appears between the count and the copy is copied too, and the list says so.
+- Changed: a transfer that left something out now says "Finished with exclusions" on its card and in the history, and its log says that it is incomplete. Before, it could look finished. Each item that was left out has its own reason.
+- Changed: when Verify is on and you choose Skip, the list says whether the file that was already there has the same data.
+- Start copy and Start move is a new screen. It shows where the files go, how many there are, how full the destination gets, and what happens with files that already exist. Warnings, such as a drive that is too full or files too large for FAT32, stand in one clear box.
+- The transfer bar shows a live graph of the speed, the speed now and the highest speed.
+- Transfer history has its own button beside Pause and Cancel. Each copy or move shows its result, size, time and average speed. From there you can retry failed files, copy again, open both folders, and view or save the log. You can look at it while a transfer runs.
+- You can add more transfers while one runs, with Copy, Paste, F5 or by dragging. The review window then offers Start now and Add to queue, and suggests the better one: Start now when the transfers use different drives, the queue when they would slow each other down.
+- Up to four transfers run at the same time and eight can wait. The next one in the queue starts by itself, also beside a running one when it uses other drives. A transfer that needs the files of an unfinished one always waits for it.
+- Every transfer has its own tab above the transfer bar: running with its percentage, waiting with its place, finished with its result. Click a tab to see it. Pause and Cancel act on the open tab only. A waiting transfer can be started, removed or moved earlier and later. A finished one opens its target folder.
+- A copy that has nothing to warn about starts with Enter.
+
+GRAPHS (MONITOR, WDIAG, SENSORS AND LATENCY)
+- The four tools now draw the same graph: a small card with the name, the value now, a short note, and a thin line with a soft fill and a dot at the current value. Before, each tool had its own style and its own colours.
+- Each kind of value has one colour in all four: processor, memory, graphics, disk, network, temperature and power. A processor line in Monitor looks the same in WDIAG and Sensors.
+- A value over its limit gets a label with words, for example "Over 85 °C", and its line keeps its colour. Before, the line itself turned amber or red in Sensors, so it could be mistaken for another sensor.
+- Monitor: the Disk and Network cards show the highest value of the last minute. When nothing is happening the line stays at the bottom; before, it disappeared.
+- WDIAG: work done, processor temperature, graphics temperature, hottest drive and processor power each have a card and their own scale while a test runs. Before, two lines with different scales shared one low graph. Processor power was only shown after a Burn-in; now it is live where the PC lets it be read.
+- Sensors: a reading that did not arrive leaves a gap in the line, and so does Pause. Before, the line was drawn straight across, as if there had been readings.
+- Sensors: the session timeline shows each line's current value beside its name when there is room, and two sensors in it never share a colour.
+- Latency: the delay graph has the same style: thin lines on white, one colour for each value, and wake-up delays as a line with a soft fill and a dot at the current value. Before, wake-up delays were bars on a grey box and the other lines had faint colours that were hard to tell apart.
+- Latency: the highest wake-up delay over its limit gets a label, "Over 2 ms" or "Over 4 ms". Before, its bar turned amber or red.
+- In high contrast the lines are drawn in the system colour, without the fill.
+
+LISTS (ALL TOOLS THAT USE THE SHARED LIST)
+- The faint vertical lines below the last row are gone, as in Monitor. The rows themselves did not change.
+
+SECURITY
+- Setup: on another drive than C:, another user of the PC could prepare the install folder and later replace Fixmere's programs. Setup now makes an empty folder anew and refuses a folder with files that do not belong to Administrators. Program Files was never affected.
+- All programs: a file with the name of a Windows DLL beside Fixmere, for example in Downloads or on a USB stick, could be loaded with administrator rights. Fixmere now takes the Windows files it needs at start only from the Windows folder. This needs Windows 10 version 1607 or later.
+- Home, Files, Apps, Cleaner, Network, Logs, Disk, PE Builder and Windows Recovery: web pages, documents and folders could open with administrator rights. They now open as the signed-in user, through Windows' own Explorer.
+
+KEYBOARD AND SCREEN READERS
+- After a job was started with the keyboard, Tab, Enter and F5 often did nothing until a mouse click, because the button in use had been switched off. The keyboard now moves on to the next control that works. This was so in Cleaner, Network, Privacy, Repair, Uninstaller, Logs, Crash Analyzer, Disk and Windows Recovery.
+- A screen reader said nothing when a scan, test, repair or copy ended or failed. The result is now spoken once.
+- The number cards at the top of Uninstaller, Crash Analyzer, Sensors and Latency were empty for a screen reader. They now read, for example, "Installed programs: 84".
+- Logs and Crash Analyzer: F5 reads the events or dumps again.
+- Latency: the findings could only be opened with the mouse. Now Tab reaches them, Up and Down choose, Enter opens and Backspace goes back. In a small window the page also follows the keyboard.
+- Sensors: earlier values in the timeline could only be read with the mouse. Tab to it, then use Left and Right.
+- Files, Uninstaller and Monitor: the lists could only be sorted by clicking a column header. The menu of the list (right click or Shift+F10) now has the same choices.
+- Home: in a dark high contrast theme the selected finding was white text on a nearly white row. It is now readable.
+- Repair: a screen reader now hears which display preset is chosen.
+
+WINDOWS IN OTHER LANGUAGES
+- Repair, System File Repair: on Windows in Russian, Greek and other non-Latin languages, and in Turkish, a finished SFC check was reported as not finished. The result is now read in every language. This was tested with made-up output, not on those Windows versions.
+- Logs: a program that crashed again and again was not reported, and failed updates and disks had no name, when Windows was not in English. The names now come from the event itself.
+- Logs and Disk: search now ignores upper and lower case for all letters, such as "ü" and "Ü".
+
+FIXES (ALL TOOLS)
+- Sensors: after Reset, a sensor that had missed a reading at that moment showed an average that was far too high, for example 105 °C instead of 60 °C. Its lowest and highest value also kept the old reading. All three now start from the next reading.
+- Sensors: opened from WDIAG, it showed only temperatures and told you to turn off a filter, but there was no button for that. It now shows every sensor and starts with the Temperatures graph.
+- Sensors: when one reading was missed, or another drive became the hottest, a line could disappear from the graph or change to the other drive every second. The lines now stay as they are, and a missed reading is a gap.
+- WDIAG: during a test the processor was marked "Over 70 °C", although that is normal under full load. The label now starts at 85 °C for the processor, 83 °C for graphics, 55 °C for a SATA drive and 65 °C for an NVMe drive.
+- Crash Analyzer: in a low window the advice was cut off below the driver table. A low window now shows what to try; make it taller or wider to see the driver table.
+- Crash Analyzer, Latency and Sensors: list rows kept their old height when the window moved to a screen with another scale, so text could be cut off. The rows now follow the screen.
+- Repair: when a Windows service took longer than 30 seconds to stop, the fix gave up, but the service could still stop a moment later and stay off, for example Windows Update. If the fix was going to start that service again, it now does so before it ends.
+- Repair: File Association Fix with "Also clear this account's own setting" turned on said in the details that Undo puts it back. That part cannot be undone, and the details now say so.
+- Apps: the group name "Communications" is no longer cut off.
+- Repair: the filter driver check said "Could not check (Windows error 13)" for the whole PC when a single driver class had an emptied list. Windows stores such a list in a short form that Fixmere took for damage. The check now reads it, and so does Check Disk on Next Start.
+- Repair: Reset TCP/IP and Reset network settings were shown as stopped although they had worked. Windows always refuses to reset one protected setting and then reports an error. The fix now ends as done and says that one setting stayed.
+- Repair: Restore default services and Restore network services set Network Location Awareness to Automatic on Windows 11, where Manual is the default. Manual is now left alone.
+- Repair: a camera or microphone that someone turned off on purpose counted as a problem, so Fix recommended turned it on again. It is now "Worth a look" and is not ticked by itself. A policy that allows all apps is no longer called a block.
+- Repair: a registry text saved without its usual ending lost its last letter and looked wrong, and an empty Debugger entry counted as a hijacked program. Both are now read correctly.
+- Repair: a normal hosts file saved as UTF-8 was reported with one custom entry. It is now recognised as the default.
+- Repair: in a small window the message at the bottom was cut off after its first line, for example when a fix stopped. It now gets the room it needs.
+- Files: a copied or moved folder lost its Hidden, Read-only and System marks, so hidden folders became visible and folders lost their own icon. New folders now get the marks of the original. A folder that already exists at the destination keeps its own.
+- Files, Logs, WDIAG, Home and the job report: a date from the other half of the year could be an hour off, for example a file saved in July and looked at in winter. The clock change of that date is now used, as Explorer does.
+- Files: deleting more than 4,096 selected items at once said that nothing was selected. It now names the limit.
+- Files: when Undo rename failed halfway, it said that nothing was changed, although some items still had temporary names. It now says so and how to recognise them.
+- Files: with 12 favorites, the message said that favorites reset when the app closes. They are saved; the message now says that all 12 are in use.
+- Files: in System overview and the Production report, a laptop with built-in eMMC storage showed no drive. It is now listed as eMMC. This was not tried on a real eMMC laptop.
+- WDIAG: a run where every test passed could still say "Cooling incomplete" when one optional temperature could not be read. Only temperatures that were read count now.
+- WDIAG: the time shown for the processor tests grew with the number of processors, for example 18 minutes on a large PC for a test of about 5 minutes. The time is now the same for every PC, as the test is.
+- WDIAG: in a Thermal check, choosing "A new job" and then Cancel at the next question threw away the Before run. It is now replaced only when the new run starts.
+- WDIAG: a room temperature with a comma, such as 21,5, was refused. It is now accepted.
+- Monitor: Details could name the wrong parent program when the real one had closed and Windows had given its number to a newer program. A parent that Monitor could not open was shown as not running. Both are now shown correctly, the second one as "not confirmed".
+- Latency: one storage or audio delay was called "Recurring" when the disk was only busy with many short, harmless events. Only single long delays count now.
+- Latency: with normal network traffic, lost router replies were linked to "a busy network driver on this PC". Only a driver with a single long delay is named now, so the advice points to the Wi-Fi, cable or router when the PC is fine.
+- Latency: a router or internet address that never answers ping was called "lost" in the graph note, the status line and the report. It now says that it does not answer.
+- Latency: with such a router, the badge "General" was red with "Problem" after every run, although nothing was wrong and the scorecard said "Not measured". It now counts only what was measured, and the gateway ring stays empty.
+- Latency: many internet losses with a working router were blamed on the Wi-Fi or router when the router failed in just one of those seconds. The more frequent cause now leads.
+- PE Builder: a long warning after choosing Windows media could be cut off in a narrow window until you resized it. The window now makes room at once.
+- Logs: System Restore errors were listed under Windows Update. They are now listed under Apps or Other.
+- Logs: one disk could appear as two findings, because Windows writes both "Harddisk2" and "Disk 2". It is one finding now.
+- Sensors: when the processor was held back, the banner read "Held back by power limit at Yes, over its limit". It now names just the state.
+- Sensors and WDIAG: when one of the PawnIO files next to Fixmere was missing, for example removed by an antivirus, they said that PawnIO does not support the processor. They now say that a file is missing.
+- Sensors: in a narrow window the graph labels hid the current value when the name was long. The value now stays and the name is shortened.
+- Apps: saving a set after Copy commands hid the steps for pasting. They now stay on screen.
+- Crash Analyzer: the codes 0x1A8 and 0x1B8 were not explained. They are reports about a black screen, not crashes, and the advice now says so.
+- Uninstaller: when you closed or cancelled a program's uninstaller, Fixmere often still treated the program as removed and offered its folder and registration for cleanup, already ticked. It now checks that the program is really gone. If not, it says so and offers nothing.
+- Uninstaller: a program on a disconnected drive or a network folder was marked "Broken entry". It no longer is.
+- Uninstaller: names such as "Industrial" were marked as a trial version because they contain "trial". Only the whole word counts now.
+- Uninstaller: programs installed from a website with ClickOnce said that the uninstaller is unavailable. They can now be removed. This was not tried with a real ClickOnce program.
+- Uninstaller: removed Store apps stayed in the list after Keep all, publisher names showed "&amp;" instead of "&", and the saved report had the heading of another list. All three are corrected.
+- Uninstaller: leftovers whose registry name has square brackets could not be removed. They now can, with a backup as usual.
+- Disk: Capture next card said that the next card would be selected, but this PC's own disk stayed selected. This PC's disk is now never selected in its place, and the next card is selected when it arrives. Another card in the same reader is also recognised as new.
+- Disk: when you plugged in a card or USB disk, the save folder could move to that same disk, and Capture then asked for another folder. The save folder now follows correctly.
+- Disk: a destination disk that was swapped for another one while the list was read could stay selected. A disk now stays selected only when its identity and size are the same.
+- Disk: a FAT32 stick could be chosen as the save place without a word, and the capture failed at 4 GB. Other drives now come first, and the page warns when only FAT32 is left.
+- Disk: letters such as "ü" in folder and volume names were garbled in error messages. They are now shown correctly.
+- Disk, PE Builder, Files archives, Windows Recovery, Network and Setup: Windows could shut down or restart in the middle of a job. It now shows that a job is running and asks you first.
+- Network: a large driver needing more than two minutes to download always failed. The time now depends on the size.
+- Network: a share chosen with "Find one on the network" was connected for Fixmere only and missing in File Explorer. It is now connected in both, or the window says why not.
+- Network: a drive connected in File Explorer was listed as "saved, disconnected". It now says "connected in File Explorer". After Connect and Disconnect the window also says what happened.
+- Network: two messages named buttons that do not exist. They now name the real ones.
+- Cleaner: after you ticked one more location, the banner still said that there is nothing to clean. It now asks you to choose Scan.
+- Crash Analyzer: with two Windows installations, choosing the other one during a scan changed only the box. The box now waits until the scan is done.
+- Crash Analyzer: Copy dumps failed for the second of two dump files with the same name. The second one now gets its folder's name in front.
+- Sensors: after the PC slept, processor power could show a very high false value, and it stayed as the maximum. That value is now left out.
+- Home: the result of a tool often did not appear when you had looked at Home once while the tool was still open. Home now checks again until the tool is closed, for all tools.
+- Home: the top of Home could show a green "0 disk/driver errors" while Logs listed storage problems in red, for example a disk that kept retrying its reads or that disappeared. Windows records these as warnings, and Home counted only errors. Home and Logs now count the same, and Home says "disk/driver problems".
+- Home: a job open for more than 30 days lost its name, although it still had recent findings. The name now stays with them. An old message about a tool that could not open goes away when a tool starts.
+- Startup: a program in a folder such as "App.Community" was reported as missing, because the name was cut at ".Com". It is now found.
+- Account Recovery: F5 went back to the first Windows found. It now reads the Windows you are looking at again.
+- Registry: "Open another Windows" opened the same Windows again when only one was found, and did not list the user accounts. It now always asks, and lists them.
+- Repair: when the clock of the PC was corrected after a fix, for example after a dead battery, Undo was no longer possible. It now is.
+- Repair: Undo stopped at a service that Windows had already stopped by itself, such as Windows Update, and left older changes in place. It now continues.
+- Repair: when Windows media was slow to read, System File Repair said that it was another version. It now waits up to two minutes and otherwise says that the media was too slow.
+- Monitor: on Windows 10, "Crashed recently" never appeared, because its event log is built differently. Both forms are now read. This was not tried on a real Windows 10 PC.
+- Monitor: an unsigned program that only sends data was marked "Unsigned, listening". Ports that Windows hands out for sending no longer count as listening.
+- Privacy: in a very narrow window the title was cut to "Fixmere" and the text below it was incomplete. The window now stays wide enough for both.
+- Latency: the report said "same than the last run". It now says "same as".
+- Cleaner: User Temp and Windows Temp were emptied completely, also of files made a minute ago that an open installer could still need. Files made or changed in the last 24 hours are now kept, and the list says how many.
+- Files: a favorite could not be removed, so after 12 of them no new folder fitted. The Favorites menu now has "Remove a favorite". Only the entry goes; the folder is not touched.
+- WDIAG and PE Builder: in the smallest window the texts on the cards were cut off. The windows now stay wide enough, and WDIAG shows the test times in a shorter form.
+- Windows Recovery: on a Windows or Windows PE that is not in English, the check of the boot configuration could say it could not be read although it was fine, and Remove dead entries and Safe Mode found nothing to change. Windows translates one name in that list and Fixmere only knew the English one. Checked with a made-up German and French list, not on a real non-English PC.
+- Windows Recovery: when the first sector of the disk had no boot code, the diagnosis counted a problem but its row was empty, and the session report and Copy summary left it out. The row now says what is wrong, and it is in both.
+- Repair, System File Repair: the right Windows ISO was refused on Windows 10 20H2 to 22H2 and on Windows 11 23H2, 25H2 and build 26300, because their ISO carries the build number of the release they are based on. It is now accepted; another edition or release is still refused.
+- Repair: after an Undo the job report and the activity log still said only that the repair was done. They now also say what was put back, or that it failed.
+- Repair: an Undo during a check could leave the old result on screen. Undo now waits for the check.
+- Repair: Windows could restart in the middle of a repair without a word. It now shows that Repair is still changing Windows.
+- Repair, Reset File Attributes: Documents, Pictures and other folders that OneDrive had moved were skipped. Windows is now asked where they are.
+- Repair and Privacy: when an administrator's password was typed for a standard user, or over Remote Desktop, it was not always clear whose settings change. Both now name the two accounts.
+- Uninstaller: when a report could not be saved, it replaced what was on the clipboard and did not say that saving failed. It now says so and asks first.
+- Logs: for a damaged file system it opened Windows Recovery, which cannot check that drive while Windows runs. It now opens "Check Disk on Next Start" in Repair for the Windows drive and gives the command for any other drive. Other buttons now also open the tool that the advice names.
+- Crash Analyzer: the advice named SFC before DISM. It now names "System File Repair" in Repair, which runs both in the right order.
+- Latency: MediaTek Wi-Fi and Realtek 2.5G network drivers were not recognised, so the network advice was missing.
+- WDIAG: with Sensors open, it could not start and did not say why, or it stayed at "Removing temporary PawnIO". It now says which window to close.
+- Sensors: PawnIO stayed on the PC when Windows shut down while Sensors was open. It is now removed the next time Sensors closes, unless you chose to keep it.
+- Windows Recovery: in Fixmere PE, the backup of a Safe Mode or dead-entry change was saved on X:, which is lost at restart. It now asks for a folder on another disk first.
+- Disk: a capture with "Skip unreadable sectors" could not be resumed after an interruption, or the finished image was called an exact copy. Fixmere Disk now remembers the skipped sectors, resumes, and lists them in the report. This was tested with simulated bad sectors.
+- Disk: after a crash during a VHD export, the next export only said that the file could not be created. It now names the unfinished file to delete.
+- Disk: a VHD made with "Export as VHD" could not be opened: Windows and Hyper-V refused it, because the file was stored as a sparse file. It is now an ordinary VHD that grows with its contents, so it also takes much less space. Exports made with an older version have to be made again.
+- Disk: some USB sticks were refused with "Disk sector alignment is unavailable", because they do not answer that question from Windows. Fixmere now asks in a second way.
+- Drive temperatures: the same temperature could be fine in one tool and too high in another. Drive Health, WDIAG and Sensors now use the same limits: SATA drives 55 and 65 °C, NVMe drives 65 and 75 °C.
+- PE Builder: writing a USB stick stopped after the stick was erased, with "Invalid drive specification". It now formats and writes the stick. Tried with a real stick; an image of it started in BIOS mode and in UEFI mode with Secure Boot.
+- Files: a move to another drive read every file twice to check it. It now checks once and holds the checked copy until the original is removed, so a large move is faster and just as safe.
+- Disk: one network folder that did not answer kept the whole image list empty. Images on this PC now appear at once.
+- Disk: the check after a clone of the running Windows read the two disks in turn. It now reads both at the same time.
+- PE Builder: while the large boot.wim was written to a USB stick or checked, the progress stood still and Cancel waited for the whole file. Both now work inside the file.
+- Cleaner: in a folder with very many files nothing moved, and closing waited for the whole folder. The numbers now move with every file, and it stops after the current one.
+- Home: it named a button "Build offline driver pack" that does not exist. It now says "Update pack".
+- Removed: two outdated guides in Apps\Support that said Fixmere cannot restore or clone disks. The Fixmere guide describes both tools. If you update Portable Plain inside Fixmere, the two files stay; you can delete them.
+- The licence notice said that Intel network drivers are included. No drivers are included.
+- Files: a file downloaded with a browser could not be moved to a FAT32 or exFAT stick, because the stick cannot store the "downloaded" mark. The move now works and says that the mark was lost. A file with other extra data stays where it is, and Files says why. Tried on a real USB stick with FAT32 and exFAT.
+- Files: after Delete the message said "moved to the Recycle Bin" even when Windows had deleted the item permanently. The message now covers both cases.
+- Files: copying a few thousand selected files froze the window for seconds first. It now starts quickly, and so does copying a large folder from a network share.
+- Files: extracting an archive with many small files was slow, because every file was forced to the disk on its own. They are now saved together, just before the first file is put in place.
+- Files: copying one very large file showed 0 bytes, no speed and no time left until it was finished. The figures now move during the copy, and the file bar also moves during the check.
+- Files: very large folders open faster, and selecting everything in them is quicker.
+- Files: a long checksum run now shows how many files and how much data it has checked.
+- Files: Windows could restart in the middle of a copy without asking. It now shows that files are still being copied.
+- Files: the update window could open over another open window of Files. It now waits until that is closed.
+- Files: renaming several files at once on a FAT or exFAT stick failed, and the files could be left with temporary names. This works now, also Undo. Tried on a real FAT stick.
+- Files: a permanent delete of more than 200,000 items stopped partway and closed as if everything was deleted. There is no such limit any more.
+- Files: the size of a large folder was wrong, for example ">= 84.0 GB" for a folder with more than 200 GB. Counting stopped after 30 seconds or 200,000 files per folder. It now counts to the end and shows the size growing while it counts. Links to other folders are no longer counted as unreadable, so most folders in a user profile now show an exact size. ">=" is only left for folders that Windows does not let Fixmere read.
+- Files: you can look around while files are copied. Folder sizes used to stay empty until the transfer had finished, and a list that was ready could appear late. Sizes are now counted during a transfer too, with low priority, so the copy keeps its speed.
+- Files: OneDrive folders are folders again. Windows marks them in a way that Fixmere took for a link, so the list said "Link", the tree left them out, the total of a transfer was too low, and Search, ZIP, Compare and checksum lists skipped them. The copies themselves did have the files. Real links, such as My Documents in a user folder, are still left out.
+- Files: folders whose names end in a dot or a space, as some Mac and Linux drives have, are now copied. They used to be reported as failed.
+- Startup: Delete now asks plainly whether to delete the item, with its name and command. It used to ask "Change this startup item?" above a page of technical details.
+- Disk and Repair: the search for image folders and Reset File Attributes no longer pass over OneDrive folders.
+- Files: the Access column is gone. It said "Not checked" for every file. Permissions still shows what you may do with the selected file or folder, and the names have more room.
+- Files: when more than 1,000 files failed, Retry failed could end with "complete" while files were still missing. The result is now amber and says how to copy the rest.
+- Files: after opening a folder, a refresh or a finished transfer the keyboard did nothing until a mouse click. The list keeps the keyboard, the marked items and its place. Going up marks the folder you came from.
+- Files: one link in a folder, as in every Documents folder, made the whole archive fail. Links are now left out and counted in the result.
+- Files: after an update of the portable single file, tabs, favorites and layout were lost. They now move to the new version.
+- Files: Compare folders said "No differences found" while it was still comparing, and after Stop. It now says what is true.
+- Files: search results showed a disk code instead of the drive letter.
+- Files: Delete on a name that ends in a dot or a space could put the file beside it in the Recycle Bin. Fixmere now offers to delete exactly the chosen item permanently, and says why.
+- Files: names with numbers are sorted as in Explorer, so photo 2 comes before photo 10. Renaming several files numbers them in that order.
+- Files: the window for a new name is new. It keeps the file's extension, and the name you typed when it is already in use. Ctrl+Z takes back a rename of several files.
+- Files: renaming about 10,000 files at once no longer freezes the window at every key.
+- All tools: the PC stays awake while Fixmere works. New for Repair, Cleaner, Uninstaller, driver downloads, updates, Latency runs and the Sensors log; transfers, disk images, partitions, WDIAG tests and archives had it already.
+- All tools: on many new laptops (Modern Standby) Windows ignores such a request after a few minutes on battery, so a long copy could still be cut off by sleep. There the screen now stays on during the work while the laptop runs on battery, and unplugging the charger halfway is noticed within 30 seconds in every tool. Closing the lid or choosing Sleep still puts the PC to sleep.
+- Files: Delete permanently showed only "Working in the background" and the drive's internal name, so nobody could tell how far it was. It now counts first and then shows a percentage, the items and size done, the folder it is in and the time left. A short delete shows no window at all. If something could not be deleted, the window lists each item with the reason; before, the reason stood under the name "Unavailable / incomplete".
+- Files: after a permanent delete the status line says how many items and how much data were deleted, and what is still there.
+- Files: a permanent delete could wait a long time before it began when a folder had just finished loading, because it waited for all folder sizes to be counted. No size count starts during a delete any more.
+- Files: after a drop or a paste nothing was shown until every file had been counted, which looked as if Files had stopped. The transfer window now opens at once and shows the number of files and the space needed while it counts. You can already choose what happens to existing files; Start is available when the count is finished, and Cancel stops the count.
+- Files: Rename (F2) now happens in the list itself, as in Windows, instead of in a separate window. Enter or a click elsewhere takes the name, Esc keeps the old one, and the extension of a file is not selected. If the name is already in use, the typed name stays for another try. Renaming several items still opens its own window with the preview.
+- Files: the speed graph of a transfer now runs from left to right with the progress, as in Windows: half done is half way, the part that is done is shaded and a thin line marks the speed now. Before, the line always filled the whole width, so it did not show how far the transfer was.
+- Files: the PC no longer goes to sleep during a long archive, checksum list, compare or delete.
+- Files: a move on the same drive warned about too little space, although it needs none.
+- Files: the Pause button showed two arrows. It now shows the pause sign, and a play sign while it says Resume. Figures and messages in the transfer bar are no longer cut off.
+- Files: System overview closes with Esc, and the address box accepts paths with quotation marks and names such as %USERPROFILE%.
+- Uninstaller: the leftovers had no way to choose all of them. Tick all and Untick all are new, and the question before removal names the items the scan was not sure of.
+- Repair: "Stuck in Safe Mode" did not always work, and Repair could say that no problem was found although Safe Mode was set.
+- Repair: after Undo all, the right side still said that the fix was done.
+- Files: pressing Esc while files went to the Recycle Bin could close Files. The cause is a fault in Windows' own progress window. Files now shows the progress itself, and Esc or Cancel stops it.
+- Files: when Windows deletes a folder permanently and a file inside is locked, Files says how many items are still there.
+- Files: copies of many small files are about 1.5 to 2.8 times as fast on an SSD. From 300 files on, the drive confirms them together at the end instead of one by one. After a power cut during such a copy, copy again with Replace.
+- Files: waiting transfers ask when you add them, and then run without anybody there.
+- Files: a read-only file or folder on a FAT or exFAT stick could not be deleted or moved away.
+- Files: when a drive or network folder disappears, the transfer stops instead of trying every remaining file.
+- Monitor: when a program stopped responding, Monitor could name "Desktop Window Manager" instead of that program. The cause is the stand-in window Windows shows over it, which is now left out.
+- Files and Disk: files dragged from Windows Explorer were ignored, because Windows blocks them for a program with administrator rights. They now arrive. In Files the Start copy screen asks first, as always.
+- Files, a file already exists: the question showed two paths and left you guessing which file was newer. A new window now shows both files side by side with date, size and folder, says which one is newer and by how much, and offers Skip, Newer only, Overwrite all, Keep both and Keep old as .old. One answer counts for the whole transfer.
+- Files, Start copy: Overwrite all (called Replace before) is now in the first row. Keep both moved to More choices. Enter on a choice now starts the copy; before it did nothing.
+- Files on small or strongly scaled screens: with two panes above each other and the Transfers panel open, the upper file list could disappear completely (seen at 200% on a 1920x1080 screen). The panes now stand side by side when there is no room.
+- Files, messages: while the Transfers panel was open and nothing had been copied yet, messages stayed invisible, for example that there is no log yet. They now show in the panel.
+- Files, More menu: every tool has the same name as its window (Transfer history, Search files, Shadow copies, Data streams, Profile backup). Favorites opens under its button. Compare folders shows a dash where the file does not exist. The texts in these windows say in plain words what they do.
+- Files, View log and Failed items: both were a gray text full of codes. They are now one readable list: failed files first, with the reason in plain words ("Another program has this file open. Close it, then retry."), where each file came from and where it should go. Filter by copied, skipped and failed, retry from the window, or open the log file itself.
+- Files, Compress and Decompress: new windows. From and to are shown side by side, format and compression are chosen with one click, and the ending follows the format (.zip or .7z). During the work you see the progress, the amount and the current file. On small or strongly scaled screens everything still fits.
+- Files, Decompress: a wrong or missing password gave a message with error numbers. It now says that the password is missing or wrong, and that nothing was changed.
+- Files, Permissions: a page of codes is now four clear answers: may you read, change, run and delete this file.
+- Files, Help: the copy in three steps, all keyboard shortcuts as cards, and below them what is kept where and what Files does not do. It opens with F1.
+- Home, Recent activity: a long error text covered the name of the fix it belonged to. The row now shows the full name and a short "Failed"; the failed step stays in the activity log. Repeated failures of one fix are a single row with a count.
+- Home, Fixmere Disk: the direct buttons are in the order they are used (Capture, Restore, Clone, Partitions, Verify image), and "Verify" now says what it checks.
+- Registry Viewer: the "Open registry" button was cut off on screens with 200% scaling.
+- Preferences: an empty Report folder now says that no folder is chosen and that tools ask where to save.
+- Windows Recovery: the CHKDSK repair of an offline Windows ended at once with "Invalid parameter" and repaired nothing. The causes were a quotation mark around its switch, and that Fixmere itself kept the drive open. It now runs, and says in plain words what CHKDSK found.
+- Windows Recovery: at 200% on a small screen the buttons covered the explanation and the output of a repair. Both are readable now, and the reason why a repair cannot start is in the banner.
+- Partitions: when several changes were planned, the newest one could be hidden behind "and 1 more", even a Delete. The newest changes are always shown now. The New partition form opens fully in view.
+- Disk: Test speed did not show the speed. Disks are listed by number on every page, and Clone marks the source disk as the source.
+- Account Recovery: it said "Connect the disk" although a Windows without local accounts was chosen.
+- Monitor: a program that had ended could stay in the list as "old reading", and the number of ended programs stayed 0. One process that Windows keeps hidden was enough to cause it.
+- Monitor: after choosing a faster refresh rate the graph of the last minute broke into dots. The questions before End process and End tree no longer show internal numbers.
+- Logs: the message "Volume is healthy. No action is needed." was explained as damage to the file system. The meaning of an event now comes first, before the list of times a drive was connected.
+- Sensors: on a small screen at 200% the Graph button changed a graph that was not shown. The button is hidden there.
+- Uninstaller, Batch remove: when Windows could not make a restore point, the window closed and nothing was removed, with only a cut-off line as a hint. It now asks whether to go on without one. The details of a program are readable at 200%.
+- Repair: Screen resolution pushed the other buttons out of the window at 200%, and it now says when a display offers none of the sizes. A fix opened from another tool is scrolled into view. History opens at the newest run and says "Undone" for a run that was undone.
+- Repair: the question before a fix names the fix and says when it cannot be undone. Audio Services Restart no longer warns about a problem that its own first step solves.
+- Cleaner: after a scan the button read "Clean..." instead of the size. Apps: a search without a result now says so.
+- Startup: More > Open location was always gray. When a field in Add item is wrong, the cursor now goes to that field.
+- Files: the checksum list and the transfer bar could show an internal path that starts with "\\?\Volume". They show the normal path now.
+- Files: the window could open partly under the taskbar. After Undo rename the status line still said "renamed". A transfer canceled before it started now says that nothing was copied.
+- Files, Compare folders: the text about Copy to right and Copy to left was the wrong way round. Messages for paste, profile backup, safely remove, favorites and a missing shared driver pack are in plain words.
+- Files, keyboard: Home, Page Up, Left, and the arrow keys past the last folder could select a whole group of folders or files at once, and Delete then took all of them. The cause was the group heading, which took the focus. Every key now stays on one row.
+- Files, Search: a plain word such as "invoice" found only files with exactly that name. It now finds every name that contains it, and the list says "Nothing found." when there is nothing.
+- Files, Compress: a name that already exists is reported before the work starts, and the window stays open so you can change it. In the question about an existing file, Enter now uses the answer you selected.
+- Cleaner: ticking another location after a scan moved the list, so the next click could tick the wrong one. The list now stays where it is.
+- Repair: Find knows "printer". The review says correctly whether a fix changes this account or the whole PC, and no longer says that System File Repair deletes files. TCP/IP and Winsock resets explain what they do.
+- Setup: a folder that cannot be used no longer ends Setup. The reason is shown and you can choose another folder.
+- Uninstaller: when you close it while a program's own uninstaller is still open, it now says what it is waiting for.
+- Monitor: the CPU, Disk and GPU order now follows the figures on screen. In an opened group every row shows its own process, so it is clear which one is busy. The empty User column is gone, and times are written as dates and seconds.
+- Startup: when a service cannot be changed, the reason is shown. The questions show the item instead of raw data.
+- Windows Recovery: a CHKDSK that found nothing or could not run was counted as a change in the session report. It no longer is, and the end of the output is in view.
+- Registry Viewer: after a crash, the copy of the other Windows' registry stayed loaded in this Windows. It is now removed at the next start.
+- Disk: restoring only some partitions no longer says "Destination ready" when they do not fit. The warning about slow SSDs no longer appears for the small reserved partition. A cancelled capture says that the unfinished image was removed.
+
+KNOWN LIMITS
+- Files: encrypted files (Windows EFS) and files that are only online are not copied. They are in the list with the reason.
+- Files: a move leaves links, protected files and files in use where they are, because a move deletes the originals.
+- Files: a drive with FAT32 or exFAT cannot hold links. What they lead to is still in the copy.
+- Files: snapshots of locked files need an NTFS drive in the PC. They do not work for network folders, or with the 32-bit Files on a 64-bit Windows.
+- Files: a file that a program was using cannot be checked after the copy, because it may already be different again.
+- Partitions: disks with 4096-byte sectors and partitions with BitLocker were not tried.
+- Fixmere is not signed yet, so Windows or an antivirus can warn about it.
+- WDIAG cannot start while Sensors uses PawnIO. Close Sensors first.
+- Disk: Refresh, Add folder and closing the window still wait when a network folder does not answer.
+- Files: extra data streams on a folder itself (rare) are not copied and there is no note about it. Streams on files are.
+- Portable Suite: updating inside an older Fixmere replaces Fixmere.exe only. Copy File Manager.exe from the ZIP yourself. From 1.0.0 on, both are updated.
+- An older Fixmere shows Repair's History of this version as damaged.

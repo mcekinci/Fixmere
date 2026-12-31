@@ -3,6 +3,7 @@
 #define NOMINMAX
 #include "fixmere_uninstaller_live.hpp"
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "bench_log.hpp"
 #include "atomic_text_save.hpp"
 #include "report_privacy.hpp"
@@ -32,7 +33,8 @@ constexpr const wchar_t* Caption = L"Fixmere Uninstaller";
 enum Control {
     Heading = 10, Subtitle, ProgramsTab, HistoryTab, Summary, Banner, SearchLabel, Search,
     Group, System, ListTitle, List, DetailTitle, Details, Remove, Forced, Batch, Restore, Delete, Back,
-    Save, Status, Close, StoreTab, UserApps, Suggest, Unwanted
+    Save, Status, Close, StoreTab, UserApps, Suggest, Unwanted, TickAll,
+    SortName = 60, SortPublisher, SortSize, SortDate // the Sort by menu of the list
 };
 enum class Page { Programs, History, Review };
 enum class Work { Scan, Cleanup, Restore };
@@ -54,6 +56,7 @@ struct WorkResult {
     std::vector<Match> matches;
     std::vector<Program> targets;
     std::wstring message;
+    bool noPoint = false;           // no restore point could be made: nothing ran yet, the technician chooses
     bool keptPoint = false;         // Windows kept a recent restore point: nothing ran yet, the technician chooses
     std::wstring keptPointText;
     std::vector<Removal> waiting;
@@ -66,7 +69,7 @@ struct App {
     std::vector<Program> storeApps;
     HWND summary = nullptr, banner = nullptr, searchLabel = nullptr, search = nullptr, group = nullptr;
     HWND userApps = nullptr, system = nullptr, unwantedView = nullptr, listTitle = nullptr, list = nullptr, detailTitle = nullptr, details = nullptr, remove = nullptr;
-    HWND forced = nullptr, batch = nullptr, suggest = nullptr, restore = nullptr, erase = nullptr, back = nullptr;
+    HWND forced = nullptr, batch = nullptr, suggest = nullptr, restore = nullptr, erase = nullptr, tickAll = nullptr, back = nullptr;
     HWND save = nullptr, status = nullptr, close = nullptr;
     HIMAGELIST checks = nullptr, icons = nullptr;
     bool preview = false, elevated = false, busy = false, updatingList = false;
@@ -214,9 +217,12 @@ size_t countChecked() {
     return 0;
 }
 
-void say(const std::wstring& text) {
+// result: an operation ended or failed, so a screen reader says it.
+void say(const std::wstring& text, bool result = false) {
     app.statusText = text;
     label(app.status, text);
+    if (result) ui::announce(app.status, text.c_str());
+    else ui::named(app.status, text.c_str());
 }
 
 void layout();
@@ -231,6 +237,7 @@ size_t untickedSuggestions() {
 }
 
 bool canTick();
+void describeCards();
 
 void updateActions() {
     const auto* row = selected();
@@ -248,6 +255,9 @@ void updateActions() {
     EnableWindow(app.batch, changing && programs && count != 0); // ticks can come from both tabs
     EnableWindow(app.suggest, programs && canTick() && untickedSuggestions() != 0);
     EnableWindow(app.erase, changing && review && count != 0);
+    const wchar_t* all = !app.matches.empty() && count == app.matches.size() ? L"Untick all" : L"Tick all";
+    if (review && input(app.tickAll) != all) label(app.tickAll, all);
+    EnableWindow(app.tickAll, changing && review && !app.matches.empty());
     EnableWindow(app.restore, changing && history && row);
     EnableWindow(app.back, !app.busy);
     EnableWindow(app.close, !app.busy);
@@ -307,6 +317,7 @@ void updateActions() {
         layout();
         if (row) ListView_EnsureVisible(app.list, selectedRow(), FALSE);
     }
+    describeCards();
     InvalidateRect(app.summary, nullptr, FALSE);
     InvalidateRect(app.banner, nullptr, FALSE);
 }
@@ -387,6 +398,12 @@ void filterInventory() {
         app.verdicts.push_back(std::move(verdict));
         app.programs.push_back(std::move(program));
     }
+}
+
+std::wstring listHeading(const std::wstring& account) {
+    if (app.storeView) return (app.unwantedOnly ? L"Flagged for review: Store apps for " :
+        app.systemApps ? L"Frameworks and system Store apps for " : L"Store apps for ") + account;
+    return app.unwantedOnly ? L"Flagged for review: desktop programs" : app.systemApps ? L"System components and updates" : L"Installed desktop programs";
 }
 
 // Drops ticks of entries that are gone and refreshes the rest; Store ticks wait until the Store list is current.
@@ -516,20 +533,18 @@ LRESULT drawRow(NMLVCUSTOMDRAW& draw) {
     return CDRF_DODEFAULT;
 }
 
-void drawSummary(HDC dc, RECT area) {
-    HBRUSH back = CreateSolidBrush(ui::ground);
-    FillRect(dc, &area, back);
-    DeleteObject(back);
+struct Card {
+    wchar_t glyph;
+    std::wstring value;
+    const wchar_t* label;
+    int tone;
+};
+
+std::vector<Card> summaryCards() {
     const bool programs = app.page == Page::Programs, review = app.page == Page::Review;
     const auto knownSize = fixmere_uninstaller::displaySize(app.totalKB);
-    struct Card {
-        wchar_t glyph;
-        std::wstring value;
-        const wchar_t* label;
-        int tone;
-    };
     const auto checked = countChecked();
-    const Card programCards[] = {
+    if (programs) return {
         {0xE74C, std::to_wstring(app.programs.size()) + (knownSize.empty() ? L"" : L"  \u00B7  " + knownSize),
          app.unwantedOnly ? L"Flagged for review" :
          app.systemApps ? (app.storeView ? L"Frameworks and system apps" : L"System components and updates") :
@@ -537,16 +552,21 @@ void drawSummary(HDC dc, RECT area) {
         {0xE71C, std::to_wstring(app.shown), L"Shown by filter", 0},
         {0xE73A, std::to_wstring(checked), L"Ticked for batch", checked ? 1 : 0}
     };
-    const Card otherCards[] = {
-        {0xE81C, std::to_wstring(app.shown), review ? L"Leftovers found" : L"Cleanup records", 0},
-        {0xE73A, std::to_wstring(checked), L"Ticked for cleanup", checked ? 2 : 0}
-    };
-    const Card* cards = programs ? programCards : otherCards;
-    const int count = programs ? 3 : review ? 2 : 1;
+    std::vector<Card> cards{{0xE81C, std::to_wstring(app.shown), review ? L"Leftovers found" : L"Cleanup records", 0}};
+    if (review) cards.push_back({0xE73A, std::to_wstring(checked), L"Ticked for cleanup", checked ? 2 : 0});
+    return cards;
+}
+
+void drawSummary(HDC dc, RECT area) {
+    HBRUSH back = CreateSolidBrush(ui::ground);
+    FillRect(dc, &area, back);
+    DeleteObject(back);
+    const auto cards = summaryCards();
+    const int count = static_cast<int>(cards.size());
     const int gap = ui::d(8), width = (static_cast<int>(area.right - area.left) - gap * (count - 1)) / count;
     const bool compact = width < ui::d(176);
     for (int i = 0; i < count; ++i) {
-        const auto& card = cards[i];
+        const auto& card = cards[static_cast<size_t>(i)];
         RECT tile{area.left + i * (width + gap), area.top,
                   i == count - 1 ? area.right : area.left + i * (width + gap) + width, area.bottom};
         ui::roundRect(dc, tile, ui::d(8), ui::white, ui::hairline());
@@ -569,9 +589,14 @@ void drawSummary(HDC dc, RECT area) {
     }
 }
 
-void drawBanner(HDC dc, RECT area) {
+struct BannerText {
     int level = 0;
     std::wstring headline, detail;
+};
+
+BannerText bannerText() {
+    BannerText text;
+    auto& [level, headline, detail] = text;
     if (app.busy) {
         headline = app.statusText;
         detail = L"Fixmere Uninstaller will update this view when the operation finishes.";
@@ -600,6 +625,21 @@ void drawBanner(HDC dc, RECT area) {
         headline = L"Select a program, then choose Remove";
         detail = L"Review any leftovers before Fixmere Uninstaller deletes them.";
     }
+    return text;
+}
+
+// The cards and the banner are painted; their window text is what a screen reader reads.
+void describeCards() {
+    std::wstring cards;
+    for (const auto& card : summaryCards()) cards += (cards.empty() ? L"" : L". ") + std::wstring(card.label) + L": " + card.value;
+    const auto text = bannerText();
+    const auto banner = text.headline + L". " + text.detail;
+    if (input(app.summary) != cards) label(app.summary, cards);
+    if (input(app.banner) != banner) label(app.banner, banner);
+}
+
+void drawBanner(HDC dc, RECT area) {
+    const auto [level, headline, detail] = bannerText();
     ui::banner(dc, area, level, headline, ui::ground, ui::d(30));
     drawWords(dc, detail, {area.left + ui::d(50), area.top + ui::d(28),
                         area.right - ui::d(12), area.bottom - ui::d(6)}, ui::captionFont, ui::muted);
@@ -615,11 +655,11 @@ void layout() {
     const bool programs = app.page == Page::Programs;
     const bool review = app.page == Page::Review;
     const bool compact = w < 640;
-    const bool tight = w < 900 && h < 560; // 200% on a small screen: the figures give their rows to the list
+    const bool tight = h < 560; // 200% on a small screen: the figures give their rows to the list and the details
     const int top = tight ? 114 : 174;
     const bool rail = programs && w >= 1030;
     const bool hasDetail = (GetWindowLongW(app.details, GWL_STYLE) & WS_VISIBLE) != 0;
-    const bool wrapFooter = (compact && review) || (programs && w < 900); // the Programs actions need two rows below 900
+    const bool wrapFooter = (review && (compact || w < 900)) || (programs && w < 900); // these actions need two rows below 900
     const int footer = h - (wrapFooter ? 91 : 57), bottom = footer - 10;
     ui::place(ui::brandControl, 16, 11, 28, 28);
     const int titleWidth = ui::labelWidth(app.heading), subtitleX = 52 + titleWidth + 14, subtitleRoom = w - 332 - subtitleX;
@@ -702,6 +742,7 @@ void layout() {
         if (wrapFooter) { x = pad; y += 36; }
     } else if (review) {
         ui::place(app.erase, x, y, 140, 32); x += 148;
+        ui::place(app.tickAll, x, y, 102, 32); x += 110;
         ui::place(app.back, x, y, 102, 32); x += 110;
         if (wrapFooter) { x = pad; y += 36; }
     } else {
@@ -747,7 +788,7 @@ void setPage(Page page) {
     for (HWND control : {app.searchLabel, app.search, app.group, app.userApps, app.system, app.unwantedView, app.remove, app.forced, app.batch, app.suggest}) {
         ShowWindow(control, programs ? SW_SHOWNA : SW_HIDE);
     }
-    for (HWND control : {app.erase, app.back}) ShowWindow(control, review ? SW_SHOWNA : SW_HIDE);
+    for (HWND control : {app.erase, app.tickAll, app.back}) ShowWindow(control, review ? SW_SHOWNA : SW_HIDE);
     ShowWindow(app.restore, page == Page::History ? SW_SHOWNA : SW_HIDE);
     app.updatingList = true;
     app.rows.clear();
@@ -756,10 +797,7 @@ void setPage(Page page) {
     if (programs) {
         columns({L"Program", L"Publisher", L"Version", L"Size", L"Installed", L"Install location"});
         sortArrow();
-        label(app.listTitle, app.storeView ? (app.unwantedOnly ? L"Flagged for review: Store apps for " :
-              app.systemApps ? L"Frameworks and system Store apps for " : L"Store apps for ") + app.storeAccount.name :
-              app.unwantedOnly ? L"Flagged for review: desktop programs" :
-              app.systemApps ? L"System components and updates" : L"Installed desktop programs");
+        label(app.listTitle, listHeading(app.storeAccount.name));
     } else if (review) {
         columns({L"Leftover", L"Type", L"Reason"});
         label(app.listTitle, L"Leftovers found");
@@ -940,6 +978,36 @@ void makeImages() {
     if (oldIcons) ImageList_Destroy(oldIcons);
 }
 
+void sortBy(int column) {
+    if (app.page != Page::Programs || app.busy) return;
+    if (column != Name && column != Publisher && column != Size && column != Date) return;
+    if (app.sort == column) app.ascending = !app.ascending;
+    else { app.sort = static_cast<Column>(column); app.ascending = true; }
+    sortArrow();
+    displayRows();
+}
+
+// Right click, the menu key or Shift+F10 on the list: what a click on a column header does.
+void sortMenu(POINT at) {
+    if (app.page != Page::Programs || app.busy) return;
+    if (at.x == -1 && at.y == -1) { // from the keyboard: at the selected row, or the top of the list
+        RECT row{};
+        const int index = selectedRow();
+        at = {ui::d(40), ui::d(30)};
+        if (index >= 0 && ListView_IsItemVisible(app.list, index) && ListView_GetItemRect(app.list, index, &row, LVIR_LABEL)) at.y = row.bottom;
+        ClientToScreen(app.list, &at);
+    }
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    const std::pair<Column, const wchar_t*> items[] = {{Name, L"Sort by program"}, {Publisher, L"Sort by publisher"}, {Size, L"Sort by size"}, {Date, L"Sort by install date"}};
+    int id = SortName;
+    for (const auto& [column, text] : items)
+        AppendMenuW(menu, MF_STRING | (app.sort == column ? MF_CHECKED : 0u), static_cast<UINT_PTR>(id++), text);
+    const int pick = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, app.window, nullptr);
+    DestroyMenu(menu);
+    if (pick) SendMessageW(app.window, WM_COMMAND, static_cast<WPARAM>(pick), 0);
+}
+
 LRESULT listNotify(NMHDR* notice) {
     switch (notice->code) {
     case NM_CUSTOMDRAW: return drawRow(*reinterpret_cast<NMLVCUSTOMDRAW*>(notice));
@@ -960,16 +1028,9 @@ LRESULT listNotify(NMHDR* notice) {
         }
         return 0;
     }
-    case LVN_COLUMNCLICK: {
-        if (app.page != Page::Programs || app.busy) return 0;
-        const int column = reinterpret_cast<NMLISTVIEW*>(notice)->iSubItem;
-        if (column != Name && column != Publisher && column != Size && column != Date) return 0;
-        if (app.sort == column) app.ascending = !app.ascending;
-        else { app.sort = static_cast<Column>(column); app.ascending = true; }
-        sortArrow();
-        displayRows();
+    case LVN_COLUMNCLICK:
+        sortBy(reinterpret_cast<NMLISTVIEW*>(notice)->iSubItem);
         return 0;
-    }
     case LVN_ITEMCHANGED:
     case LVN_ODSTATECHANGED:
         if (!app.updatingList) updateActions();
@@ -1002,6 +1063,7 @@ std::wstring commandText(const Command& command) {
 void startWork(Work work, const wchar_t* busy, std::function<WorkResult()> action) {
     if (!canChange()) return;
     app.busy = true;
+    stay_awake::set(true);
     app.work = work;
     say(busy);
     updateActions();
@@ -1022,6 +1084,7 @@ void startWork(Work work, const wchar_t* busy, std::function<WorkResult()> actio
         });
     } catch (const std::system_error&) {
         app.busy = false;
+        stay_awake::set(false);
         say(L"Could not start the operation.");
         updateActions();
     }
@@ -1047,8 +1110,8 @@ void scanAfter(std::vector<Removal> removals, std::vector<Program> targets,
             }
             result.lines.push_back(L"Restore point — " + said);
             if (!ready) {
-                result.message = L"No uninstaller was started without the restore point. Turn System Restore on, or untick the restore point.";
-                result.lines.push_back(result.message);
+                result.noPoint = true;
+                result.waiting = std::move(removals);
                 return result;
             }
         }
@@ -1063,6 +1126,11 @@ void scanAfter(std::vector<Removal> removals, std::vector<Program> targets,
             bool completed = false;
             const auto outcome = fixmere_uninstaller_live::runUninstaller(removal.command, completed, std::move(removal.pin));
             result.lines.push_back(removal.program.name + L" — " + outcome);
+            if (completed && !removal.program.store &&
+                fixmere_uninstaller_live::stillInstalled(removal.program, fixmere_uninstaller_live::programs())) {
+                result.lines.push_back(removal.program.name + L" is still installed. Its uninstaller was closed, cancelled or is still open, so nothing of it is offered for cleanup.");
+                completed = false;
+            }
             if (completed) targets.push_back(removal.program);
             restart = restart || fixmere_uninstaller_live::restartPending(outcome);
         }
@@ -1248,11 +1316,27 @@ WorkResult operationResult(const fixmere_uninstaller_journal::Outcome& outcome) 
     return result;
 }
 
+void tickAllLeftovers() {
+    if (!canTick() || app.page != Page::Review) return;
+    const bool tick = countChecked() != app.matches.size();
+    for (auto& match : app.matches) match.checked = tick;
+    InvalidateRect(app.list, nullptr, FALSE);
+    for (size_t i = 0; i < app.rows.size(); ++i) NotifyWinEvent(EVENT_OBJECT_STATECHANGE, app.list, OBJID_CLIENT, static_cast<LONG>(i + 1));
+    updateActions();
+}
+
 void removeChecked() {
     if (!canChange() || app.page != Page::Review || countChecked() == 0) return;
-    const auto content = std::to_wstring(countChecked()) +
+    auto content = std::to_wstring(countChecked()) +
         L" checked item(s) will be removed. Registry backups go to cleanup history. Files go to the Recycle Bin where possible.";
-    if (!confirm(L"Remove checked leftovers?", content, {}, L"Remove leftovers")) return;
+    std::wstring unsure;
+    size_t extra = 0;
+    for (const auto& match : app.matches) {
+        if (match.checked && !match.suggested && ++extra <= 40) unsure += (unsure.empty() ? L"" : L"\n") + itemName(match) + L" — " + match.reason;
+    }
+    if (extra > 40) unsure += L"\nand " + std::to_wstring(extra - 40) + L" more";
+    if (extra) content += L"\n\n" + std::to_wstring(extra) + L" of them were not ticked by the scan, because they may belong to something else. Open the details to check them.";
+    if (!confirm(L"Remove checked leftovers?", content, unsure, L"Remove leftovers")) return;
     const auto matches = app.matches;
     const auto targets = app.reviewTargets;
     startWork(Work::Cleanup, L"Removing checked leftovers…", [matches, targets] {
@@ -1271,6 +1355,7 @@ void keepLeftovers() {
     }
     app.matches.clear();
     app.reviewTargets.clear();
+    filterInventory(); // the removed programs leave the list
     setPage(Page::Programs);
     say(L"Kept all items from the leftover review.");
 }
@@ -1284,6 +1369,20 @@ void restoreOne() {
     startWork(Work::Restore, L"Restoring backed-up entries…", [record] {
         return operationResult(fixmere_uninstaller_journal::restore(record));
     });
+}
+
+// System Restore is often off. That must not look as if nothing happened.
+void goWithoutPoint(WorkResult result) {
+    if (ui::ask(app.window, Caption, L"Uninstall without a restore point?",
+                L"Windows could not make a restore point, usually because System Restore is off. Nothing has been removed yet.\n\nFixmere still keeps its own backup of the leftovers it cleans.",
+                L"", {IDOK, L"Uninstall without it"}, L"Cancel") != IDOK) {
+        say(L"Cancelled. No uninstaller was started.");
+        updateActions();
+        return;
+    }
+    auto notes = std::move(result.lines);
+    notes.push_back(L"The technician chose to continue without a restore point.");
+    scanAfter(std::move(result.waiting), {}, std::move(notes), false);
 }
 
 // Windows makes one restore point a day, so it may keep an older one. Show which, and let the technician decide.
@@ -1305,8 +1404,10 @@ void finishWork() {
     if (!app.ready.exchange(false)) return;
     app.worker.join();
     app.busy = false;
+    stay_awake::set(false);
     auto result = std::move(app.result);
     if (result.keptPoint) { useKeptPoint(std::move(result)); return; }
+    if (result.noPoint) { goWithoutPoint(std::move(result)); return; }
     if (app.work == Work::Scan || app.work == Work::Restore) app.reportLines.clear();
     app.reportLines.insert(app.reportLines.end(), result.lines.begin(), result.lines.end());
     if (app.work == Work::Scan || app.work == Work::Cleanup) refreshPrograms();
@@ -1315,10 +1416,11 @@ void finishWork() {
         setPage(Page::History);
     } else {
         app.matches = std::move(result.matches);
+        for (auto& match : app.matches) match.suggested = match.checked;
         app.reviewTargets = std::move(result.targets);
         setPage(app.matches.empty() ? Page::Programs : Page::Review);
     }
-    say(result.message);
+    say(result.message, true);
     updateActions();
     const wchar_t* operation = app.work == Work::Restore ? L"Restore" : app.work == Work::Cleanup ? L"Cleanup" : L"Uninstall / scan";
     const auto folder=bench_log::lastFolder();
@@ -1347,7 +1449,7 @@ bool copyReport(const std::wstring& text) {
 void saveReport() {
     auto lines = app.reportLines;
     if (lines.empty()) {
-        lines.push_back(app.storeView ? L"Store apps of this account" : L"Installed desktop programs");
+        lines.push_back(listHeading(L"this account"));
         for (const auto& program : app.programs) {
             auto line = program.name;
             for (int column : {Publisher, Version, Size, Date, Location}) {
@@ -1361,18 +1463,20 @@ void saveReport() {
         lines.push_back(L"Pending review — " + itemName(match) + L" — " + match.reason);
     }
     const auto text = fixmere_uninstaller::report(lines);
-    const auto folder = bench_log::lastFolder();
-    if (!app.preview && !folder.empty() && bench_log::plainFolder(folder)) {
+    const auto folder = app.preview ? std::wstring{} : bench_log::lastFolder();
+    if (!folder.empty() && bench_log::plainFolder(folder)) {
         auto stamp = bench_log::now();
         for (auto& c : stamp) if (c == L':' || c == L' ') c = L'-';
         const auto path = folder + (folder.back() == L'\\' ? L"" : L"\\") + L"Fixmere Uninstaller-report-" + stamp + L".txt";
         if (atomic_text_save::save(path, L"\xFEFF" + report_privacy::forDestination(path, text), atomic_text_save::Mode::CreateOnly)) {
             bench_log::append(folder, {bench_log::now(), L"Fixmere Uninstaller", L"Report", report_privacy::forDestination(path, path), L"", L"", L"Saved"});
-            say(L"Report saved to " + path);
+            say(L"Report saved to " + path, true);
             return;
         }
     }
-    say(copyReport(report_privacy::redact(text)) ? L"Report copied to the clipboard." : L"Could not save or copy the report.");
+    const bool copied = ui::offerCopy(app.window, Caption, folder.empty()) && copyReport(report_privacy::redact(text));
+    say(std::wstring(folder.empty() ? L"No report folder is set" : L"The report could not be saved in the report folder") +
+        (copied ? L"; the report was copied to the clipboard." : L"."), true);
 }
 
 HWND makeControl(const wchar_t* name, const wchar_t* text, DWORD style, int id) {
@@ -1433,6 +1537,7 @@ void createWindow(HWND window) {
     app.restore = ui::button(window, L"Restore…", Restore, true);
     app.erase = ui::button(window, L"Remove checked…", Delete, true);
     SetPropW(app.erase, L"FixmereDanger", reinterpret_cast<HANDLE>(1));
+    app.tickAll = ui::button(window, L"Tick all", TickAll);
     app.back = ui::button(window, L"Keep all", Back);
     app.save = ui::button(window, L"Save report", Save);
     app.status = ui::text(window, L"", Status, ui::captionFont, SS_CENTERIMAGE | SS_ENDELLIPSIS);
@@ -1484,8 +1589,13 @@ void clicked(int id) {
     case Suggest: tickSuggested(); return;
     case Restore: restoreOne(); return;
     case Delete: removeChecked(); return;
+    case TickAll: tickAllLeftovers(); return;
     case Back: keepLeftovers(); return;
     case Save: saveReport(); return;
+    case SortName: sortBy(Name); return;
+    case SortPublisher: sortBy(Publisher); return;
+    case SortSize: sortBy(Size); return;
+    case SortDate: sortBy(Date); return;
     case Close: SendMessageW(app.window, WM_CLOSE, 0, 0); return;
     }
 }
@@ -1546,6 +1656,10 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         else if (LOWORD(wparam) == SearchLabel && HIWORD(wparam) == STN_CLICKED) SetFocus(app.search);
         else if (HIWORD(wparam) == BN_CLICKED) clicked(LOWORD(wparam));
         return 0;
+    case WM_CONTEXTMENU:
+        if (reinterpret_cast<HWND>(wparam) != app.list) break;
+        sortMenu({static_cast<short>(LOWORD(lparam)), static_cast<short>(HIWORD(lparam))});
+        return 0;
     case FactsReady: {
         std::unique_ptr<fixmere_uninstaller::Facts> found(reinterpret_cast<fixmere_uninstaller::Facts*>(lparam));
         app.facts = std::move(*found);
@@ -1578,7 +1692,11 @@ LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
         finishWork();
         return 0;
     case WM_CLOSE:
-        if (app.busy) return 0;
+        if (app.busy) {
+            MessageBeep(MB_ICONWARNING);
+            say(L"Still working. Finish or close the program's own uninstaller first, then close this window.", true);
+            return 0;
+        }
         if (app.page == Page::Review) keepLeftovers();
         break;
     case WM_DESTROY:

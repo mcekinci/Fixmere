@@ -15,7 +15,7 @@ namespace {
 enum {BannerId=4,ApplyId=101,AllOffId=102,UndoId=103,SwitchId=200,DetailId=300,StatusId=500,GroupIconId=600};
 struct App {HWND window=nullptr,page=nullptr,heading=nullptr,subtitle=nullptr,banner=nullptr,apply=nullptr,allOff=nullptr,undo=nullptr;
  std::vector<HWND> toggles,details,groups,status,groupIcons;std::vector<bool> retry,shown; // shown: what Windows has now (true: the item is shown)
- int bannerLevel=0,scroll=0,content=0,view=0;std::wstring bannerText;home::Wheel wheel;} app;
+ int bannerLevel=0,scroll=0,content=0,view=0;std::wstring bannerText,other; /* other: set when the signed-in account is another one */home::Wheel wheel;} app;
 std::vector<std::wstring> groupNames(){std::vector<std::wstring> g;for(auto& s:fixmere_privacy::switches())if(g.empty()||g.back()!=s.group)g.push_back(s.group);return g;}
 bool wanted(size_t i){return SendMessageW(app.toggles[i],BM_GETCHECK,0,0)==BST_CHECKED;}
 bool pending(size_t i){return app.retry[i]||wanted(i)!=app.shown[i];}
@@ -29,7 +29,8 @@ void refreshState(bool keepPending=false){
   app.shown[i]=current;
  }
 }
-void sync(){const size_t n=changes();size_t off=0;for(bool s:app.shown)off+=!s;
+std::wstring bannerLine(){return app.other.empty()?app.bannerText:app.bannerLevel==3?app.bannerText+L" "+app.other:app.other+L" "+app.bannerText;}
+void sync(bool finished=false){const size_t n=changes();size_t off=0;for(bool s:app.shown)off+=!s;
  for(size_t i=0;i<app.toggles.size();++i){
   const bool current=app.shown[i], proposed=wanted(i);
   const wchar_t* text=current==proposed?(app.retry[i]?L"Retry Apply":current?L"On":L"Off"):(proposed?L"Off → On after Apply":L"On → Off after Apply");
@@ -42,7 +43,8 @@ void sync(){const size_t n=changes();size_t off=0;for(bool s:app.shown)off+=!s;
  if(undo!=fixmere_privacy::UndoRecord::Legacy&&app.bannerText==fixmere_privacy::LegacyUndo)app.bannerText.clear();
  if(app.bannerText.empty()||(n&&app.bannerLevel!=3)){app.bannerLevel=off==app.shown.size()?1:0;app.bannerText=n?std::to_wstring(n)+(n==1?L" pending change. ":L" pending changes. ")+L"Apply to save.":off==app.shown.size()?L"Windows shows none of these ads and suggestions for this account.":L"Turn a switch off, then Apply. Nothing changes until you do.";}
  if(undo==fixmere_privacy::UndoRecord::Legacy&&app.bannerLevel!=3)app.bannerText=fixmere_privacy::LegacyUndo;
- SetWindowTextW(app.banner,(std::to_wstring(off)+L" of "+std::to_wstring(app.shown.size())+L" currently off. "+app.bannerText).c_str()); // for screen readers: the card is drawn
+ const auto said=std::to_wstring(off)+L" of "+std::to_wstring(app.shown.size())+L" currently off. "+bannerLine();SetWindowTextW(app.banner,said.c_str());
+ if(finished)ui::announce(app.banner,bannerLine().c_str());else ui::named(app.banner,said.c_str()); // for screen readers: the card is drawn
  InvalidateRect(app.banner,nullptr,FALSE);}
 // One icon per group (Segoe Fluent/MDL2): where the ads appear.
 wchar_t groupGlyph(const std::wstring& g){return g.find(L"Start")==0?wchar_t(0xE721):g.find(L"Lock")==0?wchar_t(0xE72E):g.find(L"File")==0?wchar_t(0xE8B7):wchar_t(0xE789);}
@@ -56,7 +58,7 @@ void drawSummary(HDC dc,RECT r){HBRUSH g=CreateSolidBrush(ui::highContrast?GetSy
  auto write=[&](const std::wstring& s,RECT at,HFONT f,COLORREF c,UINT more){auto old=SelectObject(dc,f);SetTextColor(dc,c);DrawTextW(dc,s.c_str(),-1,&at,DT_LEFT|DT_NOPREFIX|more);SelectObject(dc,old);};
  const int x=box.right+ui::d(20);
  write(std::to_wstring(off)+L" of "+std::to_wstring(all)+L" currently off",RECT{x,r.top+ui::d(18),r.right-ui::d(16),r.top+ui::d(48)},ui::title,ui::ink,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
- write(app.bannerText,RECT{x,r.top+ui::d(50),r.right-ui::d(16),r.bottom-ui::d(10)},ui::body,app.bannerLevel==3?ui::tokenColor(RGB(184,38,38),COLOR_WINDOWTEXT):ui::muted,DT_WORDBREAK|DT_END_ELLIPSIS);}
+ write(bannerLine(),RECT{x,r.top+ui::d(50),r.right-ui::d(16),r.bottom-ui::d(10)},ui::body,app.bannerLevel==3?ui::tokenColor(RGB(184,38,38),COLOR_WINDOWTEXT):app.other.empty()?ui::muted:ui::ink,DT_WORDBREAK|DT_END_ELLIPSIS);}
 // The heading and the action buttons stay in place; the page under them scrolls.
 void layout(){RECT r{};GetClientRect(app.window,&r);constexpr int top=80;const int wide=MulDiv(r.right,96,int(ui::dpi));app.view=std::max(1,MulDiv(r.bottom,96,int(ui::dpi))-top);
  int x=wide-24;for(HWND b:{app.apply,app.allOff,app.undo}){const int bw=ui::fitButton(b);x-=bw;ui::place(b,x,14,bw,34);x-=8;}
@@ -97,10 +99,10 @@ void applyChanges(){std::vector<std::pair<size_t,bool>> list;std::wstring what;
  if(ui::ask(app.window,L"Fixmere Privacy",(L"Apply "+std::to_wstring(list.size())+(list.size()==1?L" change?":L" changes?")).c_str(),what.c_str(),L"",{ApplyId,L"Apply"},L"Cancel")!=ApplyId)return;
  std::wstring why;const bool ok=fixmere_privacy::apply(list,why);refreshState(true);
  for(const auto& [i,off]:list)app.retry[i]=!ok&&!fixmere_privacy::matches(fixmere_privacy::switches()[i],off);
- app.bannerLevel=ok?1:3;app.bannerText=ok?std::to_wstring(list.size())+(list.size()==1?L" change applied.":L" changes applied.")+L" Start and File Explorer update after you sign out, or when Explorer restarts.":L"Not every change was written: "+why;sync();}
+ app.bannerLevel=ok?1:3;app.bannerText=ok?std::to_wstring(list.size())+(list.size()==1?L" change applied.":L" changes applied.")+L" Start and File Explorer update after you sign out, or when Explorer restarts.":L"Not every change was written: "+why;sync(true);}
 void undoLast(){
  if(ui::ask(app.window,L"Fixmere Privacy",L"Undo the last Apply?",L"Values that still match the last Apply go back to what they were before.",L"",{UndoId,L"Undo"},L"Cancel")!=UndoId)return;
- std::wstring why;const bool ok=fixmere_privacy::undo(why);refreshState(true);app.bannerLevel=ok?1:3;app.bannerText=ok?L"The last Apply was undone.":L"Undo did not finish: "+why;sync();}
+ std::wstring why;const bool ok=fixmere_privacy::undo(why);refreshState(true);app.bannerLevel=ok?1:3;app.bannerText=ok?L"The last Apply was undone.":L"Undo did not finish: "+why;sync(true);}
 LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
  switch(m){
  case WM_CREATE:{app.window=w;SetPropW(w,L"FixmereCanvas",(HANDLE)1);ui::init(w);ui::surface(w);
@@ -114,9 +116,9 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
    HWND t=CreateWindowW(L"BUTTON",s.label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,app.page,(HMENU)(INT_PTR)(SwitchId+i),nullptr,nullptr);SendMessageW(t,WM_SETFONT,(WPARAM)ui::body,FALSE);ui::toggle(t);SetWindowSubclass(t,revealFocus,6,i);app.toggles.push_back(t);
    HWND d=ui::canvasText(app.page,s.detail,int(DetailId+i),ui::captionFont);ui::secondary(d);app.details.push_back(d);
    app.status.push_back(CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,app.page,(HMENU)(INT_PTR)(StatusId+i),nullptr,nullptr));}
-  refreshState();sync();layout();return 0;}
+  app.other=fixmere_privacy::otherAccount();refreshState();sync();layout();return 0;}
  case WM_SIZE:if(app.page&&app.toggles.size()==fixmere_privacy::switches().size())layout();return 0;
- case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(b)->ptMinTrackSize={ui::d(640),ui::d(420)};return 0;
+ case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(b)->ptMinTrackSize={ui::d(720),ui::d(420)}; /* narrower cuts the title beside the buttons */return 0;
  case WM_DPICHANGED:ui::changeDpi(w,a,b);layout();return 0;
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);ui::surface(app.page);layout();return 0;
  case WM_MOUSEWHEEL:{UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);scrollTo(app.scroll-app.wheel.distance(GET_WHEEL_DELTA_WPARAM(a),lines,app.view));return 0;}

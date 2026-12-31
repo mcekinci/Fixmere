@@ -20,6 +20,9 @@ Smart clean(BYTE celsius=41){Smart s;s.attr(1,1,100,100,0).thr(1,6).attr(5,1,100
 // Device Statistics log 04h, 8 pages; page 07h qword 8 is the Percentage Used Endurance Indicator.
 std::array<BYTE,4096> statistics(BYTE used,bool valid){std::array<BYTE,4096> l{};BYTE*p=l.data()+7*512;p[2]=7;p[8]=used;p[15]=valid?0xC0:0x80;return l;}
 void nvmeTests(){
+ for(const auto& [celsius,nvme,want]:{std::tuple{54,false,0},{57,false,1},{66,false,2},{62,true,0},{65,true,1},{76,true,2}})
+  check(heatLevel(celsius,nvme)==want&&(fixmere_sensors::level(nvme?fixmere_sensors::NvmeTemperature:fixmere_sensors::AtaTemperature,celsius)>0)==(want>0),"Drive Health and Sensors judge a drive temperature the same");
+ check(judgeNvme(health(0,62+273,100,10,3,1,0).data()).level==0&&judgeNvme(health(0,66+273,100,10,3,1,0).data()).level==1,"NVMe is Watch from 65 C");
  auto l=health(0,314,100,10,3,12345,0);auto v=judgeNvme(l.data());
  check(v.level==0&&v.celsius==41&&v.used==3&&v.hours==12345&&v.spare==100&&v.spareThreshold==10&&v.critical==0&&v.mediaErrors==0,"healthy NVMe: every field read from its offset");
  check(v.text==L"Health: Good (3% used)"&&v.reason==L"The drive reports no problems.","healthy NVMe wording");
@@ -53,7 +56,7 @@ void ataTests(){
  check(driveBlock(partial).find(L"12,345")!=std::wstring::npos&&drive_health_ui::cardHeight(680,partial)>drive_health_ui::cardHeight(680,Drive{}),"the report and card retain available figures");
  s.a[2+12+5]=8;check(judgeAta(-1,s.a).level==1,"observed reallocation still yields Watch without a SMART status");
  s.a[2+4*12+5]=1;check(judgeAta(-1,s.a).level==2,"observed pending sectors still yield Replace without a SMART status");
- s=clean(58);check(judgeAta(1,s.a,s.t).level==0,"58 C is Good");s=clean(61);v=judgeAta(1,s.a,s.t);check(v.level==1&&v.reason==L"Running hot: 61 °C."&&ascii(v.reason)==L"Running hot: 61 C.","61 C is Watch; the card says °C, the report C");
+ s=clean(54);check(judgeAta(1,s.a,s.t).level==0,"54 C is Good");s=clean(55);check(judgeAta(1,s.a,s.t).level==1,"55 C is Watch");s=clean(61);v=judgeAta(1,s.a,s.t);check(v.level==1&&v.reason==L"Running hot: 61 °C."&&ascii(v.reason)==L"Running hot: 61 C.","61 C is Watch; the card says °C, the report C");
  check(std::wstring(noAnswerFor(L"SD"))==noCardHealth&&std::wstring(noAnswerFor(L"MMC"))==noCardHealth&&std::wstring(noAnswerFor(L"USB"))==noAnswer,"SD and MMC cards get their own reason");
  s=clean();s.attr(190,0,60,50,45);v=judgeAta(1,s.a,s.t);check(v.celsius==41,"attribute 194 wins over 190");
  Smart only;only.attr(190,0,60,50,45);check(judgeAta(1,only.a,only.t).celsius==45,"attribute 190 when 194 is absent");

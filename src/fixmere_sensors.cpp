@@ -8,6 +8,8 @@
 #define NOMINMAX
 #include "fixmere_sensors_sources.hpp"
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
+#include "graph_line.hpp"
 #include "ui_choice.hpp"
 #include "grouped_list.hpp"
 #include "portable_settings.hpp"
@@ -39,7 +41,7 @@ struct App {
 #ifdef FIXMERE_SENSORS_PREVIEW
  bool storagePreview=false,csvPreview=false,threeSeries=false,pinHover=false;
 #endif
- std::array<HWND,6> devices{};int device=0,timelineX=-1;bool temperaturesOnly=false;
+ std::array<HWND,6> devices{};int device=0,timelineX=-1;
  std::vector<unsigned char> coreClasses; // per physical core, for the P and E labels
  HWND window=nullptr,heading=nullptr,subtitle=nullptr,pause=nullptr,reset=nullptr,summary=nullptr,banner=nullptr,pawn=nullptr,listTitle=nullptr,list=nullptr,save=nullptr,log=nullptr,status=nullptr,close=nullptr;
  HIMAGELIST rows=nullptr;bool preview=false,reduced=false,paused=false,pawnReady=false,installing=false;
@@ -49,48 +51,33 @@ struct App {
  std::mutex lock;std::condition_variable wake;std::vector<Reading> tick;std::vector<std::wstring> tickMissing;bool tickReady=false,tickPawn=false;
  std::thread worker;std::atomic<bool> stop{false},hold{false},wantPawn{false},retryPawn{false};std::wstring pawnFolder;
  // The install thread publishes its result before notifying the window. Shutdown joins it before cleanup.
- std::thread installer;std::atomic<bool> installDone{false};bool installOk=false,installedHere=false;std::wstring installWhy;
+ std::thread installer;std::atomic<bool> installDone{false};bool installOk=false;std::wstring installWhy;
  Log csv;HANDLE csvFile=INVALID_HANDLE_VALUE;std::wstring csvPath;std::size_t csvLines=0;ULONGLONG csvInterval=1000,csvNext=0;
  std::wstring message;ULONGLONG messageUntil=0;
 } app;
 
 COLORREF strongTone(int level){COLORREF tint,strong;ui::tone(level,tint,strong);return strong;}
-// One calm colour per family, deep enough for 3:1 on white, checked with the dataviz palette validator (adjacent pairs
-// pass for colour-blind readers). Timeline lines also differ by dash, and every line has a labelled chip. High Contrast
-// uses the system colour.
-COLORREF familyColour(Family f){
- if(ui::highContrast)return ui::accent;
- switch(f){
-  case Family::Load:return RGB(0x2f,0x6d,0xb5);case Family::Clock:return RGB(0x0f,0x90,0x7a);case Family::Temperature:return RGB(0xc8,0x64,0x2d);
-  case Family::Power:return RGB(0x72,0x59,0xb8);case Family::Memory:return RGB(0x4f,0x8a,0x2b);case Family::Battery:return RGB(0xb8,0x86,0x0b);
-  case Family::Storage:return RGB(0xa5,0x50,0x7f);default:return ui::accent;
+// The shared graph colour of a reading. A line keeps it past a limit: words say that.
+graph::Metric metric(const Series& s){
+ switch(family(s)){
+  case Family::Temperature:return graph::Metric::Temperature;case Family::Power:case Family::Battery:return graph::Metric::Power;
+  case Family::Memory:return graph::Metric::Memory;case Family::Storage:return graph::Metric::Disk;
+  default:return s.group.rfind(L"GPU",0)==0?graph::Metric::Gpu:graph::Metric::Cpu;
  }
 }
-// Amber or red past a limit, grey when not read now, else the family colour.
-COLORREF lineColour(const Series& s){const int l=s.level();return l>=2?strongTone(l):s.fresh?familyColour(family(s)):ui::muted;}
-// A thin, anti-aliased line through the points (GDI+; plain GDI on WinPE without gdiplus.dll). width is in 96-dpi
-// pixels. dash 0 solid, 1 dashed, 2 dotted: the timeline's three series stay apart without colour. curve rounds the
-// corners between samples.
-void stroke(HDC dc,const POINT* points,int count,COLORREF colour,float width,int dash,bool curve=false){
- if(count<2)return;
- const float px=width*(dash==2?1.4f:1.f)*static_cast<float>(ui::dpi)/96.f;auto& g=ui::gdip();void* graphics=nullptr; // dots need a little more weight to read
- if(g.ok&&g.DrawLinesI&&g.FromHDC(dc,&graphics)==0){
-  g.Smoothing(graphics,4);void* pen=nullptr;
-  if(g.Pen(ui::argb(colour),px,2,&pen)==0){
-   if(dash&&g.DashStyle)g.DashStyle(pen,dash==1?1:2);
-   if(g.LineJoin)g.LineJoin(pen,2);
-   if(curve&&g.DrawCurve2I&&count>2)g.DrawCurve2I(graphics,pen,points,count,0.35f);else g.DrawLinesI(graphics,pen,points,count);
-   g.DeletePen(pen);
-  }
-  g.DeleteGraphics(graphics);return;
+COLORREF lineColour(const Series& s){return s.fresh?graph::colour(metric(s)):ui::muted;}
+// The timeline's colours: the reading's own, or its device's or a free one when an earlier line has that already.
+std::array<graph::Metric,TimelineSeries> timelineMetrics(){
+ using graph::Metric;std::array<Metric,TimelineSeries> out{};std::vector<Metric> used;
+ for(std::size_t i=0;i<app.picked.size()&&i<out.size();++i){
+  const auto* s=app.board.find(app.picked[i].first,app.picked[i].second);const auto& group=app.picked[i].first;
+  const Metric device=group.rfind(L"GPU",0)==0?Metric::Gpu:group.rfind(L"Drive",0)==0?Metric::Disk:group.rfind(L"Battery",0)==0?Metric::Power:Metric::Cpu;
+  for(const auto m:{s?metric(*s):device,device,Metric::Network,Metric::Memory,Metric::Gpu})if(std::find(used.begin(),used.end(),m)==used.end()){out[i]=m;break;}
+  used.push_back(out[i]);
  }
- const int thick=std::max(1,static_cast<int>(px+0.5f));HPEN pen;
- if(!dash)pen=CreatePen(PS_SOLID,thick,colour);
- else{const LOGBRUSH brush{BS_SOLID,colour,0};const DWORD style[2]={static_cast<DWORD>(ui::d(dash==1?6:2)),static_cast<DWORD>(ui::d(dash==1?4:3))};pen=ExtCreatePen(PS_GEOMETRIC|PS_USERSTYLE|PS_ENDCAP_FLAT|PS_JOIN_ROUND,thick,&brush,2,style);}
- auto old=SelectObject(dc,pen);Polyline(dc,points,count);SelectObject(dc,old);DeleteObject(pen);
+ return out;
 }
-// A short sample of a series' line, for its chip and the hover card.
-void sample(HDC dc,int x,int y,int length,const Series& s,int dash){const POINT ends[2]={{x,y},{x+length,y}};stroke(dc,ends,2,lineColour(s),1.2f,dash);}
+COLORREF timelineColour(std::size_t slot,const Series& s){return s.fresh?graph::colour(timelineMetrics()[slot]):ui::muted;}
 void words(HDC dc,const std::wstring& value,RECT r,HFONT font,COLORREF colour,UINT align){auto old=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,colour);DrawTextW(dc,value.c_str(),-1,&r,align|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(dc,old);}
 void setLabel(HWND w,const std::wstring& value){wchar_t current[512]{};GetWindowTextW(w,current,512);if(value!=current)SetWindowTextW(w,value.c_str());}
 std::wstring clockNow(){SYSTEMTIME t{};GetLocalTime(&t);wchar_t b[32];swprintf_s(b,L"%04u-%02u-%02u %02u:%02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond);return b;}
@@ -138,7 +125,7 @@ const wchar_t* emptyListText(){
  if(app.board.rows().empty())return L"Reading sensors…";
  static constexpr const wchar_t* texts[]={L"No processor sensors could be read.",L"No graphics sensors could be read.",L"No drive sensors could be read.",
   L"No battery was found.",L"No other sensors could be read.",L"Nothing has happened in this session yet."};
- return app.temperaturesOnly&&app.device<5?L"No temperatures here. Turn off the temperatures filter to see other sensors.":texts[app.device];
+ return texts[app.device];
 }
 void rebuildView(){
  std::vector<Row> v;
@@ -147,7 +134,7 @@ void rebuildView(){
  if(app.device==5){for(std::size_t i=0;i<app.board.events().size();++i)v.push_back({RowType::Sensor,i});}
  else v=viewRows(app.board,[](const std::wstring& group){
   const auto matches=[&](int device){return group.rfind(prefixes[device],0)==0;};
-  return app.device<4?matches(app.device):!(matches(0)||matches(1)||matches(2)||matches(3));},app.temperaturesOnly,app.coresOpen,app.folded);
+  return app.device<4?matches(app.device):!(matches(0)||matches(1)||matches(2)||matches(3));},app.coresOpen,app.folded);
  const bool grew=v.size()!=app.view.size();app.view=std::move(v);if(app.view.empty())grouped::refreshEmpty(app.list);
  if(grew)ListView_SetItemCountEx(app.list,static_cast<int>(app.view.size()),LVSICF_NOSCROLL|LVSICF_NOINVALIDATEALL);
  InvalidateRect(app.list,nullptr,FALSE);
@@ -202,24 +189,19 @@ void widen(const Series& s,double& lo,double& hi){
  for(const auto& point:s.history){lo=std::min(lo,point.value);hi=std::max(hi,point.value);}
  if(s.fresh){lo=std::min(lo,s.last);hi=std::max(hi,s.last);}
 }
-void drawTrend(HDC dc,RECT plot,const Series& s,double span,double lo,double hi,int dash=0,float lineWidth=0.9f){
+void drawTrend(HDC dc,RECT plot,const Series& s,double span,double lo,double hi,const graph::Style& style){
  if(s.history.empty()||span<=0.0||plot.right<=plot.left||plot.bottom<=plot.top)return;
  if(hi-lo<1e-9){lo-=1;hi+=1;}
- const int width=plot.right-plot.left,height=plot.bottom-plot.top;
- const auto pointAt=[&](double at,double value){
-  return POINT{plot.left+static_cast<LONG>(width*at/span),plot.bottom-static_cast<LONG>(height*(value-lo)/(hi-lo))};
- };
- std::vector<POINT> points;points.reserve(s.history.size()+1);
- for(const auto& p:s.history)points.push_back(pointAt(p.at,p.value));
- if(s.fresh)points.push_back(pointAt(span,s.last));
- const COLORREF colour=lineColour(s);
- stroke(dc,points.data(),static_cast<int>(points.size()),colour,lineWidth,dash,true);
- const int dot=std::max(1,ui::d(3)/2);const auto last=points.back();ui::roundRect(dc,{last.x-dot,last.y-dot,last.x+dot+1,last.y+dot+1},dot,colour,CLR_NONE);
+ graph::Trace trace;
+ const auto add=[&](double at,double value,bool gap){if(gap)trace.gap();trace.add(plot.left+(plot.right-plot.left)*at/span,plot.bottom-(plot.bottom-plot.top)*(value-lo)/(hi-lo));};
+ for(const auto& p:s.history)add(p.at,p.value,p.gap);
+ if(s.fresh)add(span,s.last,s.missed);
+ graph::line(dc,plot.bottom,trace,style);
 }
 // A sparkline on its own scale.
-void drawTrend(HDC dc,RECT plot,const Series& s,double span){
+void drawTrend(HDC dc,RECT plot,const Series& s,double span,bool fill,float dot){
  if(s.history.empty())return;
- double lo=s.history.front().value,hi=lo;widen(s,lo,hi);drawTrend(dc,plot,s,span,lo,hi);
+ double lo=s.history.front().value,hi=lo;widen(s,lo,hi);drawTrend(dc,plot,s,span,lo,hi,{lineColour(s),graph::Dash::Solid,fill,s.fresh,dot});
 }
 // A right-aligned figure with its unit in the lighter tone ("1038" ink, "MHz" muted), so the numbers line up.
 void figure(HDC dc,const std::wstring& value,RECT t,HFONT font,COLORREF colour,Kind kind){
@@ -283,7 +265,7 @@ LRESULT drawRow(NMLVCUSTOMDRAW* c){
  }
  if(col==TrendColumn){
   if(s.kind==Kind::Flag)words(dc,cell(r,col),t,ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
-  else{InflateRect(&t,-ui::d(3),-ui::d(6));drawTrend(dc,t,s,app.board.elapsed());}
+  else{InflateRect(&t,-ui::d(3),-ui::d(6));drawTrend(dc,t,s,app.board.elapsed(),false,2.f);}
   return CDRF_SKIPDEFAULT;
  }
  if(col==NowColumn){
@@ -325,6 +307,7 @@ void activateRow(int at,int key=0){
  }
  if(key==VK_LEFT||key==VK_RIGHT)return;
  const auto* s=primary(app.board,r);if(!s||s->kind==Kind::Flag)return;
+ if(!(GetWindowLongPtrW(app.timeline,GWL_STYLE)&WS_VISIBLE))return; // no room for the timeline: nothing would change
  if(addSeries(app.picked,{s->group,s->name})){app.preset=Preset::Custom;app.timelineX=-1;say(s->name+L" added to the session timeline",4000);refresh();}
 }
 LRESULT CALLBACK listHover(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
@@ -355,34 +338,41 @@ const Series* findFirst(const wchar_t* prefix,const wchar_t* name){
  for(const auto& s:app.board.rows())if(s.fresh&&s.group.rfind(prefix,0)==0&&s.name==name)return &s;
  return nullptr;
 }
+struct Tile {const Series* reading;const wchar_t* label;const wchar_t* brief;};
+// The number cards that have a reading.
+std::vector<Tile> summaryTiles(){
+ const auto* gpu=findFirst(L"GPU",L"Load");
+ const auto* power=findFirst(L"CPU",L"Package power");
+ std::vector<Tile> tiles{
+  {app.board.hottest(L"CPU"),L"CPU temperature",L"CPU temp"},{findFirst(L"CPU",L"Load (total)"),L"CPU load",L"CPU"},
+  {power?power:findFirst(L"System",L"Memory in use"),power?L"CPU power":L"Memory",power?L"Power":L"RAM"},
+  {gpu?gpu:app.board.hottest(L"GPU"),gpu?L"GPU load":L"GPU temperature",gpu?L"GPU":L"GPU temp"},
+  {findFirst(L"Battery",L"Charge"),L"Battery",L"Battery"},{app.board.hottest(L"Drive"),L"Hottest drive",L"Drive"}
+ };
+ tiles.erase(std::remove_if(tiles.begin(),tiles.end(),[](const auto& tile){return !tile.reading;}),tiles.end());return tiles;
+}
+std::wstring summaryLabel(){
+ std::wstring out;
+ for(const auto& tile:summaryTiles()){const auto& s=*tile.reading;out+=(out.empty()?L"":L", ")+std::wstring(tile.label)+L" "+format(s.kind,s.last);if(s.level()>=2)out+=L" "+std::wstring(statusWord(s));}
+ return out;
+}
 void drawSummary(HDC dc,RECT area){
  HBRUSH ground=CreateSolidBrush(ui::ground);FillRect(dc,&area,ground);DeleteObject(ground);
- struct Tile {const Series* reading;const wchar_t* label;};
- const auto* gpu=findFirst(L"GPU",L"Load");
  const auto* clock=findFirst(L"CPU",L"Clock (average)");
- const auto* power=findFirst(L"CPU",L"Package power");
- const std::array<Tile,6> tiles{{
-  {app.board.hottest(L"CPU"),L"CPU temperature"},{findFirst(L"CPU",L"Load (total)"),L"CPU load"},
-  {power?power:findFirst(L"System",L"Memory in use"),power?L"CPU package power":L"Memory in use"},
-  {gpu?gpu:app.board.hottest(L"GPU"),gpu?L"GPU load":L"GPU temperature"},
-  {findFirst(L"Battery",L"Charge"),L"Battery charge"},{app.board.hottest(L"Drive"),L"Hottest drive"}
- }};
- const int count=static_cast<int>(std::count_if(tiles.begin(),tiles.end(),[](const auto& tile){return tile.reading!=nullptr;}));
+ const auto tiles=summaryTiles();const int count=static_cast<int>(tiles.size());
  if(!count)return;
  const int gap=ui::d(7),width=(area.right-area.left-gap*(count-1))/count;
  int shown=0;
  for(const auto& tile:tiles){
-  if(!tile.reading)continue;
   const auto& s=*tile.reading;
   RECT box{area.left+shown*(width+gap),area.top,area.left+shown*(width+gap)+width,area.bottom};++shown;
-  ui::roundRect(dc,box,ui::d(8),ui::white,ui::hairline());
-  // One status word when the reading is past its limit; the sparkline carries the family colour.
-  const std::wstring word=s.fresh?statusWord(s):L"";
-  if(!word.empty())words(dc,word,{box.left+ui::d(9),box.top+ui::d(5),box.right-ui::d(9),box.top+ui::d(24)},ui::strong,strongTone(s.level()),DT_RIGHT|DT_VCENTER);
-  words(dc,tile.label,{box.left+ui::d(9),box.top+ui::d(5),box.right-ui::d(7)-(word.empty()?0:ui::d(64)),box.top+ui::d(24)},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
-  const auto value=format(s.kind,s.last)+(s.kind==Kind::Load&&s.group.rfind(L"CPU",0)==0&&clock?L" · "+format(clock->kind,clock->last):L"");
-  words(dc,value,{box.left+ui::d(9),box.top+ui::d(23),box.right-ui::d(7),box.top+ui::d(51)},ui::section,s.level()>=2?strongTone(s.level()):ui::ink,DT_LEFT|DT_VCENTER);
-  drawTrend(dc,{box.left+ui::d(10),box.top+ui::d(60),box.right-ui::d(10),box.bottom-ui::d(9)},s,app.board.elapsed());
+  graph::Card card;card.name=tile.label;card.shortName=tile.brief;card.value=format(s.kind,s.last);card.colour=lineColour(s);card.level=s.level();
+  const auto cut=s.group.find(L" \x00B7 ");
+  if(card.level>=2)card.sub=s.kind==Kind::Temperature?L"Over "+format(s.kind,card.level==3?s.limit.hot:s.limit.warn):statusWord(s);
+  else if(s.kind==Kind::Load&&s.group.rfind(L"CPU",0)==0)card.sub=clock?format(clock->kind,clock->last):L"";
+  else if(s.kind==Kind::Load&&cut!=std::wstring::npos)card.sub=s.group.substr(cut+3);
+  else card.sub=L"Highest "+format(s.kind,s.high);
+  drawTrend(dc,graph::card(dc,box,card),s,app.board.elapsed(),true,3.5f);
  }
 }
 // The timeline's series that have readings, with each one's place in app.picked (its chip and dash).
@@ -402,7 +392,7 @@ std::vector<Scale> scales(const std::vector<Shown>& shown,std::vector<int>& slot
   if(at==out.size())out.push_back({s.kind,s.history.front().value,s.history.front().value});
   widen(s,out[at].lo,out[at].hi);
  }
- for(auto& sc:out)if(sc.hi-sc.lo<1e-9){sc.lo-=1;sc.hi+=1;}
+ for(auto& sc:out)if(sc.hi-sc.lo<1e-9){const double room=sc.kind==Kind::Rate||sc.kind==Kind::Throughput||sc.kind==Kind::Bytes?1048576.0:1.0;const bool positive=sc.lo>=0;sc.lo-=room;sc.hi+=room;if(positive)sc.lo=std::max(0.0,sc.lo);} // a flat line
  return out;
 }
 // "CPU · Load (total)": the device's short name and the sensor.
@@ -443,7 +433,7 @@ void refreshChips(){
  setLabel(app.graphMenu,std::wstring(L"Graph: ")+presetNames[static_cast<int>(app.preset)]+L"  \x25BE");
  if(app.preset!=Preset::Custom&&!app.board.rows().empty()){
   auto next=presetSeries(app.board,app.preset,app.drive);
-  if(!app.presetChecked||next!=app.picked){
+  if(!app.presetChecked||showsMore(app.picked,next)||replaces(app.board,app.picked,next)){
    if(next.size()<TimelineSeries)say(next.empty()?L"No current readings for this graph. Choose another preset.":L"Graph shows available sensors only.",5000);
    app.picked=std::move(next);app.presetChecked=true;
   }
@@ -484,28 +474,52 @@ void drawChip(DRAWITEMSTRUCT* q){
  RECT pill=r;InflateRect(&pill,-ui::d(1),-ui::d(2));ui::roundRect(dc,pill,ui::d(12),hot?ui::tintAccent():ui::tintSoft(),ui::hairline());
  const Series* s=i<app.picked.size()?app.board.find(app.picked[i].first,app.picked[i].second):nullptr;
  const int y=(r.top+r.bottom)/2;
- if(s)sample(dc,r.left+ui::d(10),y,ui::d(20),*s,static_cast<int>(i));
+ if(s)graph::sample(dc,r.left+ui::d(10),y,ui::d(20),timelineColour(i,*s),static_cast<graph::Dash>(i));
  wchar_t label[160]{};GetWindowTextW(q->hwndItem,label,160);
- words(dc,label,RECT{r.left+ui::d(36),r.top,r.right-ui::d(24),r.bottom},ui::body,ui::ink,DT_LEFT|DT_VCENTER);
+ LONG end=r.right-ui::d(24);
+ if(s&&s->fresh){const auto value=format(s->kind,s->last);const LONG left=end-ui::textPx(q->hwndItem,ui::strong,value.c_str())-ui::d(4); /* the current value stays; a name that is too long is shortened */
+  if(r.left+ui::d(76)<=left){words(dc,value,RECT{left,r.top,end,r.bottom},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);end=left-ui::d(4);}}
+ words(dc,label,RECT{r.left+ui::d(36),r.top,end,r.bottom},ui::body,ui::ink,DT_LEFT|DT_VCENTER);
  words(dc,L"\x00D7",RECT{r.right-ui::d(24),r.top,r.right-ui::d(8),r.bottom},ui::body,ui::muted,DT_CENTER|DT_VCENTER);
  if((q->itemState&ODS_FOCUS)&&!(q->itemState&ODS_NOFOCUSRECT)){RECT focus=pill;InflateRect(&focus,-ui::d(3),-ui::d(3));DrawFocusRect(dc,&focus);}
 }
+// Where the timeline draws: the first kind's scale is labelled on the left, the second on the right.
+RECT timelinePlot(RECT box){return {box.left+ui::d(12),box.top+ui::d(10),box.right-ui::d(12),box.bottom-ui::d(24)};}
+RECT timelineTrace(RECT plot,std::size_t ranges){const int gutter=ui::d(72);return {plot.left+gutter,plot.top+ui::d(9),plot.right-(ranges>1?gutter:ui::d(5)),plot.bottom-ui::d(9)};}
+// A series' nearest sample to a moment; the live value when it is nearer.
+double valueAt(const Series& s,double at,double span){
+ auto point=std::lower_bound(s.history.begin(),s.history.end(),at,[](const auto& p,double t){return p.at<t;});
+ if(point==s.history.end()||(point!=s.history.begin()&&std::prev(point)->at+point->at>2*at))--point;
+ return s.fresh&&std::fabs(span-at)<std::fabs(point->at-at)?s.last:point->value;
+}
+// The timeline for the keyboard and for screen readers: the name holds the values the guide line shows.
+RECT timelineTrace(){RECT box{};GetClientRect(app.timeline,&box);std::vector<int> slots;return timelineTrace(timelinePlot(box),scales(shownSeries(),slots).size());}
+void nameTimeline(){
+ std::wstring name=L"Session timeline";const auto shown=shownSeries();const double span=app.board.elapsed();const RECT trace=timelineTrace();
+ if(!shown.empty()&&span>0.0&&trace.right>trace.left&&app.timelineX>=trace.left&&app.timelineX<=trace.right){
+  const double at=span*(app.timelineX-trace.left)/(trace.right-trace.left);name+=L", "+number(at,0)+L" s";
+  for(const auto& s:shown)name+=L", "+seriesLabel(*s.series)+L" "+format(s.series->kind,valueAt(*s.series,at,span));
+ }
+ setLabel(app.timeline,name);
+}
+void moveTimeline(int x){if(x!=app.timelineX){app.timelineX=x;nameTimeline();InvalidateRect(app.timeline,nullptr,FALSE);}}
 void drawTimeline(HDC dc,RECT box){
  HBRUSH back=CreateSolidBrush(ui::white);FillRect(dc,&box,back);DeleteObject(back);
- RECT plot{box.left+ui::d(12),box.top+ui::d(10),box.right-ui::d(12),box.bottom-ui::d(24)};
- ui::roundRect(dc,plot,ui::d(6),ui::tintSoft(),ui::hairline());
+ const RECT plot=timelinePlot(box);
  const auto shown=shownSeries();const double span=app.board.elapsed();
  if(shown.empty()){words(dc,app.picked.empty()?L"Select a sensor row below to chart it here (up to 3)":L"Waiting for readings\x2026",plot,ui::captionFont,ui::muted,DT_CENTER|DT_VCENTER);return;}
  std::vector<int> slots;const auto ranges=scales(shown,slots);
- // The first kind's scale is labelled on the left, the second on the right.
- const int gutter=ui::d(72);
- RECT trace{plot.left+gutter,plot.top+ui::d(9),plot.right-(ranges.size()>1?gutter:ui::d(5)),plot.bottom-ui::d(9)};
+ const RECT trace=timelineTrace(plot,ranges.size());
  for(std::size_t k=0;k<ranges.size()&&k<2;++k){
-  const UINT align=k==0?DT_RIGHT:DT_LEFT;const LONG left=k==0?plot.left+ui::d(4):trace.right+ui::d(6),right=k==0?trace.left-ui::d(6):plot.right-ui::d(4);
+  const UINT align=k==0?DT_RIGHT:DT_LEFT;const LONG left=k==0?plot.left+ui::d(4):trace.right+ui::d(9),right=k==0?trace.left-ui::d(6):plot.right-ui::d(4);
   words(dc,format(ranges[k].kind,ranges[k].hi),RECT{left,trace.top-ui::d(8),right,trace.top+ui::d(8)},ui::captionFont,ui::muted,align|DT_VCENTER);
   words(dc,format(ranges[k].kind,ranges[k].lo),RECT{left,trace.bottom-ui::d(8),right,trace.bottom+ui::d(8)},ui::captionFont,ui::muted,align|DT_VCENTER);
  }
- for(std::size_t k=0;k<shown.size();++k){const auto& sc=ranges[static_cast<std::size_t>(slots[k])];drawTrend(dc,trace,*shown[k].series,span,sc.lo,sc.hi,static_cast<int>(shown[k].slot),1.1f);}
+ HBRUSH grid=CreateSolidBrush(ui::hairline());
+ for(int k=0;k<3;++k){const LONG y=trace.top+(trace.bottom-trace.top)*k/2;const RECT line{trace.left,y,trace.right,y+std::max(1,ui::d(1))};FillRect(dc,&line,grid);}
+ DeleteObject(grid);
+ // Only the first line is filled, and it is drawn first, so the others stay readable over it.
+ for(std::size_t k=0;k<shown.size();++k){const auto& s=*shown[k].series;const auto& sc=ranges[static_cast<std::size_t>(slots[k])];drawTrend(dc,trace,s,span,sc.lo,sc.hi,{timelineColour(shown[k].slot,s),static_cast<graph::Dash>(shown[k].slot),k==0,s.fresh});}
  words(dc,L"Session start",{plot.left,plot.bottom,plot.right,box.bottom},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
  words(dc,span<60.0?number(span,0)+L" s":number(span/60.0,1)+L" min",{plot.left,plot.bottom,plot.right,box.bottom},ui::captionFont,ui::muted,DT_RIGHT|DT_VCENTER);
 #ifdef FIXMERE_SENSORS_PREVIEW
@@ -513,12 +527,6 @@ void drawTimeline(HDC dc,RECT box){
 #endif
  if(app.timelineX<trace.left||app.timelineX>trace.right||trace.right<=trace.left||span<=0.0)return;
  const double at=span*(app.timelineX-trace.left)/(trace.right-trace.left);
- // Each series' nearest sample to the pointer; the live value when it is nearer.
- const auto nearest=[&](const Series& s){
-  auto point=std::lower_bound(s.history.begin(),s.history.end(),at,[](const auto& p,double t){return p.at<t;});
-  if(point==s.history.end()||(point!=s.history.begin()&&std::prev(point)->at+point->at>2*at))--point;
-  Sample inspected=*point;if(s.fresh&&std::fabs(span-at)<std::fabs(inspected.at-at))inspected={span,s.last};return inspected;
- };
  const LONG x=trace.left+static_cast<LONG>((trace.right-trace.left)*at/span);
  HPEN guide=CreatePen(PS_SOLID,1,ui::accent);auto old=SelectObject(dc,guide);
  MoveToEx(dc,x,trace.top,nullptr);LineTo(dc,x,trace.bottom);SelectObject(dc,old);DeleteObject(guide);
@@ -529,23 +537,31 @@ void drawTimeline(HDC dc,RECT box){
  words(dc,number(at,0)+L" s",RECT{tip.left+ui::d(10),tip.top+ui::d(4),tip.right-ui::d(8),tip.top+ui::d(4)+line},ui::strong,ui::ink,DT_LEFT|DT_VCENTER);
  for(std::size_t k=0;k<shown.size();++k){
   const auto& s=*shown[k].series;const LONG top=tip.top+ui::d(4)+line*static_cast<int>(k+1),mid=top+line/2;
-  sample(dc,tip.left+ui::d(10),mid,ui::d(16),s,static_cast<int>(shown[k].slot));
+  graph::sample(dc,tip.left+ui::d(10),mid,ui::d(16),timelineColour(shown[k].slot,s),static_cast<graph::Dash>(shown[k].slot));
   words(dc,s.name,RECT{tip.left+ui::d(32),top,tip.right-ui::d(78),top+line},ui::captionFont,ui::muted,DT_LEFT|DT_VCENTER);
-  words(dc,format(s.kind,nearest(s).value),RECT{tip.right-ui::d(78),top,tip.right-ui::d(10),top+line},ui::body,ui::ink,DT_RIGHT|DT_VCENTER);
+  words(dc,format(s.kind,valueAt(s,at,span)),RECT{tip.right-ui::d(78),top,tip.right-ui::d(10),top+line},ui::body,ui::ink,DT_RIGHT|DT_VCENTER);
  }
 }
 LRESULT CALLBACK timelineProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
  if(m==WM_MOUSEMOVE||m==WM_MOUSELEAVE){
   if(m==WM_MOUSEMOVE){TRACKMOUSEEVENT leave{sizeof(leave),TME_LEAVE,w,0};TrackMouseEvent(&leave);}
-  const int x=m==WM_MOUSEMOVE?static_cast<short>(LOWORD(b)):-1;
-  if(x!=app.timelineX){app.timelineX=x;InvalidateRect(w,nullptr,FALSE);}
+  moveTimeline(m==WM_MOUSEMOVE?static_cast<short>(LOWORD(b)):-1);
+ }
+ // Left and Right move the guide line, as pointing does.
+ if(m==WM_GETDLGCODE)return DLGC_STATIC|DLGC_WANTARROWS;
+ if(m==WM_SETFOCUS||m==WM_KILLFOCUS){if(m==WM_KILLFOCUS)moveTimeline(-1);InvalidateRect(w,nullptr,FALSE);}
+ if(m==WM_KEYDOWN&&(a==VK_LEFT||a==VK_RIGHT)){
+  const RECT trace=timelineTrace();
+  if(!shownSeries().empty()&&trace.right>trace.left)
+   moveTimeline(app.timelineX<trace.left||app.timelineX>trace.right?(a==VK_RIGHT?trace.left:trace.right):std::clamp<int>(app.timelineX+(a==VK_RIGHT?ui::d(4):-ui::d(4)),trace.left,trace.right));
+  return 0;
  }
  return DefSubclassProc(w,m,a,b);
 }
 void drawBanner(HDC dc,RECT area){
  const auto& rows=app.board.rows();const int worst=app.board.worst();const Series* top=nullptr;
  for(const auto& s:rows)if(s.level()==worst&&worst>=2&&(!top||s.last>top->last))top=&s;
- std::wstring headline=rows.empty()?L"Reading sensors…":top?top->group+L": "+top->name+L" at "+format(top->kind,top->last)+(top&&top->limit.low?(worst==3?L", below its limit":L", getting low"):worst==3?L", over its limit":L", running high"):app.board.hottest(L"CPU")?L"All readings are within their limits":L"Readings are within their limits; processor temperature not read";
+ std::wstring headline=rows.empty()?L"Reading sensors…":top?alarmText(*top,worst):app.board.hottest(L"CPU")?L"All readings are within their limits":L"Readings are within their limits; processor temperature not read";
  std::wstring rest;
  if(!app.pawnReady&&!app.missing.empty())rest=app.missing.front()+(canInstallPawn()?L". Install PawnIO to add it.":L".");
  if(top&&top->name==L"Battery health")headline=L"Battery health "+format(top->kind,top->last)+L" of design capacity";
@@ -570,10 +586,12 @@ void status(){
  }
  else{std::size_t live=0;for(const auto& r:app.board.rows())live+=r.fresh;s=std::to_wstring(live)+L" sensors read every second";
   if(bench_log::lastFolder().empty())s+=L" · choose a report folder in Fixmere to save or log";}
- setLabel(app.status,s);
+ setLabel(app.status,s);ui::named(app.status,s.c_str()); /* an announced name stays until it is set again */
 }
+// The end or failure of work is also said to screen readers.
+void tell(const std::wstring& text,ULONGLONG ms=8000){say(text,ms);status();ui::announce(app.status,text.c_str());}
 void refresh(){
- rebuildView();refreshChips();for(HWND w:{app.summary,app.banner,app.timeline})InvalidateRect(w,nullptr,FALSE);
+ rebuildView();refreshChips();setLabel(app.summary,summaryLabel());nameTimeline();for(HWND w:{app.summary,app.banner,app.timeline})InvalidateRect(w,nullptr,FALSE);
  const bool folder=!bench_log::lastFolder().empty(),hasRows=!app.board.rows().empty();
  EnableWindow(app.save,hasRows);EnableWindow(app.log,(folder&&hasRows)||app.csvFile!=INVALID_HANDLE_VALUE
 #ifdef FIXMERE_SENSORS_PREVIEW
@@ -588,12 +606,14 @@ void refresh(){
 bool writeUtf8(HANDLE f,const std::wstring& text){const int n=WideCharToMultiByte(CP_UTF8,0,text.c_str(),static_cast<int>(text.size()),nullptr,0,nullptr,nullptr);if(n<=0)return true;
  std::string b(static_cast<std::size_t>(n),'\0');WideCharToMultiByte(CP_UTF8,0,text.c_str(),static_cast<int>(text.size()),b.data(),n,nullptr,nullptr);DWORD wrote=0;return WriteFile(f,b.data(),static_cast<DWORD>(n),&wrote,nullptr)&&wrote==static_cast<DWORD>(n);}
 void stopLog(bool failed=false){
+ stay_awake::set(false);
 #ifdef FIXMERE_SENSORS_PREVIEW
  if(app.csvPreview){app.csvPreview=false;setLabel(app.log,L"Log to CSV");EnableWindow(app.logInterval,TRUE);status();return;}
 #endif
  if(app.csvFile==INVALID_HANDLE_VALUE)return;CloseHandle(app.csvFile);app.csvFile=INVALID_HANDLE_VALUE;setLabel(app.log,L"Log to CSV");EnableWindow(app.logInterval,TRUE);
  if(!app.preview)bench_log::append(bench_log::lastFolder(),{bench_log::now(),L"Fixmere Sensors",L"Sensor log",app.csvPath,L"",L"",std::to_wstring(app.csvLines)+L" lines"});
- say(failed?L"The log stopped: writing to "+app.csvPath+L" failed":L"Log saved to "+app.csvPath+L" ("+std::to_wstring(app.csvLines)+L" lines)",10000);
+ if(failed)tell(L"The log stopped: writing to "+app.csvPath+L" failed",10000);
+ else say(L"Log saved to "+app.csvPath+L" ("+std::to_wstring(app.csvLines)+L" lines)",10000);
 }
 void startLog(){
  if(app.board.rows().empty())return;
@@ -604,6 +624,7 @@ void startLog(){
  const auto interval=SendMessageW(app.logInterval,CB_GETCURSEL,0,0);
  app.csvInterval=interval>=0&&interval<static_cast<LRESULT>(std::size(CsvIntervals))?CsvIntervals[interval]:CsvIntervals[0];
  app.csvNext=GetTickCount64();app.csvLines=0;if(!writeUtf8(app.csvFile,L"\xFEFF"+app.csv.start(app.board))){stopLog(true);return;}
+ stay_awake::set(true); // a log with a gap of a night is of no use
  EnableWindow(app.logInterval,FALSE);setLabel(app.log,L"Stop log");status();
 }
 void applyTick(){
@@ -641,9 +662,7 @@ void askPawn(){
    {
     pawnio::Gate gate;
     if(gate.acquire(0)==WAIT_OBJECT_0){
-     bool installed=false;
-     app.installOk=pawnio::install(kept,app.installWhy,folder,&installed);
-     if(installed&&!kept)app.installedHere=true;
+     app.installOk=pawnio::install(kept,app.installWhy,folder);
     }else{
      app.installOk=false;app.installWhy=L"PawnIO is busy; try again after diagnostics finish";
     }
@@ -655,8 +674,8 @@ void askPawn(){
 void pawnDone(){
  if(!app.installDone.exchange(false))return;
  app.installer.join();app.installing=false;
- if(app.installOk){app.wantPawn=true;{std::lock_guard<std::mutex> g(app.lock);app.retryPawn=true;}app.wake.notify_all();say(L"PawnIO is ready; the processor's sensors appear in a moment");}
- else say(L"PawnIO could not be installed: "+app.installWhy,12000);
+ if(app.installOk){app.wantPawn=true;{std::lock_guard<std::mutex> g(app.lock);app.retryPawn=true;}app.wake.notify_all();tell(L"PawnIO is ready; the processor's sensors appear in a moment");}
+ else tell(L"PawnIO could not be installed: "+app.installWhy,12000);
  refresh();
 }
 
@@ -670,7 +689,7 @@ void layout(){
  const bool pawn=IsWindowVisible(app.pawn)!=FALSE;
  ui::place(app.summary,pad,48,w-2*pad,89);ui::place(app.banner,pad,143,w-2*pad-(pawn?150+gap:0),49);if(pawn)ui::place(app.pawn,w-pad-150,151,150,32);
  const int bar=h-58,bottom=bar-10;
- const bool charted=bottom-355>=150; /* a short window (200% on a small screen) gives the timeline's place to the sensor rows */const int top=charted?355:200;for(HWND part:{app.listTitle,app.timeline})ShowWindow(part,charted?SW_SHOWNA:SW_HIDE);
+ const bool charted=bottom-355>=150; /* a short window (200% on a small screen) gives the timeline's place to the sensor rows */const int top=charted?355:200;for(HWND part:{app.listTitle,app.timeline,app.graphMenu})ShowWindow(part,charted?SW_SHOWNA:SW_HIDE);
  ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.log,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
  ui::place(app.logInterval,pad+239,h-45,70,140);
  ui::place(app.status,pad+321,h-49,std::max(1,w-pad-100-(pad+321)),40);
@@ -711,18 +730,19 @@ HWND makeList(HWND w){
  for(const auto* head:{L"Sensor",L"Now",L"Min",L"Max",L"Average",L"Session"}){LVCOLUMNW col{};col.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;col.fmt=i>0&&i<5?LVCFMT_RIGHT:LVCFMT_LEFT;col.pszText=const_cast<wchar_t*>(head);col.cx=100;ListView_InsertColumn(list,i++,&col);}
  ui::modern(list);ui::polishList(list);ListView_SetImageList(list,app.rows,LVSIL_SMALL);SetWindowSubclass(list,listHover,9,0);return list;
 }
-void setPaused(bool on){app.paused=on;app.hold=on;setLabel(app.pause,on?L"Resume":L"Pause");InvalidateRect(app.banner,nullptr,FALSE);status();}
+void setPaused(bool on){app.paused=on;app.hold=on;if(on)app.board.pause();setLabel(app.pause,on?L"Resume":L"Pause");InvalidateRect(app.banner,nullptr,FALSE);status();}
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
  switch(m){
  case WM_CREATE:{app.window=w;SetPropW(w,L"FixmereCanvas",(HANDLE)1);ui::init(w);ui::surface(w);ui::symbolSize(ui::brandControl,28);
   app.heading=ui::canvasText(w,L"Fixmere Sensors",idHeading,ui::section);app.subtitle=ui::canvasText(w,Subtitle,idSubtitle,nullptr,SS_CENTERIMAGE|SS_ENDELLIPSIS);ui::secondary(app.subtitle);
   app.graphMenu=ui::button(w,L"Graph",idPreset);
-  if(!app.preview)app.preset=savedPreset(portable_settings::read(fixmere_local::settingsFile(),L"Fixmere Sensors",L"Graph").value_or(L""));
+  if(tool_links::route(tool_links::Kind::Temperatures))app.preset=Preset::Temperatures; /* opened from WDIAG */
+  else if(!app.preview)app.preset=savedPreset(portable_settings::read(fixmere_local::settingsFile(),L"Fixmere Sensors",L"Graph").value_or(L""));
   app.reset=ui::button(w,L"Reset",idReset);app.pause=ui::button(w,L"Pause",idPause,true);
   for(auto [slot,id]:{std::pair<HWND*,int>{&app.summary,idSummary},{&app.banner,idBanner}})*slot=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)(INT_PTR)id,nullptr,nullptr);
   app.pawn=ui::button(w,L"Install PawnIO…",idPawn);ShowWindow(app.pawn,SW_HIDE);
   app.listTitle=ui::text(w,L"Session timeline",idListTitle,ui::strong,SS_CENTERIMAGE);
-  app.timeline=CreateWindowExW(0,L"STATIC",L"Session timeline",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)(INT_PTR)idTimeline,nullptr,nullptr);
+  app.timeline=CreateWindowExW(0,L"STATIC",L"Session timeline",WS_CHILD|WS_VISIBLE|WS_TABSTOP|SS_OWNERDRAW|SS_NOTIFY,0,0,1,1,w,(HMENU)(INT_PTR)idTimeline,nullptr,nullptr);
   SetWindowSubclass(app.timeline,timelineProc,1,0);
   for(std::size_t i=0;i<app.chips.size();++i){app.chips[i]=ui::button(w,L"",idChip+static_cast<int>(i));ShowWindow(app.chips[i],SW_HIDE);}
 #ifdef FIXMERE_SENSORS_PREVIEW
@@ -766,12 +786,12 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  case TickReady:applyTick();return 0;
  case PawnDone:pawnDone();return 0;
  case WM_SIZE:layout();return 0;
- case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);layout();return 0;
+ case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);ui::rowHeight(app.rows,{app.list},26);layout();return 0;
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);layout();return 0;
  case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(b);info->ptMinTrackSize=ui::minimumTrack(w,720,600);return 0;}
  case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:return ui::color(reinterpret_cast<HDC>(a),reinterpret_cast<HWND>(b));
  case WM_DRAWITEM:{auto item=reinterpret_cast<DRAWITEMSTRUCT*>(b);const auto id=static_cast<int>(item->CtlID);
-  if(id==idTimeline){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawTimeline(q->hDC,q->rcItem);});return TRUE;}
+  if(id==idTimeline){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawTimeline(q->hDC,q->rcItem);if(GetFocus()==q->hwndItem){RECT focus=q->rcItem;InflateRect(&focus,-ui::d(2),-ui::d(2));DrawFocusRect(q->hDC,&focus);}});return TRUE;}
   if(id==idSummary){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawSummary(q->hDC,q->rcItem);});return TRUE;}if(id==idBanner){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawBanner(q->hDC,q->rcItem);});return TRUE;}
   if(!ui::highContrast&&id>=idDevice&&id<idDevice+static_cast<int>(app.devices.size())){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawSegment(q);});return TRUE;}
   if(!ui::highContrast&&id>=idChip&&id<idChip+static_cast<int>(app.chips.size())){ui::buffered(item,[](DRAWITEMSTRUCT* q){drawChip(q);});return TRUE;}
@@ -817,15 +837,15 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  case WM_CLOSE:if(app.installing){say(L"Wait for the PawnIO install to finish");status();return 0;}break;
  case WM_DESTROY:{KillTimer(w,1);stopWorker();stopLog();
   if(app.installer.joinable())app.installer.join();
+  // The marker, not this process, remembers that PawnIO must go: Windows may have ended the Sensors that installed it.
   // Keep the gate held across the cleanup call. Its internal acquisition is recursive on this thread.
-  if(app.installedHere){pawnio::Gate gate;if(gate.acquire(0)==WAIT_OBJECT_0)pawnio::removeIfOurs(app.pawnFolder);}
+  if(!app.preview){pawnio::Gate gate;if(gate.acquire(0)==WAIT_OBJECT_0)pawnio::removeIfOurs(app.pawnFolder);}
 
   if(app.rows)ImageList_Destroy(app.rows);ui::clearCards(w);PostQuitMessage(0);return 0;}
  }
  return DefWindowProcW(w,m,a,b);}
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int){
- app.temperaturesOnly=tool_links::route(tool_links::Kind::Temperatures)!=0;
  ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);
 #ifdef FIXMERE_SENSORS_PREVIEW
  app.preview=true;

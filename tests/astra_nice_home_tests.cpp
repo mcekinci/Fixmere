@@ -30,5 +30,13 @@ int main(){
   std::puts("The narrow Findings card needs space for the second header line and a two-line summary.");
   return 1;
  }
+
+ // A focused finding in a dark high contrast theme: the row keeps the theme's background, or its white text cannot be read.
+ ui::highContrast=true;ui::white=RGB(0,0,0);ui::ink=ui::muted=RGB(255,255,255);
+ const HDC screen=GetDC(nullptr),dc=CreateCompatibleDC(screen);const HBITMAP bitmap=CreateCompatibleBitmap(screen,400,60);const auto old=SelectObject(dc,bitmap);
+ DRAWITEMSTRUCT row{};row.hDC=dc;row.rcItem={0,0,400,60};row.itemState=ODS_FOCUS;home_findings::drawRow(&row,finding);
+ const bool readable=GetPixel(dc,3,30)==ui::white;
+ SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(nullptr,screen);
+ if(!readable){std::puts("A focused finding needs the theme's background in high contrast.");return 1;}
  return 0;
 }

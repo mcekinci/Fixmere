@@ -125,10 +125,6 @@ int main(){
         Check(fs::file_size(left/L"fixture.txt")==9 && fs::file_size(right/L"fixture.txt")==9,"command planning leaves fixture files untouched");FreeTool(s);
     }
     {
-        ToolState s={};HWND h=CreateTool(s,ToolMode::History);AddRow(&s,L"Job",L"Finished",left.c_str(),right.c_str(),1);RenderRows(&s);ListView_SetItemState(s.list,0,LVIS_SELECTED,LVIS_SELECTED);
-        SendMessageW(h,WM_COMMAND,104,0);Check(s.finished && Equal(s.action.navigate,right.c_str()) && !s.action.files.count,"History extra action still navigates to destination");FreeTool(s);
-    }
-    {
         ToolState s={};HWND h=CreateTool(s,ToolMode::Search);trackedList=s.list;listInvalidations=0;RenderRows(&s);Check(listInvalidations==0,"empty idle list requests no redraw");
         AddRow(&s,L"fixture",L"",left.c_str());RenderRows(&s);Check(ListView_GetItemCount(s.list)==1 && listInvalidations>0,"new results render and invalidate");listInvalidations=0;
         for(int i=0;i<10;++i)RenderRows(&s);Check(listInvalidations==0,"finished list requests no redraw over ten idle ticks");
@@ -150,11 +146,19 @@ int main(){
         Check(!s.renderPending&&ListView_GetItemCount(s.list)==2&&wcsstr(status,L"Finished"),"healthy timer retries both rows and restores finished feedback");CloseHandle(s.thread);s.thread=nullptr;FreeTool(s);
     }
     {
-        ToolState s={};HWND h=CreateTool(s,ToolMode::History);AddRow(&s,L"Job",L"Finished",left.c_str(),right.c_str(),1);
+        // A long checksum run shows how far it is; after Stop the line keeps what Stop said.
+        ToolState s={};HWND h=CreateTool(s,ToolMode::Checksums);s.thread=CreateEventW(nullptr,TRUE,FALSE,nullptr);s.started=true;s.checked.files=12;s.checked.bytes=2500000;
+        SendMessageW(h,WM_TIMER,1,0);wchar_t status[420]{};GetWindowTextW(s.status,status,420);
+        Check(wcsstr(status,L"12 files, 2.5 MB checked")!=nullptr,"a running checksum list shows files and bytes");
+        s.cancel=1;SetStatus(&s,L"Stopping");SendMessageW(h,WM_TIMER,1,0);GetWindowTextW(s.status,status,420);Check(Equal(status,L"Stopping"),"progress does not cover the Stop message");
+        SetEvent(s.thread);CloseHandle(s.thread);s.thread=nullptr;FreeTool(s);
+    }
+    {
+        ToolState s={};HWND h=CreateTool(s,ToolMode::Search);AddRow(&s,L"Job",L"Finished",left.c_str(),right.c_str(),1);
         insertFailures=1;SendMessageW(h,WM_TIMER,1,0);wchar_t status[420]{};GetWindowTextW(s.status,status,420);
-        Check(!s.thread&&s.renderPending&&wcsstr(status,L"incomplete"),"History rows without a worker report incomplete rendering");
+        Check(!s.thread&&s.renderPending&&wcsstr(status,L"incomplete"),"rows without a worker report incomplete rendering");
         SendMessageW(h,WM_TIMER,1,0);GetWindowTextW(s.status,status,420);
-        Check(!s.renderPending&&ListView_GetItemCount(s.list)==1&&!wcsstr(status,L"incomplete"),"recovered History rows without a worker clear the incomplete feedback");FreeTool(s);
+        Check(!s.renderPending&&ListView_GetItemCount(s.list)==1&&!wcsstr(status,L"incomplete"),"recovered rows without a worker clear the incomplete feedback");FreeTool(s);
     }
     {
         // The result columns fill the list minus its own scroll bar. That bar follows the window's DPI; the old code multiplied the system-DPI width by the tool scale again.

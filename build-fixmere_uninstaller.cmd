@@ -21,7 +21,7 @@ set "STARTUP=Apps\startup-process"
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /c /Fo"%OUT%\\" ^
  "%STARTUP%\registry\startup_registry.cpp" "%STARTUP%\folders\startup_folders.cpp" "%STARTUP%\services\startup_services.cpp"
 if errorlevel 1 exit /b 1
-cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /I"%STARTUP%" /Fo"%OUT%\fixmere_uninstaller.obj" src\fixmere_uninstaller.cpp "%OUT%\fixmere_uninstaller.res" "%OUT%\startup_registry.obj" "%OUT%\startup_folders.obj" "%OUT%\startup_services.obj" /link uuid.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereUninstaller.exe"
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /I"%STARTUP%" /Fo"%OUT%\fixmere_uninstaller.obj" src\fixmere_uninstaller.cpp "%OUT%\fixmere_uninstaller.res" "%OUT%\startup_registry.obj" "%OUT%\startup_folders.obj" "%OUT%\startup_services.obj" /link /dependentloadflag:0x800 uuid.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereUninstaller.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /DFIXMERE_UNINSTALLER_PREVIEW /I"%STARTUP%" /Fo"%OUT%\fixmere_uninstaller-preview.obj" src\fixmere_uninstaller.cpp "%OUT%\fixmere_uninstaller.res" "%OUT%\startup_registry.obj" "%OUT%\startup_folders.obj" "%OUT%\startup_services.obj" /link uuid.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\FixmereUninstaller-preview.exe"
 exit /b %errorlevel%

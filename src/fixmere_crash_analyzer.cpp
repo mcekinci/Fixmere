@@ -265,16 +265,19 @@ void words(HDC dc,const std::wstring& value,RECT r,HFONT font,COLORREF colour,UI
 std::wstring shortCode(std::uint32_t code){const auto* k=lookup(code);return k?std::wstring(k->name):hex(code);}
 std::wstring causeText(const Crash& c){return c.cause.driver.empty()?std::wstring(L"Not named"):c.cause.driver;}
 
-void drawSummary(HDC dc,RECT area){
- HBRUSH ground=CreateSolidBrush(ui::ground);FillRect(dc,&area,ground);DeleteObject(ground);
+struct Cell {wchar_t glyph;std::wstring value,label;int tone;};
+std::array<Cell,4> summaryCells(){
  std::size_t logOnly=0;
  if(app.scan)for(const auto& c:app.scan->crashes)if(c.source==Source::LogOnly)++logOnly;
  const auto blue=blueScreens();
- struct Cell {wchar_t glyph;std::wstring value,label;int tone;};
- const Cell cells[]={{0xE7BA,app.busy?L"…":std::to_wstring(blue),blue==1?L"blue screen":L"blue screens",blue?3:1},
+ return {{{0xE7BA,app.busy?L"…":std::to_wstring(blue),blue==1?L"blue screen":L"blue screens",blue?3:1},
   {0xE787,std::to_wstring(blue-logOnly),L"with dump",0},
   {0xE90F,std::to_wstring(logOnly),L"event log only",0},
-  {0xE946,app.scan&&app.scan->eventsRead?std::to_wstring(app.scan->restarts):L"—",L"unexpected restarts",0}};
+  {0xE946,app.scan&&app.scan->eventsRead?std::to_wstring(app.scan->restarts):L"—",app.scan&&app.scan->restarts==1?L"unexpected restart":L"unexpected restarts",0}}};
+}
+void drawSummary(HDC dc,RECT area){
+ HBRUSH ground=CreateSolidBrush(ui::ground);FillRect(dc,&area,ground);DeleteObject(ground);
+ const auto cells=summaryCells();
  const int count=4,gap=ui::d(8),width=std::max(1,(static_cast<int>(area.right-area.left)-gap*(count-1))/count);
  for(int i=0;i<count;++i){const auto& c=cells[i];RECT t{area.left+i*(width+gap),area.top,i==count-1?area.right:area.left+i*(width+gap)+width,area.bottom};ui::roundRect(dc,t,ui::d(8),ui::white,ui::hairline());
   COLORREF tint,strong;ui::tone(c.tone,tint,strong);const int size=width<ui::d(200)?22:32;RECT disc{t.left+ui::d(10),t.top+ui::d(6),t.left+ui::d(10+size),t.top+ui::d(6+size)};ui::roundRect(dc,disc,ui::d(16),c.tone?tint:ui::tintSoft(),CLR_NONE);ui::glyph(dc,disc,c.glyph,c.tone?strong:ui::muted,14);
@@ -479,11 +482,14 @@ void refresh(){
  if(count){ListView_SetItemState(app.crashes,-1,0,LVIS_SELECTED|LVIS_FOCUSED);const int pick=static_cast<int>(std::min<std::size_t>(app.current,static_cast<std::size_t>(count-1)));ListView_SetItemState(app.crashes,pick,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);}
  const auto live=static_cast<std::size_t>(count)-blueScreens();
  setLabel(app.crashTitle,L"Newest first"+(live?L"   ·   Live kernel reports  "+std::to_wstring(live):std::wstring{}));
- setLabel(app.banner,app.scan&&!app.busy?app.scan->found.front():L"Reading");
+ setLabel(app.banner,app.scan&&!app.busy?app.scan->found.front():L"Reading");if(app.busy)ui::named(app.banner,L"Reading"); /* the last result was announced under this name */
+ std::wstring spoken;for(const auto& c:summaryCells())spoken+=(spoken.empty()?L"":L", ")+c.value+L" "+c.label;setLabel(app.summary,spoken);
  EnableWindow(app.save,app.scan&&!app.busy);std::size_t copyable=0;if(app.scan)for(const auto& c:app.scan->crashes)copyable+=c.source!=Source::LogOnly;
- EnableWindow(app.copy,app.scan&&!app.busy&&copyable&&!bench_log::lastFolder().empty());EnableWindow(app.rescan,!app.busy);
- showDrivers();for(HWND w:{app.summary,app.banner,app.crashes})InvalidateRect(w,nullptr,FALSE);status();
+ EnableWindow(app.copy,app.scan&&!app.busy&&copyable&&!bench_log::lastFolder().empty());EnableWindow(app.rescan,!app.busy);EnableWindow(app.windowsBox,!app.busy); /* a choice made while reading would be ignored */
+ showDrivers();for(HWND w:{app.summary,app.banner,app.crashes})InvalidateRect(w,nullptr,FALSE);status();ui::refocus(app.windowsBox);
 }
+// The result, said once to screen readers.
+void announceResult(){const auto& s=*app.scan;ui::announce(app.banner,(s.found.front()+(s.issues.empty()||s.issues.front()==s.found.front()?L"":L" "+s.issues.front())).c_str());}
 #ifdef FIXMERE_CRASH_ANALYZER_PREVIEW
 bool knowledgePreview=false,evidencePreview=false;
 #endif
@@ -533,7 +539,11 @@ void copyDumps(){
  for(const auto& c:app.scan->crashes){if(c.source==Source::LogOnly||c.path.empty())continue;WIN32_FILE_ATTRIBUTE_DATA a{};
   const bool found=GetFileAttributesExW(c.path.c_str(),GetFileExInfoStandard,&a)!=FALSE;
   if(found&&(static_cast<std::uint64_t>(a.nFileSizeHigh)<<32|a.nFileSizeLow)>(64ull<<20)){++large;continue;}
-  const auto name=c.path.substr(c.path.find_last_of(L'\\')+1);if(found&&CopyFileW(c.path.c_str(),(target+L"\\"+name).c_str(),TRUE))++copied;else{const DWORD error=GetLastError();++failed;if(!why)why=error;}}
+  const auto slash=c.path.find_last_of(L'\\');const auto name=c.path.substr(slash+1);
+  bool done=found&&CopyFileW(c.path.c_str(),(target+L"\\"+name).c_str(),TRUE);
+  /* LiveKernelReports and its subfolders can hold the same file name: the second one gets its folder's name in front */
+  if(found&&!done&&GetLastError()==ERROR_FILE_EXISTS&&slash&&slash!=c.path.npos){const auto up=c.path.find_last_of(L'\\',slash-1);if(up!=c.path.npos)done=CopyFileW(c.path.c_str(),(target+L"\\"+c.path.substr(up+1,slash-up-1)+L"-"+name).c_str(),TRUE)!=FALSE;}
+  if(done)++copied;else{const DWORD error=GetLastError();++failed;if(!why)why=error;}}
  if(!app.preview)bench_log::append(folder,{bench_log::now(),L"Fixmere Crash Analyzer",L"Copy dumps",target.substr(target.find_last_of(L"\\/")+1),L"",L"",std::to_wstring(copied)+L" copied"});
  say((failed?std::to_wstring(failed)+L" could not be copied (Windows error "+std::to_wstring(why)+L"). ":L"")+std::to_wstring(copied)+(copied==1?L" dump file copied to ":L" dump files copied to ")+target+(large?L". "+std::to_wstring(large)+L" over 64 MB left in place":L""));
 }
@@ -547,7 +557,7 @@ void layout(){
  const int bar=h-58,top=174,bottom=bar-10;ui::actionBar(app.window,bar);ui::place(app.save,pad,h-45,112,32);ui::place(app.copy,pad+120,h-45,112,32);ui::place(app.close,w-pad-90,h-45,90,32);
  ui::place(app.scanDetails,pad+244,h-45,156,32);
  ui::place(app.status,pad+408,h-49,std::max(1,w-pad-100-(pad+408)),40);
- const bool compact=!wide&&bottom-top<460&&(!selected()||selected()->modules.empty());
+ const bool compact=!wide&&bottom-top<460; /* a low window keeps the advice; the driver table needs more room */
  ShowWindow(app.drivers,compact?SW_HIDE:SW_SHOWNA);ShowWindow(app.driverTitle,compact?SW_HIDE:SW_SHOWNA);
  const int rail=wide?std::min(400,w*34/100):0,cardW=wide?w-2*pad-rail-10:w-2*pad,cardH=wide?bottom-top:compact?(app.scan&&app.scan->crashes.empty()?92:124):std::max(220,(bottom-top-10)*58/100);
  ui::clearCards(app.window);ui::card(app.window,pad,top,cardW,cardH);
@@ -564,7 +574,7 @@ void layout(){
  ui::place(app.suggested2,rx+14+first+6,ry+rh-32,std::max(1,std::min(linkWidth(app.suggested2),rw-34-first)),26);
  const auto fit=[](HWND list,std::initializer_list<int> fixed,int width){const int room=width-16-MulDiv(ui::scrollbarWidth(list),96,static_cast<int>(ui::dpi))-6;int used=0;for(int i:fixed)used+=i;int col=0;
   ListView_SetColumnWidth(list,col++,ui::d(std::max(140,room-used)));for(int i:fixed)ListView_SetColumnWidth(list,col++,ui::d(i));};
- fit(app.crashes,{200,cardW>=760?160:120,110,cardW>=760?120:0},cardW);fit(app.drivers,{cardW>=760?220:150,cardW>=760?120:0,96,110},cardW);
+ fit(app.crashes,{std::clamp(cardW-(cardW>=760?390:230)-190,200,360),cardW>=760?160:120,110,cardW>=760?120:0},cardW);fit(app.drivers,{cardW>=760?220:150,cardW>=760?120:0,96,110},cardW);
  ui::laidOut(app.window);
 }
 HWND makeList(HWND w,int id,const wchar_t* name,std::initializer_list<const wchar_t*> heads){
@@ -606,7 +616,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   if(!result){ /* the reading stopped: say so instead of "no crashes" */
    app.scan=std::make_unique<Scan>();app.scan->windows=ownWindows();app.scan->eventError=static_cast<DWORD>(a);
    app.scan->issues.push_back(L"The crash records could not be read (error "+std::to_wstring(a)+L"). Choose Read again.");app.scan->found=app.scan->issues;
-   refresh();return 0;
+   refresh();announceResult();return 0;
   }
   app.scan=std::move(result);
   if(app.dumpRoute){
@@ -617,10 +627,10 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
    if(found!=crashes.end())app.current=static_cast<std::size_t>(found-crashes.begin());
    app.dumpRoute=0;
   }
-  refresh();
+  refresh();announceResult();
   if(!app.scan->crashes.empty())ListView_EnsureVisible(app.crashes,static_cast<int>(app.current),FALSE);
   if(!app.preview){
-   bench_log::appendToLast({bench_log::now(),L"Fixmere Crash Analyzer",L"Crash review",app.scan->found.front(),L"",L"",std::to_wstring(blueScreens())+L" blue screens"});
+   bench_log::appendToLast({bench_log::now(),L"Fixmere Crash Analyzer",L"Crash review",app.scan->found.front(),L"",L"",std::to_wstring(blueScreens())+(blueScreens()==1?L" blue screen":L" blue screens")});
    // The findings board: the headline pattern. The same crashes reviewed again are saved once (newest crash in the key).
    const auto blue=blueScreens();
    const auto newest=app.scan->crashes.empty()?0:app.scan->crashes.front().time;
@@ -630,7 +640,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
   }
   return 0;}
  case WM_SIZE:layout();return 0;
- case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);layout();return 0;
+ case WM_DPICHANGED:ui::changeDpi(w,a,b);ui::symbolSize(ui::brandControl,28);ui::rowHeight(app.rows,{app.crashes,app.drivers},26);layout();return 0;
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);layout();return 0;
  case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(b);info->ptMinTrackSize=ui::minimumTrack(w,720,620);return 0;}
  case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:return ui::color(reinterpret_cast<HDC>(a),reinterpret_cast<HWND>(b));
@@ -696,6 +706,12 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=
  case WM_DESTROY:KillTimer(w,1);if(app.rows)ImageList_Destroy(app.rows);ui::clearCards(w);PostQuitMessage(0);return 0;
  }
  return DefWindowProcW(w,m,a,b);}
+// F5 presses Read again, when it can be pressed.
+bool rescanKey(const MSG& m){
+ if(m.message!=WM_KEYDOWN||m.wParam!=VK_F5)return false;
+ if(IsWindowEnabled(app.rescan))startScan();
+ return true;
+}
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR command,int){
  app.dumpRoute=tool_links::route(tool_links::Kind::Dump);
@@ -714,5 +730,5 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR command,int){
 #endif
  WNDCLASSW cls{};cls.hInstance=instance;cls.lpfnWndProc=windowProc;cls.hCursor=LoadCursorW(nullptr,IDC_ARROW);cls.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(1));cls.lpszClassName=L"Fixmere.Fixmere Crash Analyzer";RegisterClassW(&cls);
  HWND w=CreateWindowExW(WS_EX_CONTROLPARENT,cls.lpszClassName,app.preview?L"Fixmere - Crash Analyzer (preview, this user's rights)":L"Fixmere - Crash Analyzer",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,CW_USEDEFAULT,CW_USEDEFAULT,1180,800,nullptr,nullptr,instance,nullptr);
- if(!w)return 1;ui::initialSize(w,1180,800);ShowWindow(w,SW_SHOW);MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return 0;
+ if(!w)return 1;ui::initialSize(w,1180,800);ShowWindow(w,SW_SHOW);MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(rescanKey(msg))continue;if(!IsDialogMessageW(w,&msg)){TranslateMessage(&msg);DispatchMessageW(&msg);}}return 0;
 }

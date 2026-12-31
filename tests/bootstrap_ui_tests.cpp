@@ -154,7 +154,7 @@ static void setupWindow(bool uninstall){
  CHECK(!hasProgressBar(w)&&bootui::view&&!IsWindowVisible(bootui::view)&&!(GetWindowLongPtrW(bootui::view,GWL_STYLE)&WS_VISIBLE)); // the card appears only while it works
  CHECK(textOf(setup::primary)==(uninstall?L"Uninstall":L"Install")&&textOf(setup::secondary)==L"Cancel"&&GetPropW(setup::primary,L"FixmerePrimary")&&(GetPropW(setup::primary,L"FixmereDanger")!=nullptr)==uninstall);
  if(!uninstall)CHECK(setup::note.find(L"Unknown publisher")==std::wstring::npos);
- if(!uninstall)CHECK(textOf(setup::startBox)==L"Start menu shortcuts for five tools and the uninstaller");
+ if(!uninstall)CHECK(textOf(setup::startBox)==L"Create Start menu shortcuts for five tools and the uninstaller");
  if(uninstall)CHECK(textOf(setup::subText)==setup::root);
  CHECK(paints(w,setup::secondary,true)&&paints(w,setup::primary,false)); // the first-slot button is drawn with text and a border, not a blank box
  shot(w,uninstall?L"uninstall-choose.bmp":L"setup-choose.bmp");
@@ -164,6 +164,7 @@ static void setupWindow(bool uninstall){
  CHECK((GetWindowLongPtrW(bootui::view,GWL_STYLE)&WS_VISIBLE)&&!(GetWindowLongPtrW(setup::primary,GWL_STYLE)&WS_VISIBLE)&&rectIn(w,setup::secondary).left==ui::d(24)); // while it works only Cancel is left, in the first slot
  CHECK(gap(w,setup::secondary)<=ui::d(20));
  CHECK(paints(w,setup::secondary,true)&&IsWindowEnabled(setup::secondary));shot(w,uninstall?L"uninstall-working.bmp":L"setup-working.bmp");
+ CHECK(!SendMessageW(w,WM_QUERYENDSESSION,0,0));
  if(!uninstall){
   SendMessageW(w,WM_CLOSE,0,0);CHECK(canceled&&IsWindow(w));canceled=false;
   setup::beginFinishing();CHECK(!IsWindowEnabled(setup::secondary)&&bootui::job.title==L"Finishing Setup...");
@@ -184,6 +185,7 @@ static void setupWindow(bool uninstall){
   setup::retryIntegration=false;
  }
  bootui::job.permille=420;setup::Settle(false);CHECK(bootui::job.permille==420&&bootui::job.tone==progress_card::Bad&&bootui::job.title==L"Stopped"); // a stopped run keeps where it got to
+ if(!uninstall){SetWindowTextW(setup::pathBox,L"not a folder");setup::Go();CHECK(setup::phase==0&&IsWindowVisible(setup::pathBox)&&IsWindowEnabled(setup::primary)&&textOf(setup::primary)==L"Install"&&setup::wrongFolder);} // a wrong folder can be corrected
  setup::phase=0;setup::Layout();CHECK(paints(w,setup::secondary,true)&&paints(w,setup::primary,false)&&IsWindowEnabled(setup::secondary)&&IsWindowEnabled(setup::primary)); // back to choose: both drawn again
  for(const UINT dpi:{96u,120u,144u}){
   rescale(w,dpi);

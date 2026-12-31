@@ -46,9 +46,12 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
    hooks.add=[coordinator,withPublishers](const startup_ui::NewItem& item,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->add(item,operation),operation);};
    hooks.settle=[coordinator,withPublishers](const std::vector<startup_ui::Wish>& wishes,const std::shared_ptr<startup_ui::Operation>& operation){return withPublishers(coordinator->settle(wishes,operation),operation);};
    hooks.inspect=[coordinator,publishers](const startup_ui::Selection& selected,const std::shared_ptr<startup_ui::Operation>& operation){auto data=coordinator->inspect(selected,operation);publishers(data,operation);return data;};
+   hooks.openLocation=[&window](const std::wstring& file){return GetFileAttributesW(file.c_str())!=INVALID_FILE_ATTRIBUTES&&ui::showInFolder(window.hwnd(),file);};
    hooks.clipboard=[&window](const std::wstring& text){return native_clipboard::copy(window.hwnd(),text);};
   }
-  hooks.confirm=[&window](const std::wstring& message){return confirm(window.hwnd(),message,L"Confirm Fixmere Startup action");};
+  hooks.confirm=[&window](const std::wstring& message){ // the first line is the question
+   const auto end=message.find(L"\r\n"),rest=end==std::wstring::npos?end:message.find_first_not_of(L"\r\n",end);
+   return confirm(window.hwnd(),rest==std::wstring::npos?std::wstring():message.substr(rest),message.substr(0,end).c_str());};
   hooks.confirmClose=[&window](const std::wstring& message){return confirm(window.hwnd(),message,L"Close Fixmere Startup?");};
   if(!window.create(hooks))return 1;
   SetWindowTextW(window.hwnd(),options.preview?L"Fixmere - Startup (preview)":L"Fixmere - Startup");

@@ -22,6 +22,7 @@ static BOOL fixtureShellExecute(SHELLEXECUTEINFOW*){++restartRequests;return FAL
 #define ShellExecuteExW fixtureShellExecute
 #endif
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "ui_choice.hpp"
 #include "grouped_list.hpp"
 #include "wdiag_estimate.hpp"
@@ -187,19 +188,9 @@ progress_card::Card faceCard(){using namespace progress_card;Card c;const size_t
   else if(!app.running){step.state=Skipped;step.note=L"not run";}
   c.steps.push_back(step);}
  return c;}
-void showCard(){const auto c=faceCard();SetWindowTextW(app.card,progress_card::summary(c).c_str());InvalidateRect(app.card,nullptr,FALSE);if(app.running)progress_card::taskbarProgress(app.window,ULONGLONG(std::max(0,c.permille)),1000,TBPF_NORMAL);}
+void showCard(bool finished=false){const auto c=faceCard();const auto said=progress_card::summary(c);SetWindowTextW(app.card,said.c_str());if(finished)ui::announce(app.card,said.c_str());else ui::named(app.card,said.c_str());InvalidateRect(app.card,nullptr,FALSE);if(app.running)progress_card::taskbarProgress(app.window,ULONGLONG(std::max(0,c.permille)),1000,TBPF_NORMAL);}
 bool ranMemory(){for(auto& b:app.results)for(auto& t:b.findings.tests)if(t.name==L"Windows Memory Diagnostic")return true;return false;}
 // The Burn-in over time: processor temperature, clock and package power, each on its own scale; slowed moments shaded.
-void strokeLine(HDC dc,const std::vector<POINT>& points,COLORREF colour,DWORD style){
- if(points.size()<2)return;
- const LOGBRUSH brush{BS_SOLID,colour,0};
- const DWORD dash[]={DWORD(ui::d(7)),DWORD(ui::d(4))},dot[]={DWORD(ui::d(2)),DWORD(ui::d(4))};
- const DWORD* pattern=style==PS_DASH?dash:style==PS_DOT?dot:nullptr;
- HPEN pen=ExtCreatePen(PS_GEOMETRIC|PS_ENDCAP_FLAT|PS_JOIN_ROUND|(pattern?PS_USERSTYLE:PS_SOLID),
-  DWORD(std::max(1,ui::d(1))),&brush,pattern?2:0,pattern);
- if(!pen)return;
- auto old=SelectObject(dc,pen);Polyline(dc,points.data(),int(points.size()));SelectObject(dc,old);DeleteObject(pen);
-}
 void drawTimeline(DRAWITEMSTRUCT* d){
  HDC dc=d->hDC;RECT r=d->rcItem;HBRUSH paper=CreateSolidBrush(ui::white);FillRect(dc,&r,paper);DeleteObject(paper);
  const auto& t=app.timeline;if(t.size()<2)return;
@@ -211,20 +202,20 @@ void drawTimeline(DRAWITEMSTRUCT* d){
   RECT band{xAt(t[i].second),plot.top,(std::max)(xAt(t[end].second),xAt(t[i].second)+1),plot.bottom};FillRect(dc,&band,shade);i=end;}
  DeleteObject(shade);
  HPEN axis=CreatePen(PS_SOLID,1,RGB(222,228,234));auto oldPen=SelectObject(dc,axis);MoveToEx(dc,plot.left,plot.bottom-1,nullptr);LineTo(dc,plot.right,plot.bottom-1);SelectObject(dc,oldPen);DeleteObject(axis);
- struct Line {const wchar_t* name;COLORREF colour;float Point::* field;float scale;DWORD style;const wchar_t* format;};
- const Line lines[]={{L"Processor",RGB(178,74,32),&Point::cpu,1.f,PS_SOLID,L"%s %.0f–%.0f °C"},{L"Clock",RGB(37,92,170),&Point::mhz,1000.f,PS_DASH,L"%s %.2f–%.2f GHz"},{L"Package",RGB(22,122,110),&Point::watts,1.f,PS_DOT,L"%s %.0f–%.0f W"}};
+ struct Line {const wchar_t* name;graph::Metric metric;float Point::* field;float scale;graph::Dash dash;const wchar_t* format;};
+ const Line lines[]={{L"Processor",graph::Metric::Temperature,&Point::cpu,1.f,graph::Dash::Solid,L"%s %.0f–%.0f °C"},{L"Clock",graph::Metric::Cpu,&Point::mhz,1000.f,graph::Dash::Dashed,L"%s %.2f–%.2f GHz"},{L"Package",graph::Metric::Power,&Point::watts,1.f,graph::Dash::Dotted,L"%s %.0f–%.0f W"}};
  auto oldFont=SelectObject(dc,ui::captionFont?ui::captionFont:ui::body);SetBkMode(dc,TRANSPARENT);int left=r.left+ui::d(2);
  const size_t step=(std::max<size_t>)(1,t.size()/size_t((std::max)(LONG(1),plot.right-plot.left)));
  for(const auto& line:lines){
   float lo=1e9f,hi=-1e9f;for(const auto& p:t)if(p.*line.field>0){lo=(std::min)(lo,p.*line.field);hi=(std::max)(hi,p.*line.field);}
   if(hi<lo)continue;
   const float low=hi-lo<1?lo-1:lo,high=hi-lo<1?hi+1:hi;
-  std::vector<POINT> points;
-  for(size_t i=0;i<t.size();i+=step)if(t[i].*line.field>0)points.push_back({xAt(t[i].second),plot.bottom-1-LONG(double(plot.bottom-plot.top-2)*double(t[i].*line.field-low)/double(high-low))});
-  const COLORREF colour=ui::highContrast?GetSysColor(COLOR_WINDOWTEXT):line.colour;strokeLine(dc,points,colour,line.style);
+  graph::Trace trace;
+  for(size_t i=0;i<t.size();i+=step)if(t[i].*line.field>0)trace.add(xAt(t[i].second),plot.bottom-1-double(plot.bottom-plot.top-2)*double(t[i].*line.field-low)/double(high-low));
+  const COLORREF colour=graph::colour(line.metric);graph::line(dc,plot.bottom,trace,{colour,line.dash,false,false}); /* no fill: three scales, and the shade already means slowed */
   wchar_t text[96];swprintf_s(text,line.format,line.name,double(lo/line.scale),double(hi/line.scale));
   const LONG mid=r.top+ui::d(9);
-  strokeLine(dc,{{left,mid},{left+ui::d(24),mid}},colour,line.style);left+=ui::d(28);
+  graph::sample(dc,left,mid,ui::d(24),colour,line.dash);left+=ui::d(28);
   SetTextColor(dc,ui::ink);RECT label{left,r.top,r.right,r.top+ui::d(20)};DrawTextW(dc,text,-1,&label,DT_SINGLELINE|DT_VCENTER|DT_CALCRECT);label.bottom=r.top+ui::d(20);DrawTextW(dc,text,-1,&label,DT_SINGLELINE|DT_VCENTER);left=label.right+ui::d(18);}
  SetTextColor(dc,ui::muted);RECT note{left,r.top,r.right,r.top+ui::d(20)};DrawTextW(dc,L"Shaded: slowed by heat or Windows' speed limit",-1,&note,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS);
  SelectObject(dc,oldFont);}
@@ -450,7 +441,8 @@ const CardFace cardFaces[presetCount]={{0xE945,L"CPU, memory and disks"},{0xE9D9
 std::wstring cardTime(int index){
  if(index==stabilityTask)return L"1, 4 or 8 h";if(index==custom)return L"You choose";
  double total=0;size_t tests=0;for(int c=0;c<componentCount;++c)if(presets[index].use[c])for(auto& p:app.choices)if(p.id==presets[index].ids[c]&&p.available){const double seconds=estimateSeconds(p.id);total=seconds<0||total<0?-1:total+seconds;tests+=p.expectedNativeNames.size();}
- return estimateText(total)+(tests&&index!=thermalTask?L"  \u00b7  "+std::to_wstring(tests)+L" tests":std::wstring());}
+ std::wstring time=estimateText(total);if(time.rfind(L"about ",0)==0)time.erase(0,6); /* the Start button says "about"; the card has no room for it */
+ return time+(tests&&index!=thermalTask?L"  \u00b7  "+std::to_wstring(tests)+L" tests":std::wstring());}
 void drawCard(DRAWITEMSTRUCT* d,int index){HDC dc=d->hDC;RECT r=d->rcItem;const bool chosen=GetPropW(d->hwndItem,L"FixmereSelected")!=nullptr,focus=(d->itemState&ODS_FOCUS)&&!(d->itemState&ODS_NOFOCUSRECT),off=(d->itemState&ODS_DISABLED)!=0;
  HBRUSH ground=CreateSolidBrush(ui::tokenColor(ui::white,COLOR_WINDOW));FillRect(dc,&r,ground);DeleteObject(ground);
  RECT box=r;InflateRect(&box,-1,-1);ui::roundRect(dc,box,ui::d(8),ui::choiceFill(chosen,d),chosen?ui::accent:ui::hairline(),chosen?2.f:1.f);
@@ -489,12 +481,12 @@ struct Heat {
 #ifndef FACE_DIAGNOSTICS_UI_TEST
    std::unique_ptr<temps::Processor> processor;
    const auto targets=temps::processors();
-   std::vector<int> cores;int cpu=-1,gpu=-1,disk=-1;
+   std::vector<int> cores;int cpu=-1,gpu=-1;temps::DriveHeat disk;
    for(unsigned tick=0;!stopped;++tick){auto& s=wdiag_live::live;
     if(!processor&&tick%5==0){auto fresh=std::make_unique<temps::Processor>();if(fresh->start())processor=std::move(fresh);}
     if(processor){bool hot=false;if(!processor->read(cpu,hot))cpu=-1;
      if(tick%2==0&&s.kind.load()==wdiag_live::Kind::Cpu){processor->cores(cores,targets,s.lanes.load());s.coreTemperatures(cores);}}
-    if(tick%5==0)gpu=temps::graphics();if(tick%15==0)disk=temps::drives();s.temperatures(cpu,gpu,disk);
+    if(tick%5==0)gpu=temps::graphics();if(tick%15==0)disk=temps::drives();s.temperatures(cpu,gpu,disk.celsius,disk.nvme);
     for(int i=0;i<10&&!stopped;++i)Sleep(100);
    }
 #endif
@@ -521,9 +513,12 @@ DWORD WINAPI worker(void* context){std::unique_ptr<Job> job(static_cast<Job*>(co
  PostMessageW(job->target,doneMessage,stopped,0);return 0;}
 // Before a Burn-in: PawnIO gives the processor temperature. When it is missing, the technician decides; WDIAG installs it
 // on the worker and removes it when it closes, unless "keep" is ticked.
+#ifdef FACE_DIAGNOSTICS_UI_TEST
+bool fixtureHeat=true,fixtureNewJob=false;
+#endif
 bool askHeat(bool& install,bool& keep){install=keep=false;
 #ifdef FACE_DIAGNOSTICS_UI_TEST
- return true;
+ return fixtureHeat;
 #else
  const bool hasPlan=!app.plan.empty();
 #ifdef _WIN64
@@ -573,9 +568,17 @@ void closeWindow(){
  else DestroyWindow(app.window);
 }
 // The repaste sequence: a job's first Thermal check is its Before run; the one after the paste work is compared with it.
-bool askThermalRole(){
-#ifdef FACE_DIAGNOSTICS_UI_TEST
+// A new job starts: the old Before run stays in the saved runs and this run takes its place.
+bool replaceBefore(){
+ const auto folder=burnin::folder();const std::filesystem::path first=std::filesystem::path(folder)/L"first.txt";burnin::Summary before;if(!burnin::readRun(first,before))return true;
+ const auto kept=burnin::archivePath(folder,before.when);burnin::Summary saved;
+ if(!burnin::readRun(kept,saved)&&!burnin::saveText(kept.wstring(),burnin::encode(before))){SetWindowTextW(app.stage,L"The old Before run could not be kept, so it was not replaced.");return false;}
+ std::error_code e;std::filesystem::remove(first,e);if(e){SetWindowTextW(app.stage,L"The old Before run could not be replaced.");return false;}
  return true;
+}
+bool askThermalRole(bool& newJob){newJob=false;
+#ifdef FACE_DIAGNOSTICS_UI_TEST
+ newJob=fixtureNewJob;return true;
 #else
  const auto folder=burnin::folder();if(folder.empty())return true;const std::filesystem::path first=std::filesystem::path(folder)/L"first.txt";burnin::Summary before;if(!burnin::readRun(first,before))return true;
  const auto date=burnin::runDate(before.when);const std::wstring after=L"After the paste work\nCompare with the Before run of "+std::wstring(date.begin(),date.end())+L".";
@@ -583,9 +586,7 @@ bool askThermalRole(){
  TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION|TDF_USE_COMMAND_LINKS;c.pszWindowTitle=L"WDIAG";c.pszMainIcon=TD_INFORMATION_ICON;
  c.pszMainInstruction=L"Which Thermal check is this?";c.cButtons=2;c.pButtons=buttons;c.nDefaultButton=1001;c.dwCommonButtons=TDCBF_CANCEL_BUTTON;
  const int pressed=ui::askChoice(c,{{{1001,0xE73E},{1002,0xE710}}});if(pressed!=1001&&pressed!=1002)return false;
- if(pressed==1002){const auto kept=burnin::archivePath(folder,before.when);burnin::Summary saved;
-  if(!burnin::readRun(kept,saved)&&!burnin::saveText(kept.wstring(),burnin::encode(before))){SetWindowTextW(app.stage,L"The old Before run could not be kept, so it was not replaced.");return false;}
-  std::error_code e;std::filesystem::remove(first,e);if(e){SetWindowTextW(app.stage,L"The old Before run could not be replaced.");return false;}}
+ newJob=pressed==1002;
  return true;
 #endif
 }
@@ -598,18 +599,19 @@ void start(){if(app.running||app.cleaning||app.closing||app.pawnGate.held()||app
    if(!room){SetWindowTextW(app.stage,L"Enter room temperature in degrees Celsius, or leave it blank.");SetFocus(app.roomEdit);return;}
   }
  }
- if(thermalSelected()&&!askThermalRole())return;
+ bool newJob=false;
+ if(thermalSelected()&&!askThermalRole(newJob))return;
  const DWORD access=app.pawnGate.acquire(0);
  if(access!=WAIT_OBJECT_0){
-  SetWindowTextW(app.stage,access==WAIT_TIMEOUT?L"PawnIO cleanup or diagnostics in progress. Retry Start.":L"Could not reserve PawnIO. Retry Start.");return;}
- bool installPawn=false,keepPawn=false;if(!askHeat(installPawn,keepPawn)){app.pawnGate.release();return;}
+  SetWindowTextW(app.stage,access==WAIT_TIMEOUT?L"Fixmere Sensors or another WDIAG is using PawnIO. Close it, then press Start.":L"Could not reserve PawnIO. Retry Start.");return;}
+ bool installPawn=false,keepPawn=false;if(!askHeat(installPawn,keepPawn)||(newJob&&!replaceBefore())){app.pawnGate.release();return;} /* the Before run is replaced only once nothing can be cancelled anymore */
  app.cancel=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!app.cancel){app.pawnGate.release();SetWindowTextW(app.stage,L"Could not create the cancellation event. Retry.");return;}
  app.jobId=job_findings::currentJob();
  app.results.clear();app.timeline.clear();app.verdict.clear();app.finished=false;app.stopped=false;wdiag_live::live.temperatures(-1,-1,-1);app.report.clear();app.started=GetTickCount64();app.ended=0;app.testIndex=app.testCount=0;app.now.clear();auto* job=new Job{app.plan,app.window,app.cancel,installPawn,keepPawn,room};
  setRunning(true);SetWindowTextW(app.step3,L"Findings");SetWindowTextW(app.stage,L"Stop ends the current test; finished batches keep their findings.");SetWindowTextW(app.details,L"Diagnostics are running. Findings appear batch by batch.");fillList(false);
  app.thread=CreateThread(nullptr,0,worker,job,0,nullptr);if(!app.thread){delete job;app.pawnGate.release();CloseHandle(app.cancel);app.cancel=nullptr;setRunning(false);rebuildPlan();SetWindowTextW(app.stage,L"Could not start the diagnostic worker. Retry.");return;}
- SetThreadExecutionState(ES_CONTINUOUS|ES_SYSTEM_REQUIRED);SetTimer(app.window,1,500,nullptr);showCard();} // long Thorough runs must not be cut by sleep
-void finish(bool stopped){app.pawnGate.release();app.stopped=stopped;if(app.thread){CloseHandle(app.thread);app.thread=nullptr;}if(app.cancel){CloseHandle(app.cancel);app.cancel=nullptr;}KillTimer(app.window,1);SetThreadExecutionState(ES_CONTINUOUS);app.ended=GetTickCount64();app.finished=true;app.scroll=0;
+ stay_awake::set(true);SetTimer(app.window,1,500,nullptr);showCard();} // long Thorough runs must not be cut by sleep
+void finish(bool stopped){app.pawnGate.release();app.stopped=stopped;if(app.thread){CloseHandle(app.thread);app.thread=nullptr;}if(app.cancel){CloseHandle(app.cancel);app.cancel=nullptr;}KillTimer(app.window,1);stay_awake::set(false);app.ended=GetTickCount64();app.finished=true;app.scroll=0;
  const auto count=countOutcomes();const bool incomplete=count.incomplete||app.results.size()<app.plan.size();
  app.outcome=count.stopped?L"Stopped. Unfinished batches have no result.":count.failed?L"Finished: a test failed":count.timedOut?L"Finished: a batch timed out":incomplete?L"Finished with incomplete coverage":count.warned?L"Finished with warnings":L"All batches passed";
   app.outcomeTone=count.failed?progress_card::Bad:count.stopped||count.timedOut||incomplete||count.warned?progress_card::Warn:progress_card::Good;SetWindowTextW(app.stage,L"");
@@ -627,7 +629,8 @@ void finish(bool stopped){app.pawnGate.release();app.stopped=stopped;if(app.thre
   }
   ui::choose(app.profilePills,componentCount,-1);
   if(thermalSelected())reloadThermalRuns();
-  {wdiag_verdict::Verdict verdict;for(auto& b:app.results)for(auto& t:b.findings.tests)verdict.add(t);
+  {wdiag_verdict::Verdict verdict;for(auto& b:app.results)for(auto& t:b.findings.tests)
+    if(!wdiag::optionalTemperature(b.profile,t)||t.state==TestState::Passed||t.state==TestState::Warning||t.state==TestState::Failed)verdict.add(t); // an optional temperature counts only when it was read
    if(verdict.any()){verdict.when=burnin::wallClock();app.verdict=verdict.line();std::wstring previous;
     const auto folder=burnin::folder();
     if(!folder.empty()){
@@ -654,7 +657,7 @@ void finish(bool stopped){app.pawnGate.release();app.stopped=stopped;if(app.thre
    ListView_SetItemState(app.list,row,LVIS_SELECTED,LVIS_SELECTED);
    if(selectedFinding())break;
   }
-  showFindingDetails();layout();showCard();SetFocus(app.results.empty()?app.list:app.profilePills[0]);
+  showFindingDetails();layout();showCard(true);SetFocus(app.results.empty()?app.list:app.profilePills[0]);
 #ifndef FACE_DIAGNOSTICS_UI_TEST
  for(auto& b:app.results)for(auto& t:b.findings.tests)if(t.name==L"Temperature"&&t.detail.find(L"Saved as the Before run")!=std::wstring::npos){
   TASKDIALOGCONFIG c{};c.cbSize=sizeof(c);c.hwndParent=app.window;c.dwFlags=TDF_ALLOW_DIALOG_CANCELLATION;c.pszWindowTitle=L"WDIAG";c.pszMainIcon=TD_INFORMATION_ICON;c.dwCommonButtons=TDCBF_OK_BUTTON;
@@ -719,7 +722,7 @@ LRESULT CALLBACK windowProc(HWND window,UINT message,WPARAM wParam,LPARAM lParam
    }
   }
   if(LRESULT drawn=0;grouped::drawStatus(lParam,drawn,app.list,1,[](int row){wchar_t t[32]{};ListView_GetItemText(app.list,row,1,t,32);const std::wstring s=t;return s==L"Passed"||s==L"Done"?1:s==L"Failed"||s==L"Timed out"||s==L"Unavailable"?3:s==L"Warning"||s==L"Canceled"?2:s==L"Running"||s==L"In progress"?0:s.empty()?-1:-2;}))return drawn;break;case WM_SIZE:if(app.list)layout();return 0;
- case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(lParam);MONITORINFO monitor{sizeof(monitor)};RECT work{};if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor))work=monitor.rcWork;else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);info->ptMinTrackSize={std::min<LONG>(ui::d(760),work.right-work.left),std::min<LONG>(ui::d(320),work.bottom-work.top)};return 0;}
+ case WM_GETMINMAXINFO:{auto info=reinterpret_cast<MINMAXINFO*>(lParam);MONITORINFO monitor{sizeof(monitor)};RECT work{};if(GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&monitor))work=monitor.rcWork;else SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);info->ptMinTrackSize={std::min<LONG>(ui::d(950),work.right-work.left),std::min<LONG>(ui::d(320),work.bottom-work.top)};return 0;}
  case WM_VSCROLL:{SCROLLINFO si{sizeof(si),SIF_ALL};GetScrollInfo(window,SB_VERT,&si);int next=app.scroll;switch(LOWORD(wParam)){case SB_LINEUP:next-=28;break;case SB_LINEDOWN:next+=28;break;case SB_PAGEUP:next-=int(si.nPage);break;case SB_PAGEDOWN:next+=int(si.nPage);break;case SB_THUMBTRACK:next=si.nTrackPos;break;case SB_TOP:next=0;break;case SB_BOTTOM:next=app.content;break;}scrollTo(next);return 0;}
  case WM_MOUSEWHEEL:{UINT lines=3;SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);scrollTo(app.scroll-app.wheel.distance(GET_WHEEL_DELTA_WPARAM(wParam),lines,app.view));return 0;}
  case WM_DPICHANGED:ui::changeDpi(window,wParam,lParam);layout();return 0;
@@ -812,7 +815,7 @@ HWND createWindow(HINSTANCE instance){WNDCLASSW klass{};klass.hInstance=instance
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR,int show){ui::awareness();CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE); /* taskbar progress */INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES};InitCommonControlsEx(&controls);HWND window=createWindow(instance);if(!window)return 2;ui::initialSize(window,1020,860);ShowWindow(window,show);startCleanup();MSG message{};while(GetMessageW(&message,nullptr,0,0)>0){const HWND previousFocus=GetFocus();if(!IsDialogMessageW(window,&message)){TranslateMessage(&message);DispatchMessageW(&message);}if(GetFocus()!=previousFocus)showFocus();}ui::cleanup();return 0;}
 #else
 #include <cstdio>
-namespace face {extern RunState fixtureBatchState;extern bool fixtureStopBetweenBatches;}
+namespace face {extern RunState fixtureBatchState;extern bool fixtureStopBetweenBatches;extern const char* fixtureTemperature;}
 static HANDLE fixtureCleanupGate=nullptr;
 static void pumpUntil(bool close=false,bool cleanup=false){ULONGLONG start=GetTickCount64();while(GetTickCount64()-start<5000){MSG message{};while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){TranslateMessage(&message);DispatchMessageW(&message);}if(close?!IsWindow(app.window):cleanup?!app.cleaning:!app.running)return;Sleep(5);}}
 // No two placed controls may overlap, and no wrapped text may be cut off.
@@ -855,8 +858,8 @@ int main(){
    check(WaitForSingleObject(held,1000)==WAIT_OBJECT_0,"mock removal owns the named gate");
    const auto began=GetTickCount64();SendMessageW(window,WM_COMMAND,startId,0);
    wchar_t status[128]{};GetWindowTextW(app.stage,status,128);
-   check(!app.running&&IsWindowEnabled(app.start)&&GetTickCount64()-began<1000&&std::wstring(status).find(L"PawnIO cleanup")!=std::wstring::npos,
-    "Start stays responsive and shows a retry message while another owner holds the PawnIO gate");
+   check(!app.running&&IsWindowEnabled(app.start)&&GetTickCount64()-began<1000&&std::wstring(status).find(L"Fixmere Sensors")!=std::wstring::npos,
+    "Start stays responsive and names Fixmere Sensors while another owner holds the PawnIO gate");
    SetEvent(release);removal.join();
    if(app.running)pumpUntil();
    start();
@@ -918,11 +921,14 @@ int main(){
   s.begin(wdiag_live::Kind::Cpu,2);s.set(1,wdiag_live::NotLoaded);int tone=0;check(app.monitor.headline(s,GetTickCount64(),tone)==L"1 processor could not be loaded"&&tone==2,"the live view names a processor that was not loaded");
   app.monitor.reset();s.begin(wdiag_live::Kind::Cpu,4,1000);s.cpu=56;
   app.monitor.sample(s,s.began.load()+500);app.monitor.paint(dc,RECT{0,0,900,200},s,s.began.load()+500);
-  check(GetPixel(dc,897,200-ui::d(2)-LONG(0.4*(ui::d(38)-ui::d(2))))!=ui::tokenColor(ui::white,COLOR_WINDOW),"first idle temperature paints a marker before any work");
+  const auto drawn=[&](graph::Metric metric){int n=0;for(int y=0;y<200;++y)for(int x=0;x<900;++x)n+=GetPixel(dc,x,y)==graph::colour(metric);return n;};
+  check(drawn(graph::Metric::Temperature)>4&&!drawn(graph::Metric::Cpu)&&!drawn(graph::Metric::Power),"first idle temperature paints its dot before any work, and nothing else has a line");
   app.monitor.reset();s.begin(wdiag_live::Kind::Cpu,4,1000);s.cpu=-1;s.verified(0);
   app.monitor.sample(s,s.began.load()+500);app.monitor.paint(dc,RECT{0,0,900,200},s,s.began.load()+500);
-  const int chartBottom=200-ui::d(2),chartHeight=ui::d(38)-ui::d(2);
-  check(GetPixel(dc,897,chartBottom-1-LONG(chartHeight/1.15))!=ui::tokenColor(ui::white,COLOR_WINDOW),"the first positive work sample paints a visible point");
+  check(drawn(graph::Metric::Cpu)>4&&!drawn(graph::Metric::Temperature),"the first positive work sample paints a visible point");
+  s.watts=45;s.temperatures(-1,-1,-1);app.monitor.sample(s,s.began.load()+1000);app.monitor.paint(dc,RECT{0,0,900,200},s,s.began.load()+1000);
+  check(drawn(graph::Metric::Power)>4,"the power that was read has its own card, and a temperature reading does not clear it");
+  s.begin(wdiag_live::Kind::Cpu,4,1000);check(s.watts==-1,"the next test starts without the last power reading");
   app.monitor.reset();
   s.begin(wdiag_live::Kind::Cpu,4,1000);s.mhz=3100;s.cpu=56;s.gpu=48;s.heat[0]=55;s.set(0,wdiag_live::Active);s.verified(0);app.monitor.sample(s,GetTickCount64()+3000);app.monitor.paint(dc,RECT{0,0,900,200},s,GetTickCount64());
   {const auto line=app.monitor.measured(s);check(line.find(L"CPU 56 \u00b0C")!=std::wstring::npos&&line.find(L"GPU 48 \u00b0C")!=std::wstring::npos&&line.find(L"drive")==std::wstring::npos&&line.find(L"3.10 GHz")!=std::wstring::npos,"the live view shows the temperatures that were read, and only those");}
@@ -1013,6 +1019,26 @@ int main(){
   check(app.stopped&&app.results.size()==1,"Full stops after the first completed profile");
   runFull(false);
   check(previousFull(),"Full after stopped Full still compares with completed Full");
+  {
+   // A Stability run without a processor temperature: the other checks passed, so the verdict does not call cooling incomplete.
+   choosePreset(stabilityTask);SendMessageW(app.combos[4],CB_SETCURSEL,2,0);SendMessageW(window,WM_COMMAND,MAKEWPARAM(componentId+4,CBN_SELCHANGE),reinterpret_cast<LPARAM>(app.combos[4]));
+   auto four=std::find_if(app.choices.begin(),app.choices.end(),[](const Profile& p){return p.id==ProfileId::Burn4Hours;});
+   app.plan={*four};face::fixtureTemperature="Skipped";start();pumpUntil();
+   check(app.outcome==L"All batches passed"&&app.verdict==L"CPU passed","an optional temperature that was not read stays out of the verdict");
+   face::fixtureTemperature="Warning";app.plan={*four};start();pumpUntil();
+   check(app.verdict==L"CPU passed \x00B7 Cooling warning","a temperature warning stays in the verdict");
+  }
+  {
+   // "A new job", then Cancel at the last question: nothing ran, so the Before run stays.
+   const auto first=std::filesystem::path(burnin::folder())/L"first.txt";
+   burnin::Summary before;before.valid=true;before.when=133444736000000000ull;before.mhz=3000;
+   check(burnin::saveText(first.wstring(),burnin::encode(before)),"fixture saves a Before run");
+   choosePreset(thermalTask);fixtureNewJob=true;fixtureHeat=false;start();
+   check(!app.running&&std::filesystem::exists(first),"cancelling the start keeps the Before run");
+   fixtureHeat=true;start();fixtureNewJob=false;
+   check(!std::filesystem::exists(first)&&std::filesystem::exists(burnin::archivePath(burnin::folder(),before.when)),"a new job keeps the old Before run in the saved runs");
+   pumpUntil();
+  }
   choosePreset(thermalTask);start();pumpUntil();
   check(app.results.size()==1&&app.results[0].findings.complete&&!previousFull(),
         "Thermal completes with its own profile baseline");
@@ -1023,7 +1049,10 @@ int main(){
  }
  face::fixtureBatchState=RunState::Completed;
  choosePreset(0);SendMessageW(app.combos[3],CB_SETCURSEL,1,0);SendMessageW(window,WM_COMMAND,MAKEWPARAM(componentId+3,CBN_SELCHANGE),reinterpret_cast<LPARAM>(app.combos[3]));
+ static int announced;announced=0;
+ const HWINEVENTHOOK hook=SetWinEventHook(0x8019,0x8019,GetModuleHandleW(nullptr),[](HWINEVENTHOOK,DWORD,HWND w,LONG,LONG,DWORD,DWORD){if(w==app.card)++announced;},GetCurrentProcessId(),0,WINEVENT_INCONTEXT);
  face::fixtureStopBetweenBatches=true;start();pumpUntil();face::fixtureStopBetweenBatches=false;
+ {wchar_t said[256]{};GetWindowTextW(app.card,said,256);check(hook&&announced==1&&std::wstring(said).find(L"Stopped")!=std::wstring::npos,"the end of a run is announced once, with its outcome");}UnhookWinEvent(hook);
  check(app.finished&&app.results.size()==1&&app.results[0].findings.complete&&app.outcome.find(L"Stopped")==0&&!app.report.empty(),"Stop between batches retains completed findings and reports Stopped");
  SendMessageW(window,WM_COMMAND,newCheckId,0);
  SendMessageW(app.combos[1],CB_SETCURSEL,1,0);SendMessageW(window,WM_COMMAND,MAKEWPARAM(componentId+1,CBN_SELCHANGE),reinterpret_cast<LPARAM>(app.combos[1]));check(app.report.empty()&&!IsWindowEnabled(app.copy)&&!IsWindowEnabled(app.save),"changing the plan clears stale report exports");check(!app.ran&&!(GetWindowLongPtrW(app.card,GWL_STYLE)&WS_VISIBLE),"changing the plan hides the finished run card");check(app.preset==custom&&!IsWindowEnabled(app.start),"choosing an unavailable batch switches to Custom and disables Start");

@@ -54,6 +54,10 @@ int main(){
  check(area(ispCard,AreaId::Internet).grade==Grade::Problem&&area(ispCard,AreaId::Gateway).grade==Grade::Good,"ISP run: only the internet fails");
  check(ispFindings.size()==1&&ispFindings[0].cause==L"internet provider or line"&&anyStep(&ispFindings[0],L"Contact the internet provider")&&ispFindings[0].confidence==Confidence::Recurring,"ISP run: provider steps, recurring");
  check(fitness(isp,r,ispCard)[static_cast<int>(Use::General)].grade==Grade::Problem,"an internet drop is noticed in general use");
+ // Many routers and firewalls never answer ping: that is not an outage.
+ const auto silent=run([](int,Tick& x){x.ping=-1.0;x.internet=-1.0;});const auto silentCard=scorecard(silent,r);
+ check(area(silentCard,AreaId::Gateway).grade==Grade::NotMeasured&&area(silentCard,AreaId::Internet).grade==Grade::NotMeasured&&
+  fitness(silent,r,silentCard)[static_cast<int>(Use::General)].grade==Grade::Good,"a network that never answers ping does not fail general use");
  // A network driver over the limit three times, with no network trouble.
  const auto drv=run([](int t,Tick& x){if(t==20||t==60||t==100)x.dpc=3000.0;});
  const auto drvCard=scorecard(drv,r);const auto drvFindings=findings(drv,r,drvCard);const auto drvFit=fitness(drv,r,drvCard);
@@ -88,8 +92,8 @@ int main(){
  check(area(dellCard,AreaId::Cpu).grade>=Grade::Watch&&area(dellCard,AreaId::Storage).grade==Grade::Good&&!find(dellFindings,AreaId::Storage),"Dell capture: CPU and storage agree across findings and scorecard");
  const auto* diskFinding=find(diskFindings,AreaId::Storage);
  check(diskFinding&&std::count_if(diskFinding->steps.begin(),diskFinding->steps.end(),[](const auto& step){return has(step,L"firmware");})==1,"storage advice mentions drive firmware once");
- const auto detail=secondDetails(dell.seconds()[0],0);
- check(detail[0]==L"0:00"&&has(detail[1],L"15.1 ms")&&has(detail[2],L"iaStorVD.sys")&&has(detail[2],L"ACPI.sys")&&has(detail[3],L"lost")&&has(detail[3],L"42.0 ms")&&has(detail[4],L"79%")&&has(detail[4],L"65%")&&has(detail[5],L"CPU held back"),"Dell capture: tooltip data");
+ const auto detail=secondDetails(dell,0);
+ check(detail[0]==L"0:00"&&has(detail[1],L"15.1 ms")&&has(detail[2],L"iaStorVD.sys")&&has(detail[2],L"ACPI.sys")&&has(detail[3],L"Gateway does not answer ping")&&has(detail[3],L"42.0 ms")&&has(detail[4],L"79%")&&has(detail[4],L"65%")&&has(detail[5],L"CPU held back"),"Dell capture: tooltip data");
  check(chartSecond(10,10,110,130.0,130)==std::size_t{0}&&chartSecond(60,10,110,130.0,130)==std::size_t{65}&&chartSecond(110,10,110,130.0,130)==std::size_t{129}&&!chartSecond(9,10,110,130.0,130)&&!chartSecond(60,10,110,130.0,3),"chart hit test");
  const auto dominant=run([](int t,Tick& x){if(t%12==0){x.wake=4500.0;x.dpc=2800.0;x.driver=L"storport.sys";}});
  const auto dominantFindings=findings(dominant,r,scorecard(dominant,r));
@@ -97,6 +101,17 @@ int main(){
  const auto closeDriver=run([](int t,Tick& x){if(t%12==0){x.wake=4500.0;x.dpc=2800.0;x.driver=L"storport.sys";}if(t==59)x.isr=2400.0;});
  const auto closeFindings=findings(closeDriver,r,scorecard(closeDriver,r));
  check(find(closeFindings,AreaId::Wake)&&find(closeFindings,AreaId::Wake)->cause!=L"storage driver","driver peak needs a clear lead");
+ // One delay over the limit in a run with many short storage events is seen once, not recurring.
+ Stats busyDisk;for(int t=0;t<60;++t)busyDisk.add(Kind::Wake,t,300.0);
+ busyDisk.add(Kind::Dpc,5.0,1200.0,L"storport.sys");
+ for(int t=20;t<50;t+=2)for(int n=0;n<20;++n)busyDisk.add(Kind::Dpc,t+0.01*n,100.0,L"storport.sys");
+ const auto busyFindings=findings(busyDisk,r,scorecard(busyDisk,r));const auto* once=find(busyFindings,AreaId::Storage);
+ check(once&&once->confidence==Confidence::Once,"many short storage events do not make one delay recurring");
+ // Twenty losses past the router and one with it: the provider stays the likely cause.
+ Stats line;for(int t=0;t<60;++t){line.addPing(t,t==50?-1.0:2000.0);line.addInternetPing(t,(t<20||t==50)?-1.0:20000.0);}
+ const auto lineFindings=findings(line,r,scorecard(line,r));const auto* web=find(lineFindings,AreaId::Internet);
+ check(web&&web->cause==L"internet provider or line","one local second does not outweigh twenty past the router");
+ check(has(secondDetails(line,50)[3],L"Gateway lost  |  Internet lost"),"a router that answers elsewhere is reported as lost");
  // Jitter on the internet line.
  const auto jumpy=run([](int t,Tick& x){x.internet=t%2?20000.0:60000.0;});check(jumpy.internetJitter()==40000.0&&has(area(scorecard(jumpy,r),AreaId::Internet).value,L"jitter 40.0 ms"),"internet jitter is measured");
  // The kept summary and the comparison with the last run.
@@ -105,6 +120,7 @@ int main(){
  check(!parse(L"something else")&&!parse(L"Fixmere Latency last run 1\r\nwake=7|x\r\n")&&!parse(L"Fixmere Latency last run 1\r\n"),"a damaged summary is ignored");
  check(compare(Grade::Problem,Grade::Good)==Change::Better&&compare(Grade::Good,Grade::Watch)==Change::Worse&&compare(Grade::Good,Grade::Good)==Change::Same&&compare(Grade::NotMeasured,Grade::Good)==Change::None,"better / same / worse");
  const auto after=results(clean(),r,back);check(has(after,L"Driver delays: Good")&&has(after,L"better than the last run (Problem)")&&has(after,L"Last run: 2026-12-01 10:00"),"the report compares with the last run");
+ check(has(results(drv,r,back),L"same as the last run (Problem)"),"an unchanged area reads as the same");
  // The full report: results before the coverage details, the plain headline without the single verdict word.
  const auto full=fullReport(drv,r,L"t",L"pc",false,std::nullopt);
  check(has(full,L"Scorecard\r\n")&&has(full,L"Fitness for use\r\n")&&has(full,L"Findings, most important first")&&full.find(L"Scorecard")<full.find(L"Coverage\r\n")&&!has(full,L"Not suitable: ")&&has(full,L"Driver delay reached 3.0 ms"),"full report structure");

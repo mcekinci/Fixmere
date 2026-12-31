@@ -1,6 +1,12 @@
 #define FIXMERE_SENSORS_PREVIEW
+#define FIXMERE_FACE_ENGINE_TEST // its own PawnIO gate
 #include "../src/fixmere_sensors.cpp"
 #include <cassert>
+#include <filesystem>
+#include <fstream>
+int announced=0;
+void CALLBACK heard(HWINEVENTHOOK,DWORD,HWND w,LONG,LONG,DWORD,DWORD){if(w==app.status)++announced;}
+std::wstring textOf(HWND w){wchar_t text[512]{};GetWindowTextW(w,text,512);return text;}
 int main(){
  ui::awareness();INITCOMMONCONTROLSEX ic{sizeof(ic),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&ic);
  app.preview=app.storagePreview=true;app.device=2;
@@ -57,5 +63,35 @@ int main(){
    }
   }
  }
- DestroyWindow(w);
+
+ // The number cards and the timeline for the keyboard and a screen reader.
+ assert(textOf(app.summary).find(L"Hottest drive 25 °C")!=std::wstring::npos);
+ assert(GetWindowLongPtrW(app.timeline,GWL_STYLE)&WS_TABSTOP);
+ assert(SendMessageW(app.timeline,WM_GETDLGCODE,0,0)&DLGC_WANTARROWS);
+ SetWindowPos(w,nullptr,-4000,0,ui::d(1100),ui::d(800),SWP_NOZORDER);ShowWindow(w,SW_SHOWNA);SetActiveWindow(w);SetFocus(app.timeline);
+ assert(GetFocus()==app.timeline&&textOf(app.timeline)==L"Session timeline");
+ SendMessageW(app.timeline,WM_KEYDOWN,VK_RIGHT,0);const int first=app.timelineX;assert(first>=0);
+ assert(textOf(app.timeline).find(L"Temperature 25 °C")!=std::wstring::npos);
+ SendMessageW(app.timeline,WM_KEYDOWN,VK_RIGHT,0);assert(app.timelineX>first);
+ SendMessageW(app.timeline,WM_KEYDOWN,VK_LEFT,0);SendMessageW(app.timeline,WM_KEYDOWN,VK_LEFT,0);assert(app.timelineX==first);
+ SetFocus(app.list);assert(app.timelineX==-1&&textOf(app.timeline)==L"Session timeline");
+ // A failed install is said once.
+ const HWINEVENTHOOK hook=SetWinEventHook(0x8019,0x8019,GetModuleHandleW(nullptr),heard,GetCurrentProcessId(),0,WINEVENT_INCONTEXT);assert(hook);
+ app.installer=std::thread([]{});app.installWhy=L"stand-in";app.installOk=false;app.installDone=true;pawnDone();
+ assert(announced==1&&textOf(app.status).find(L"could not be installed: stand-in")!=std::wstring::npos);UnhookWinEvent(hook);
+ // An earlier Sensors that Windows ended left its marker: closing this one, which installed nothing, removes PawnIO.
+ // A stand-in setup and registry: nothing on this PC is installed or removed.
+ {
+  const auto root=std::filesystem::temp_directory_path()/(L"Fixmere-sense-"+std::to_wstring(GetCurrentProcessId()));
+  std::filesystem::create_directories(root/L"bin");SetEnvironmentVariableW(L"LOCALAPPDATA",root.c_str());
+  app.pawnFolder=(root/L"bin").wstring()+L"\\";{std::ofstream setup(app.pawnFolder+L"PawnIO_setup.exe",std::ios::binary);setup<<"stand-in";}
+  bool installed=true;std::vector<std::wstring> ran;
+  pawnio::present=[&]{return installed;};pawnio::launch=[&](std::wstring c,DWORD){ran.push_back(c);installed=false;return DWORD(0);};
+  pawnio::expected=pawnio::sha256(app.pawnFolder+L"PawnIO_setup.exe");
+  const auto mark=pawnio::marker();assert(mark.rfind(root.wstring(),0)==0);
+  std::filesystem::create_directories(std::filesystem::path(mark).parent_path());{std::ofstream file(mark);file<<"";}
+  app.preview=false;DestroyWindow(w);
+  assert(ran.size()==1&&ran[0].find(L"-uninstall")!=std::wstring::npos&&!std::filesystem::exists(mark));
+  std::filesystem::remove_all(root);
+ }
 }

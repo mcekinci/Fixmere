@@ -65,7 +65,7 @@ inline bool check(const std::wstring& path,std::wstring_view expected,std::vecto
     return true;
 }
 
-inline DWORD create(const std::wstring& path,std::wstring_view args,int show=SW_SHOWNORMAL) {
+inline DWORD create(const std::wstring& path,std::wstring_view args,int show=SW_SHOWNORMAL,HANDLE* opened=nullptr) { // opened: the caller closes it
     std::wstring line=L"\""+path+L"\"";
     if (!args.empty()) {line+=L' ';line+=args;}
     const auto root=pathRoot(path), slash=path.find_last_of(L'\\');
@@ -77,7 +77,7 @@ inline DWORD create(const std::wstring& path,std::wstring_view args,int show=SW_
     if (!CreateProcessW(path.c_str(),line.data(),nullptr,nullptr,FALSE,0,nullptr,
                         directory.c_str(),&startup,&process)) return GetLastError();
     CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
+    if (opened) *opened=process.hProcess; else CloseHandle(process.hProcess);
     return ERROR_SUCCESS;
 }
 }

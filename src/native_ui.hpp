@@ -4,6 +4,8 @@
 #include <commctrl.h>
 #include <uxtheme.h>
 #include <shellapi.h>
+#include <objbase.h>
+#include <oleacc.h>
 #ifdef min
 #undef min
 #endif
@@ -24,6 +26,8 @@
 #pragma comment(lib,"uxtheme.lib")
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"advapi32.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"oleaut32.lib")
 #pragma comment(linker,"/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 namespace ui {
 inline UINT dpi=96;
@@ -55,12 +59,13 @@ struct Gdip {bool tried=false,ok=false;
  int(WINAPI*Startup)(ULONG_PTR*,const void*,void*)=nullptr;int(WINAPI*FromHDC)(HDC,void**)=nullptr;int(WINAPI*DeleteGraphics)(void*)=nullptr;int(WINAPI*Smoothing)(void*,int)=nullptr;
  int(WINAPI*CreatePath)(int,void**)=nullptr;int(WINAPI*DeletePath)(void*)=nullptr;int(WINAPI*AddArc)(void*,float,float,float,float,float,float)=nullptr;int(WINAPI*ClosePath)(void*)=nullptr;
  int(WINAPI*SolidFill)(DWORD,void**)=nullptr;int(WINAPI*DeleteBrush)(void*)=nullptr;int(WINAPI*Pen)(DWORD,float,int,void**)=nullptr;int(WINAPI*DeletePen)(void*)=nullptr;int(WINAPI*FillPath)(void*,void*,void*)=nullptr;int(WINAPI*DrawPath)(void*,void*,void*)=nullptr;
- int(WINAPI*DrawLinesI)(void*,void*,const POINT*,int)=nullptr;int(WINAPI*FillPolygonI)(void*,void*,const POINT*,int,int)=nullptr;int(WINAPI*DashStyle)(void*,int)=nullptr;
- int(WINAPI*DrawCurve2I)(void*,void*,const POINT*,int,float)=nullptr;int(WINAPI*LineJoin)(void*,int)=nullptr;}; // optional: smooth (dashed) graph lines; callers check them before use
+ // Optional, for graph_line.hpp, which checks them before use. A point is two floats.
+ int(WINAPI*DrawLines)(void*,void*,const void*,int)=nullptr;int(WINAPI*FillPolygon)(void*,void*,const void*,int,int)=nullptr;int(WINAPI*DashStyle)(void*,int)=nullptr;int(WINAPI*LineJoin)(void*,int)=nullptr;
+ int(WINAPI*LineBrush)(const void*,const void*,DWORD,DWORD,int,void**)=nullptr;int(WINAPI*FillEllipse)(void*,void*,float,float,float,float)=nullptr;};
 inline Gdip&gdip(){static Gdip g;if(g.tried)return g;g.tried=true;HMODULE m=LoadLibraryExW(L"gdiplus.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!m)return g;
  auto get=[m](auto&f,const char*name){f=reinterpret_cast<std::remove_reference_t<decltype(f)>>(reinterpret_cast<void*>(GetProcAddress(m,name)));return f!=nullptr;};
  bool all=get(g.Startup,"GdiplusStartup")&&get(g.FromHDC,"GdipCreateFromHDC")&&get(g.DeleteGraphics,"GdipDeleteGraphics")&&get(g.Smoothing,"GdipSetSmoothingMode")&&get(g.CreatePath,"GdipCreatePath")&&get(g.DeletePath,"GdipDeletePath")&&get(g.AddArc,"GdipAddPathArc")&&get(g.ClosePath,"GdipClosePathFigure")&&get(g.SolidFill,"GdipCreateSolidFill")&&get(g.DeleteBrush,"GdipDeleteBrush")&&get(g.Pen,"GdipCreatePen1")&&get(g.DeletePen,"GdipDeletePen")&&get(g.FillPath,"GdipFillPath")&&get(g.DrawPath,"GdipDrawPath");
- if(all){get(g.DrawLinesI,"GdipDrawLinesI");get(g.FillPolygonI,"GdipFillPolygonI");get(g.DashStyle,"GdipSetPenDashStyle");get(g.DrawCurve2I,"GdipDrawCurve2I");get(g.LineJoin,"GdipSetPenLineJoin");}
+ if(all){get(g.DrawLines,"GdipDrawLines");get(g.FillPolygon,"GdipFillPolygon");get(g.DashStyle,"GdipSetPenDashStyle");get(g.LineJoin,"GdipSetPenLineJoin");get(g.LineBrush,"GdipCreateLineBrush");get(g.FillEllipse,"GdipFillEllipse");}
  struct Input{UINT32 version=1;void*callback=nullptr;BOOL noThread=FALSE,noCodecs=FALSE;}input;ULONG_PTR token=0;g.ok=all&&g.Startup(&token,&input,nullptr)==0;return g;}
 inline DWORD argb(COLORREF c){return 0xff000000u|(DWORD(GetRValue(c))<<16)|(DWORD(GetGValue(c))<<8)|GetBValue(c);}
 // edge==CLR_NONE draws no outline.
@@ -71,6 +76,8 @@ inline void roundRect(HDC dc,RECT r,int radius,COLORREF fill,COLORREF edge,float
   void*brush=nullptr;g.SolidFill(argb(fill),&brush);g.FillPath(gr,brush,path);g.DeleteBrush(brush);if(edge!=CLR_NONE){void*pen=nullptr;g.Pen(argb(edge),edgeWidth,2,&pen);g.DrawPath(gr,pen,path);g.DeletePen(pen);}
   g.DeletePath(path);g.DeleteGraphics(gr);return;}
  HBRUSH b=CreateSolidBrush(fill);HPEN pen=edge==CLR_NONE?(HPEN)GetStockObject(NULL_PEN):CreatePen(PS_SOLID,std::max(1,int(edgeWidth)),edge);auto oldPen=SelectObject(dc,pen);auto oldBrush=SelectObject(dc,b);RoundRect(dc,r.left,r.top,r.right,r.bottom,2*radius,2*radius);SelectObject(dc,oldBrush);SelectObject(dc,oldPen);if(edge!=CLR_NONE)DeleteObject(pen);DeleteObject(b);}
+// Files dropped from a program without administrator rights (Explorer): Windows blocks them for an elevated window unless it asks for them.
+inline void acceptDrops(HWND w){DragAcceptFiles(w,TRUE);for(UINT m:{UINT(WM_DROPFILES),UINT(WM_COPYDATA),UINT(0x0049)/* WM_COPYGLOBALDATA */})ChangeWindowMessageFilterEx(w,m,MSGFLT_ALLOW,nullptr);}
 // Title bar in the window's own ground colour (Windows 11; ignored elsewhere and in WinPE).
 inline void frame(HWND w){using F=HRESULT(WINAPI*)(HWND,DWORD,LPCVOID,DWORD);static HMODULE m=LoadLibraryExW(L"dwmapi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);auto f=m?reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m,"DwmSetWindowAttribute"))):nullptr;if(!f)return;COLORREF caption=highContrast?0xffffffff:ground,label=highContrast?0xffffffff:ink;f(w,35,&caption,sizeof(caption));f(w,36,&label,sizeof(label));}
 inline void cleanup(){for(auto& g:glyphFonts)DeleteObject(g.second);glyphFonts.clear();for(auto f:{body,title,section,captionFont,strong,glyphs})if(f)DeleteObject(f);body=title=section=captionFont=strong=glyphs=nullptr;if(paper)DeleteObject(paper);if(canvas)DeleteObject(canvas);paper=canvas=nullptr;}
@@ -100,12 +107,44 @@ inline void changeDpi(HWND w,WPARAM value,LPARAM bounds){
  EnumChildWindows(w,[](HWND c,LPARAM)->BOOL{const auto role=(INT_PTR)GetPropW(c,L"FixmereFont");SendMessageW(c,WM_SETFONT,(WPARAM)(role==1?title:role==2?section:role==3?captionFont:role==4?strong:body),TRUE);DWORD_PTR data=0;if(GetWindowSubclass(c,listProc,8,&data))reportListColors(c);return TRUE;},0);
  if(bounds){auto r=reinterpret_cast<RECT*>(bounds);SetWindowPos(w,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);}
 }
+// A report list takes its row height from its image list; call it again after changeDpi so rows follow the screen's scale.
+inline void rowHeight(HIMAGELIST& rows,std::initializer_list<HWND> lists,int height){
+ const auto next=ImageList_Create(1,d(height),ILC_COLOR32,1,0);if(!next)return;
+ for(HWND list:lists)ListView_SetImageList(list,next,LVSIL_SMALL);
+ if(rows)ImageList_Destroy(rows);
+ rows=next;
+}
 inline HWND text(HWND w,const wchar_t* value,int id,HFONT font=nullptr,DWORD extra=0){HWND c=CreateWindowExW(0,L"STATIC",value,WS_CHILD|WS_VISIBLE|SS_NOPREFIX|extra,0,0,1,1,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)(font?font:body),FALSE);if(font)SetPropW(c,L"FixmereFont",(HANDLE)(INT_PTR)(font==title?1:font==section?2:font==captionFont?3:font==strong?4:0));return c;}
 inline void glideEnd(HWND=nullptr);
+// PROPID_ACC_ROLE, _STATE, _DESCRIPTION and _NAME of oleacc.h, which no import library holds.
+inline constexpr GUID accRole{0xcb905ff2,0x7bd1,0x4c05,{0xb3,0xc8,0xe6,0xc2,0x41,0x36,0x4d,0x70}},accState{0xa8d4d5b0,0x0a21,0x42d0,{0xa5,0xc0,0x51,0x4e,0x98,0x4f,0x45,0x7b}},accDescription{0x4d48dfe4,0xbd3f,0x491f,{0xa6,0x48,0x49,0x2d,0x6f,0x20,0xc5,0x88}},accName{0x608d3df8,0x8128,0x4aa7,{0xa4,0x28,0xf5,0x5e,0x49,0x26,0x72,0x91}};
+inline IAccPropServices* accProps(){static IAccPropServices* const p=[]{IAccPropServices* made=nullptr;const auto make=[&]{return CoCreateInstance(__uuidof(CAccPropServices),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&made));};
+  if(make()==CO_E_NOTINITIALIZED&&SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED|COINIT_DISABLE_OLE1DDE)))make();return made;}();return p;}
+inline LRESULT CALLBACK namedProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR){
+ if(m==WM_SETTEXT&&RemovePropW(w,L"FixmereSpoken"))if(auto p=accProps())p->ClearHwndProps(w,DWORD(OBJID_CLIENT),CHILDID_SELF,&accName,1); /* a new text replaces what announce() said */
+ if(m==WM_NCDESTROY){RemovePropW(w,L"FixmereSpoken");if(auto p=accProps())p->ClearHwndProps(w,DWORD(OBJID_CLIENT),CHILDID_SELF,&accName,1);RemoveWindowSubclass(w,namedProc,id);}return DefSubclassProc(w,m,a,b);}
+// The name screen readers say for a list or field. Without one, Windows takes the text of whatever control comes before it.
+inline void named(HWND w,const wchar_t* name){if(auto p=accProps())if(SUCCEEDED(p->SetHwndPropStr(w,DWORD(OBJID_CLIENT),CHILDID_SELF,accName,name)))SetWindowSubclass(w,namedProc,32,0);}
+inline void radioState(HWND w){VARIANT v{};v.vt=VT_I4;v.lVal=STATE_SYSTEM_FOCUSABLE|(GetPropW(w,L"FixmereSelected")?STATE_SYSTEM_CHECKED:0)|(GetFocus()==w?STATE_SYSTEM_FOCUSED:0)|(IsWindowEnabled(w)?0:STATE_SYSTEM_UNAVAILABLE);
+ if(auto p=accProps())if(SUCCEEDED(p->SetHwndProp(w,DWORD(OBJID_CLIENT),CHILDID_SELF,accState,v)))NotifyWinEvent(EVENT_OBJECT_STATECHANGE,w,OBJID_CLIENT,CHILDID_SELF);}
+// Says text to screen readers when work ends or fails, without moving the focus: the control becomes a polite live region.
+inline void announce(HWND w,const wchar_t* text){static const GUID live{0xc12bcd8e,0x2a8e,0x4950,{0x8a,0xe7,0x36,0x25,0x11,0x1d,0x58,0xeb}}; /* LiveSetting_Property_GUID */
+ named(w,text);SetPropW(w,L"FixmereSpoken",HANDLE(1));if(auto p=accProps()){VARIANT v{};v.vt=VT_I4;v.lVal=1;p->SetHwndProp(w,DWORD(OBJID_CLIENT),CHILDID_SELF,live,v);NotifyWinEvent(0x8019 /* EVENT_OBJECT_LIVEREGIONCHANGED */,w,OBJID_CLIENT,CHILDID_SELF);}}
+// Says the control's own text.
+inline void announce(HWND w){wchar_t text[512]{};GetWindowTextW(w,text,512);announce(w,text);}
+// Windows takes the focus away from a control that is disabled and gives it to nobody: Tab, Enter and F5 are dead then.
+// Call with the disabled control; the focus goes to the next one that works, after the caller has enabled the others (Stop).
+inline constexpr UINT RefocusMessage=WM_APP+0x3F1;
+/* the window itself has the focus when somebody came back from another program while every control was off */
+inline bool lostFocus(HWND w){const HWND root=GetAncestor(w,GA_ROOT),focus=GetFocus();return (!focus||focus==root)&&GetActiveWindow()==root;}
+inline void refocus(HWND w){if(!lostFocus(w))return;const HWND root=GetAncestor(w,GA_ROOT),next=GetNextDlgTabItem(root,w,FALSE);if(next&&IsWindowEnabled(next)&&IsWindowVisible(next))SetFocus(next);}
 inline LRESULT CALLBACK buttonProc(HWND w,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR){if(msg==WM_ERASEBKGND)return 1;if(msg==WM_MOUSEMOVE){if(!GetPropW(w,L"FixmereHover")){SetPropW(w,L"FixmereHover",(HANDLE)1);TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,w,0};TrackMouseEvent(&t);InvalidateRect(w,nullptr,FALSE);}}if(msg==WM_MOUSELEAVE){RemovePropW(w,L"FixmereHover");InvalidateRect(w,nullptr,FALSE);}
  /* Enter presses the focused button: an owner-drawn button cannot be a dialog's default button, so Windows does not do it */
  if(msg==WM_GETDLGCODE&&lp&&wp==VK_RETURN)return DefSubclassProc(w,msg,wp,lp)|DLGC_WANTMESSAGE;if(msg==WM_KEYDOWN&&wp==VK_RETURN){if(!(lp&(1<<30)))PostMessageW(w,BM_CLICK,0,0);return 0;}
- if(msg==WM_NCDESTROY){glideEnd(w);RemovePropW(w,L"FixmereHover");RemovePropW(w,L"FixmerePrimary");RemovePropW(w,L"FixmereDanger");RemovePropW(w,L"FixmereSelected");RemovePropW(w,L"FixmereGlides");RemovePropW(w,L"FixmereGlyph");RemovePropW(w,L"FixmereGlyphColor");RemovePropW(w,L"FixmereGlyphOutline");RemovePropW(w,L"FixmereNav");for(auto p:{L"FixmereGlyphOnly",L"FixmereTile",L"FixmereTileIcon",L"FixmereTileText",L"FixmereTileState",L"FixmereTileLevel",L"FixmereTileFlat",L"FixmereTileRow",L"FixmereTileBadge",L"FixmereLink",L"FixmereLargeTileIcons"})RemovePropW(w,p);RemoveWindowSubclass(w,buttonProc,1);}return DefSubclassProc(w,msg,wp,lp);}
+ if(msg==WM_ENABLE){if(!wp&&!GetFocus()&&lostFocus(w))PostMessageW(w,RefocusMessage,0,0);if(GetPropW(w,L"FixmereChoice"))radioState(w);}
+ if(msg==RefocusMessage){refocus(w);return 0;}
+ if((msg==WM_SETFOCUS||msg==WM_KILLFOCUS)&&GetPropW(w,L"FixmereChoice")){const auto done=DefSubclassProc(w,msg,wp,lp);radioState(w);return done;}
+ if(msg==WM_NCDESTROY){glideEnd(w);if(RemovePropW(w,L"FixmereChoice"))if(auto p=accProps())p->ClearHwndProps(w,DWORD(OBJID_CLIENT),CHILDID_SELF,&accState,1);RemovePropW(w,L"FixmereHover");RemovePropW(w,L"FixmerePrimary");RemovePropW(w,L"FixmereDanger");RemovePropW(w,L"FixmereSelected");RemovePropW(w,L"FixmereGlides");RemovePropW(w,L"FixmereGlyph");RemovePropW(w,L"FixmereGlyphColor");RemovePropW(w,L"FixmereGlyphOutline");RemovePropW(w,L"FixmereNav");for(auto p:{L"FixmereGlyphOnly",L"FixmereTile",L"FixmereTileIcon",L"FixmereTileText",L"FixmereTileState",L"FixmereTileLevel",L"FixmereTileFlat",L"FixmereTileRow",L"FixmereTileBadge",L"FixmereLink",L"FixmereLargeTileIcons"})RemovePropW(w,p);RemoveWindowSubclass(w,buttonProc,1);}return DefSubclassProc(w,msg,wp,lp);}
 inline HWND button(HWND w,const wchar_t* value,int id,bool primary=false){HWND c=CreateWindowExW(0,L"BUTTON",value,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW|BS_NOTIFY,0,0,1,1,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)body,FALSE);if(primary)SetPropW(c,L"FixmerePrimary",(HANDLE)1);SetWindowSubclass(c,buttonProc,1,0);return c;}
 // Surface windows: a light ground with white rounded cards (rects registered by the layout code)
 // and flat text fields whose rounded frame is painted by the parent.
@@ -152,13 +191,14 @@ inline COLORREF choiceFill(bool chosen,const DRAWITEMSTRUCT* q){if(highContrast)
 inline void tone(int level,COLORREF&tint,COLORREF&strongColor){progress_card::tone(highContrast,level,tint,strongColor);}
 inline wchar_t toneGlyph(int level){static const wchar_t g[]={0xE946,0xE73E,0xE7BA,0xE783};return g[std::clamp(level,0,3)];}
 // One icon-font glyph at any size; without the font (WinPE) a small dot stands in.
-inline void glyph(HDC dc,RECT r,wchar_t g,COLORREF c,int size){if(auto face=glyphFace()){HFONT f=nullptr;for(auto& e:glyphFonts)if(e.first==size)f=e.second;if(!f){f=CreateFontW(-d(size),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,face);glyphFonts.push_back({size,f});}auto old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,c);DrawTextW(dc,&g,1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);return;}
+inline void glyph(HDC dc,RECT r,wchar_t g,COLORREF c,int size){if(auto face=glyphFace()){HFONT f=nullptr;const int px=d(size); /* by pixels: two windows can have different scales */for(auto& e:glyphFonts)if(e.first==px)f=e.second;if(!f){f=CreateFontW(-px,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,face);glyphFonts.push_back({px,f});}auto old=SelectObject(dc,f);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,c);DrawTextW(dc,&g,1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);return;}
  int s=d(std::max(4,size/2)),cx=(r.left+r.right)/2,cy=(r.top+r.bottom)/2;roundRect(dc,RECT{cx-s/2,cy-s/2,cx+s/2,cy+s/2},s/2,c,CLR_NONE);}
 // A pill label at the right or left of r; with fitWidth, an empty rect means the label did not fit.
 inline RECT chip(HDC dc,RECT r,const std::wstring&label,int level,bool left=false,bool fitWidth=false){auto old=SelectObject(dc,captionFont);SIZE s{};GetTextExtentPoint32W(dc,label.c_str(),int(label.size()),&s);int h=d(22),w=s.cx+d(22),top=(r.top+r.bottom-h)/2;
  if(fitWidth&&w>r.right-r.left){SelectObject(dc,old);return {};}
+ const bool cut=w>r.right-r.left;if(cut)w=std::max<int>(0,r.right-r.left); // a long label ends in dots inside its row, never over the text beside it
  COLORREF tint,strongColor;tone(level,tint,strongColor);RECT p=left?RECT{r.left,top,r.left+w,top+h}:RECT{r.right-w,top,r.right,top+h};
- roundRect(dc,p,h/2,tint,highContrast?strongColor:CLR_NONE);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,strongColor);DrawTextW(dc,label.c_str(),-1,&p,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);SelectObject(dc,old);return p;}
+ roundRect(dc,p,h/2,tint,highContrast?strongColor:CLR_NONE);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,strongColor);RECT words=p;if(cut)InflateRect(&words,-d(11),0);DrawTextW(dc,label.c_str(),-1,&words,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX|(cut?DT_END_ELLIPSIS:0));SelectObject(dc,old);return p;}
 // The status banner: a soft tinted strip with an accent bar, the tone's icon and one headline. With a headline height,
 // the headline stays in that top band and the caller puts body text in the rest of the strip.
 inline void banner(HDC dc,RECT r,int level,const std::wstring&headline,COLORREF back,int headlineHeight=0,bool wrap=false){COLORREF tint,strongColor;tone(level,tint,strongColor);HBRUSH b=CreateSolidBrush(back);FillRect(dc,&r,b);DeleteObject(b);roundRect(dc,r,d(8),tint,highContrast?strongColor:CLR_NONE);
@@ -170,11 +210,24 @@ inline void banner(HDC dc,RECT r,int level,const std::wstring&headline,COLORREF 
   DrawTextW(dc,headline.c_str(),-1,&text,DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
  }else DrawTextW(dc,headline.c_str(),-1,&text,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);SelectObject(dc,old);}
 inline bool elevated(){HANDLE t{};TOKEN_ELEVATION e{};DWORD n=0;bool yes=OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&t)&&GetTokenInformation(t,TokenElevation,&e,sizeof(e),&n)&&e.TokenIsElevated;if(t)CloseHandle(t);return yes;}
+inline bool shellStart(SHELLEXECUTEINFOW& start){return ShellExecuteExW(&start)!=FALSE;}
+inline bool (*shellRun)(SHELLEXECUTEINFOW&)=shellStart; // tests replace it
+// Windows' own Explorer by its full path; empty where there is none (Windows PE).
+inline std::wstring explorerPath(){wchar_t folder[MAX_PATH]{};const UINT n=GetSystemWindowsDirectoryW(folder,MAX_PATH);if(!n||n>=MAX_PATH)return {};
+ auto path=std::wstring(folder)+L"\\explorer.exe";return GetFileAttributesW(path.c_str())==INVALID_FILE_ATTRIBUTES?std::wstring():path;}
+inline bool explorer(HWND w,const std::wstring& arguments){const auto path=explorerPath();if(path.empty())return false;SHELLEXECUTEINFOW s{sizeof(s)};s.hwnd=w;s.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;s.lpFile=path.c_str();s.lpParameters=arguments.c_str();s.nShow=SW_SHOWNORMAL;return shellRun(s);}
+// Opens a web page, document or folder. As administrator it goes through Explorer, so the browser or Excel runs as the signed-in user.
+inline bool openOutside(HWND w,const std::wstring& target,bool admin=elevated()){if(target.empty()||target.find(L'"')!=std::wstring::npos)return false;
+ if(admin&&!explorerPath().empty())return explorer(w,L"\""+target+L"\"");
+ SHELLEXECUTEINFOW s{sizeof(s)};s.hwnd=w;s.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;s.lpVerb=L"open";s.lpFile=target.c_str();s.nShow=SW_SHOWNORMAL;return shellRun(s);}
+// Shows a file selected in its folder.
+inline bool showInFolder(HWND w,const std::wstring& file){return explorer(w,L"/select,\""+file+L"\"");}
 // Starts this program again through the normal Windows UAC prompt; true when the new copy started.
 inline bool restartElevated(){wchar_t path[32768]{};if(!GetModuleFileNameW(nullptr,path,32768))return false;SHELLEXECUTEINFOW s{sizeof(s)};s.lpVerb=L"runas";s.lpFile=path;s.nShow=SW_SHOWNORMAL;return ShellExecuteExW(&s)!=FALSE;}
 // A launcher tile: the whole card is one button with its icon, name, two-line description, state pill and arrow.
 inline void tile(HWND button,HICON icon,const wchar_t*about){SetPropW(button,L"FixmereTile",(HANDLE)1);SetPropW(button,L"FixmereTileIcon",icon);SetPropW(button,L"FixmereTileText",(HANDLE)about);}
-inline void tileState(HWND button,const wchar_t*state,int level){SetPropW(button,L"FixmereTileState",(HANDLE)state);SetPropW(button,L"FixmereTileLevel",(HANDLE)(INT_PTR)level);InvalidateRect(button,nullptr,FALSE);}
+inline void tileState(HWND button,const wchar_t*state,int level){SetPropW(button,L"FixmereTileState",(HANDLE)state);SetPropW(button,L"FixmereTileLevel",(HANDLE)(INT_PTR)level);InvalidateRect(button,nullptr,FALSE);
+ wchar_t caption[128]{};GetWindowTextW(button,caption,128);named(button,state&&*state?(std::wstring(caption)+L". "+state).c_str():caption);}
 inline void drawTile(DRAWITEMSTRUCT*p,bool hot,bool pressed,bool disabled){RECT r=p->rcItem;
  // FixmereTileFlat: the open area of a card the parent paints (1; 2 adds a hairline under it, above the card's links). FixmereTileRow: a 56 DIP row.
  const auto flat=highContrast?0:(INT_PTR)GetPropW(p->hwndItem,L"FixmereTileFlat");const bool row=GetPropW(p->hwndItem,L"FixmereTileRow")!=nullptr;
@@ -315,7 +368,8 @@ inline void choose(HWND* group,int n,int chosen){
    g.row.clear();for(int i=0;i<n;++i)if(group[i]&&IsWindowVisible(group[i])&&inParent(group[i]).top==to.top)g.row.push_back({group[i],inParent(group[i])});
    g.target=after;g.parent=GetParent(after);g.from=start;g.to=to;g.start=0;if(!SetTimer(after,GlideTimer,10,glideTick))g.target=nullptr;}
   else if(g.target==before)glideEnd();}
- for(int i=0;i<n;++i){if(!group[i])continue;if(i==chosen)SetPropW(group[i],L"FixmereSelected",(HANDLE)1);else RemovePropW(group[i],L"FixmereSelected");InvalidateRect(group[i],nullptr,FALSE);}}
+ for(int i=0;i<n;++i){if(!group[i])continue;if(i==chosen)SetPropW(group[i],L"FixmereSelected",(HANDLE)1);else RemovePropW(group[i],L"FixmereSelected");InvalidateRect(group[i],nullptr,FALSE);
+  const auto told=HANDLE(INT_PTR(i==chosen?2:1));if(GetPropW(group[i],L"FixmereChoice")!=told){SetPropW(group[i],L"FixmereChoice",told);radioState(group[i]);}}}
 // Quiet icon + label button (no outline); the glyph takes `colour`. bare: icon only, name it with a tooltip.
 inline HWND glyphButton(HWND w,const wchar_t* label,int id,wchar_t g,COLORREF colour=RGB(20,83,135),bool bare=false){HWND c=button(w,label,id);SetPropW(c,L"FixmereGlyph",(HANDLE)(INT_PTR)g);SetPropW(c,L"FixmereGlyphColor",(HANDLE)(UINT_PTR)(colour|0x1000000));if(bare)SetPropW(c,L"FixmereGlyphOnly",(HANDLE)1);return c;}
 // A key figure: the value large in the tone colour (level -1: ink), its label small and muted underneath.
@@ -391,6 +445,17 @@ inline bool customDraw(LPARAM lp,LRESULT&result){auto c=reinterpret_cast<NMCUSTO
  DrawTextW(dc,caption,-1,&f,DT_LEFT|DT_NOPREFIX|lines|((lines&DT_SINGLELINE)?DT_VCENTER:0));
  if(focus){RECT fr=t;DrawTextW(dc,caption,-1,&fr,DT_LEFT|DT_CALCRECT|DT_NOPREFIX|(lines&~DT_END_ELLIPSIS));fr.right=std::min(fr.right,t.right);OffsetRect(&fr,0,std::max<LONG>(0,(r.bottom-r.top-(fr.bottom-fr.top))/2));InflateRect(&fr,d(3),d(1));DrawFocusRect(dc,&fr);}
  SelectObject(dc,old);result=CDRF_SKIPDEFAULT;return true;}
+// The part of a report list below its last row or group; empty when there is none, or no row at all (Windows writes its own text there).
+inline RECT emptyBelowRows(HWND list){
+ RECT r{},row{};const int n=int(SendMessageW(list,LVM_GETITEMCOUNT,0,0));if(!n||(GetWindowLongW(list,GWL_STYLE)&LVS_TYPEMASK)!=LVS_REPORT)return {};
+ GetClientRect(list,&r);
+ if(SendMessageW(list,LVM_ISGROUPVIEWENABLED,0,0)){
+  LONG end=0;const int groups=int(SendMessageW(list,LVM_GETGROUPCOUNT,0,0));
+  for(int i=0;i<groups;++i){LVGROUP g{};g.cbSize=sizeof(g);g.mask=LVGF_GROUPID;RECT at{};at.top=LVGGR_GROUP;
+   if(SendMessageW(list,LVM_GETGROUPINFOBYINDEX,i,reinterpret_cast<LPARAM>(&g))&&SendMessageW(list,LVM_GETGROUPRECT,g.iGroupId,reinterpret_cast<LPARAM>(&at)))end=std::max(end,at.bottom);}
+  if(!end)return {};r.top=end;
+ }else{row.left=LVIR_BOUNDS;if(!SendMessageW(list,LVM_GETITEMRECT,n-1,reinterpret_cast<LPARAM>(&row)))return {};r.top=row.bottom;}
+ if(r.top<0||r.top>=r.bottom)return {};return r;}
 // Report lists: a quiet header (muted semibold text on white, one hairline under it) instead of the stock chrome.
 inline LRESULT CALLBACK listProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){
  if(m==WM_NOTIFY){auto c=reinterpret_cast<NMCUSTOMDRAW*>(b);HWND header=reinterpret_cast<HWND>(SendMessageW(w,LVM_GETHEADER,0,0));if(c->hdr.hwndFrom==header&&c->hdr.code==NM_CUSTOMDRAW){
@@ -404,6 +469,10 @@ inline LRESULT CALLBACK listProc(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_
    if(sorted){SIZE s{};GetTextExtentPoint32W(c->hdc,text,int(wcslen(text)),&s);const LONG x=right?std::max(r.left,r.right-s.cx)-room:std::min(r.right,r.left+s.cx);glyph(c->hdc,RECT{x,r.top,x+room,r.bottom},sorted&HDF_SORTUP?wchar_t(0xE70E):wchar_t(0xE70D),muted,8);}
    SelectObject(c->hdc,old);return CDRF_SKIPDEFAULT;}
   if(c->dwDrawStage==CDDS_POSTPAINT){RECT r{},last{};GetClientRect(header,&r);const int n=int(SendMessageW(header,HDM_GETITEMCOUNT,0,0));if(n>0&&SendMessageW(header,HDM_GETITEMRECT,n-1,reinterpret_cast<LPARAM>(&last)))r.left=last.right;if(r.right>r.left)paint(r);return CDRF_DODEFAULT;}}}
+ // The theme draws its column lines down to the bottom. The part below the rows is painted here and taken out of what the list still has to paint,
+ // so the lines never show, not even for a moment. While a selection is dragged (the list holds the mouse) the list paints all of it.
+ if(m==WM_PAINT&&!a&&!highContrast&&GetCapture()!=w){RECT below=emptyBelowRows(w),dirty{};if(below.bottom>below.top&&GetUpdateRect(w,&dirty,FALSE)&&IntersectRect(&dirty,&dirty,&below)){
+  if(HDC dc=GetDC(w)){HBRUSH back=CreateSolidBrush(white);FillRect(dc,&dirty,back);DeleteObject(back);ReleaseDC(w,dc);ValidateRect(w,&dirty);}}}
  if(m==WM_NCDESTROY)RemoveWindowSubclass(w,listProc,8);return DefSubclassProc(w,m,a,b);}
 inline void polishList(HWND list){SetWindowSubclass(list,listProc,8,0);reportListColors(list);InvalidateRect(list,nullptr,TRUE);}
 inline std::wstring comboItem(HWND combo,int index){
@@ -531,6 +600,8 @@ inline LRESULT CALLBACK comboOwnerProc(HWND w,UINT m,WPARAM wp,LPARAM lp,UINT_PT
  if(m==WM_NCDESTROY)RemoveWindowSubclass(w,comboOwnerProc,12);
  return DefSubclassProc(w,m,wp,lp);
 }
+// WM_QUERYENDSESSION for a window whose work must not be cut off: Windows shows the reason and lets the person decide. Returns the message's answer.
+inline LRESULT endSession(HWND w,bool busy,const wchar_t* why){if(busy)ShutdownBlockReasonCreate(w,why);else ShutdownBlockReasonDestroy(w);return !busy;}
 inline void dropdown(HWND c){
  if((GetWindowLongW(c,GWL_STYLE)&CBS_DROPDOWNLIST)!=CBS_DROPDOWNLIST)return;
  COMBOBOXINFO info{};info.cbSize=sizeof(info);

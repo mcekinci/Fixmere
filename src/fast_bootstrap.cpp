@@ -424,7 +424,7 @@ static int Run(){
  if(mode==L"--repair"&&!headless)bootui::notice(L"The files in the current Fixmere cache passed verification",nullptr,TD_INFORMATION_ICON);
  if(optional)return 0;
 #ifdef COMPACT_TEST
- if(noLaunch){runtime_home::sweepOld(Parent(base),kind,folder);return 0;}
+ if(noLaunch){runtime_home::carrySession(Parent(base),kind,root);runtime_home::sweepOld(Parent(base),kind,folder);return 0;}
 #endif
  const bool pending=progressive&&!ToolsReady(root);
 #if defined(FAST_FILES)
@@ -445,6 +445,7 @@ static int Run(){
   // Carry the pending state even if the elevation broker replaces the environment.
   parameters=L"--pending-runtime \""+root+L"\"";
  }
+ runtime_home::carrySession(Parent(base),kind,root); // before Files reads it
  const auto launch=timing.clock();
  const auto fallback=route==0?packed_runtime::elevationArguments(parameters,root,module):parameters;
  const bool opened=Start(root+L"\\"+target,parameters,target,fallback);
@@ -473,6 +474,7 @@ static int Run(){
   return 5;
  }
  if(!opened){Error(L"The selected application could not start",L"Fixmere prepared its tools, but Windows would not open the application. Try again, and approve administrator access if Windows asks.");return 5;}
+ runtime_home::carrySession(Parent(base),kind,root); // Files may have been unpacked only now
  runtime_home::sweepOld(Parent(base),kind,folder); // the copy of an older build (once, after an update)
  return finished?0:3;
 }

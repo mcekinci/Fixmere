@@ -5,7 +5,7 @@
 #include <iostream>
 #include <filesystem>
 int wmain(int argc,wchar_t** argv){
- assert(home::tools.size()==19&&home::action(110)==10&&home::action(111)==11&&home::action(113)==-1&&home::action(114)==-1&&home::action(115)==13&&home::action(119)==17&&home::action(120)==18&&home::action(121)==-1);
+ assert(home::tools.size()==20&&home::action(110)==10&&home::action(111)==11&&home::action(113)==-1&&home::action(114)==-1&&home::action(115)==13&&home::action(119)==17&&home::action(120)==18&&home::action(121)==19);
  // Fixmere Monitor (processes) is the last Diagnostics row, after Fixmere Sensors; it opens the same exe as its All tools entry.
  assert(!wcscmp(home::tools[17].name,L"Fixmere Monitor")&&!wcscmp(home::tools[17].x64,L"Processes\\FixmereMonitor.exe")&&!wcscmp(home::tools[17].x86,home::tools[17].x64)&&!wcscmp(home::arm64ToolPath(17),home::tools[17].x64)&&home::tools[17].icon==114&&!home::tools[17].args&&!home::tools[17].command);
  // Fixmere Latency (latency checker) is the second Troubleshoot and repair row, after Fixmere Repair.
@@ -17,7 +17,7 @@ int wmain(int argc,wchar_t** argv){
  // Support Tools is folded into Home (0.9.2): Windows Recovery takes its Start here card, the vendor tools have rows that open through FixmereSupport.exe.
  assert(!wcscmp(home::tools[6].name,L"Windows Recovery")&&wcsstr(home::tools[6].x64,L"Support\\X64\\FixmereWindowsRecovery.exe")&&home::tools[6].icon==108&&!home::tools[6].args);
  assert(!wcscmp(home::tools[12].name,L"Fixmere Network")&&wcsstr(home::tools[12].x64,L"FixmereNetwork.exe")); // display rename of Network Rescue; the exe keeps its name
- assert((home::groupCounts==std::array<int,4>{4,4,5,3})&&home::newTools.empty());
+ assert((home::groupCounts==std::array<int,4>{5,4,5,3})&&(home::newTools==std::array<int,1>{19}));
 
  for(size_t i=0;i<home::tools.size();++i)for(size_t j=i+1;j<home::tools.size();++j)assert(home::tools[i].icon!=home::tools[j].icon); // every tool has its own logo
  assert(!wcscmp(home::tools[0].name,L"Fixmere Files")&&!wcscmp(home::tools[10].name,L"Fixmere Disk")&&home::tools[10].icon==107);
@@ -63,21 +63,21 @@ int wmain(int argc,wchar_t** argv){
   const auto* feature=workspace::find(command);
   assert(feature&&feature->tool==3&&!feature->x64&&!feature->x86&&wcsstr(feature->name,L"Fixmere Uninstaller"));
  }
- // Card links: Fixmere Files's Profile backup and Map network drive, Fixmere Disk's four pages and Windows Recovery's two other pages; Fixmere Disk's names are the ones its --mode accepts.
- assert(home::links.size()==8&&home::link(160)==0&&home::link(167)==7&&home::link(159)==-1&&home::link(168)==-1);
+ // Card links: Fixmere Files's Profile backup and Map network drive, Fixmere Disk's five pages and Windows Recovery's two other pages; Fixmere Disk's names are the ones its --mode accepts.
+ assert(home::links.size()==9&&home::link(160)==0&&home::link(168)==8&&home::link(159)==-1&&home::link(169)==-1);
  for(const auto& l:home::links){assert(l.tool==0||l.tool==10||l.tool==6);assert(l.glyph);assert(l.x64?bool(l.x86):bool(l.args));}
- assert(!wcscmp(home::links[0].label,L"Profile backup")&&!home::links[0].x64&&!wcscmp(home::links[0].args,L"--profile-backup")&&!wcscmp(home::links[6].args,L"--account-recovery")&&!wcscmp(home::links[7].args,L"--registry-viewer")&&!wcscmp(home::links[1].x64,L"FixmereHome.exe")&&!wcscmp(home::links[1].args,L"--network-drives"));
- assert(!wcscmp(home::links[2].args,L"--mode capture")&&!wcscmp(home::links[3].args,L"--mode restore")&&!wcscmp(home::links[4].args,L"--mode verify")&&!wcscmp(home::links[5].args,L"--mode clone"));
+ assert(!wcscmp(home::links[0].label,L"Profile backup")&&!home::links[0].x64&&!wcscmp(home::links[0].args,L"--profile-backup")&&!wcscmp(home::links[7].args,L"--account-recovery")&&!wcscmp(home::links[8].args,L"--registry-viewer")&&!wcscmp(home::links[1].x64,L"FixmereHome.exe")&&!wcscmp(home::links[1].args,L"--network-drives"));
+ assert(!wcscmp(home::links[2].args,L"--mode capture")&&!wcscmp(home::links[3].args,L"--mode restore")&&!wcscmp(home::links[4].args,L"--mode clone")&&!wcscmp(home::links[5].args,L"--mode partitions")&&!wcscmp(home::links[6].args,L"--mode verify"));
  const auto overlaps=[](const layout::Box& a,const layout::Box& b){return !(a.x+a.w<=b.x||b.x+b.w<=a.x||a.y+a.h<=b.y||b.y+b.h<=a.y);};
  const auto inside=[](const layout::Box& a,const layout::Box& b){return a.x>=b.x&&a.y>=b.y&&a.x+a.w<=b.x+b.w&&a.y+a.h<=b.y+b.h;};
  for(int width:{640,680,759,760,900,999,1000,1040,1400})for(int recent:{0,3}){
-  const auto g=home::geometry(width,false,recent);assert(g.body.tiles.size()==19&&g.body.labels.size()==5&&g.strip.x==24&&g.strip.x+g.strip.w==width-24&&g.strip.h>=56&&g.strip.y>=64);
+  const auto g=home::geometry(width,false,recent);assert(g.body.tiles.size()==20&&g.body.labels.size()==5&&g.strip.x==24&&g.strip.x+g.strip.w==width-24&&g.strip.h>=56&&g.strip.y>=64);
   const int bottom=g.strip.y+g.strip.h;
   assert(recent?g.recent.y>=bottom+12&&g.recent.h==44+recent*28&&g.groups[0].y>=g.recent.y+g.recent.h+12:g.recent.h==0&&g.groups[0].y>=bottom+12);
   for(size_t i=0;i<g.body.tiles.size();++i){const auto&a=g.body.tiles[i];assert(a.w>0&&a.h>0&&a.x>=24&&a.x+a.w<=width-24);
    for(size_t j=i+1;j<g.body.tiles.size();++j)assert(!overlaps(a,g.body.tiles[j]));}
   assert(g.body.footer>=g.body.tiles.back().y+g.body.tiles.back().h);
-  assert((home::cardOrder==std::array<int,19>{0,10,6,1,2,3,15,17,4,11,14,5,16,13,12,18,7,8,9}));
+  assert((home::cardOrder==std::array<int,20>{0,10,6,1,2,3,19,15,17,4,11,14,5,16,13,12,18,7,8,9}));
   // Each Start here card holds its open button; links sit inside the card, below the button, apart from each other.
   for(size_t card=0;card<3;++card){const auto& c=g.cards[card];const auto& tile=g.body.tiles[size_t(home::cardOrder[card])];assert(inside(tile,c));
    for(size_t l=0;l<home::links.size();++l)if(home::links[l].tool==home::cardOrder[card]){const auto& link=g.links[l];assert(inside(link,c)&&link.y>=tile.y+tile.h&&link.x>=c.x+16&&link.x+link.w<=c.x+c.w-16);
@@ -86,10 +86,10 @@ int wmain(int argc,wchar_t** argv){
   assert(file.y==g.groups[0].y+32&&file.w==disk.w&&disk.w==support.w);
   if(width<760)assert(file.x==disk.x&&disk.x==support.x&&disk.y==file.y+file.h+14&&support.y==disk.y+disk.h+14);
   else assert(file.y==disk.y&&disk.y==support.y&&file.h==disk.h&&disk.h==support.h&&disk.x==file.x+file.w+14&&support.x==disk.x+disk.w+14);
-  if(width>=1100)assert(g.links[5].y==g.links[2].y&&g.links[1].y==g.links[0].y); // the four Fixmere Disk links fit on one line at the default width
+  if(width>=1100)assert(g.links[4].y==g.links[2].y&&g.links[6].y==g.links[5].y&&g.links[1].y==g.links[0].y); // Fixmere Disk: whole-disk jobs on one line, then Partitions and Verify image
   // The other fifteen tools are rows under their group headings.
   const auto& all=g.body.tiles[7];const auto& events=g.body.tiles[8];const auto& workspace=g.groups[4];
-  for(int i:{1,2,3,4,5,7,8,9,11,12,13,14,15,16,17,18}){const auto& row=g.body.tiles[size_t(i)];assert(row.h==home::RowHeight&&row.y>=support.y+support.h+56);}
+  for(int i:{1,2,3,4,5,7,8,9,11,12,13,14,15,16,17,18,19}){const auto& row=g.body.tiles[size_t(i)];assert(row.h==home::RowHeight&&row.y>=support.y+support.h+56);}
   for(int group=1;group<5;++group)assert(g.groups[size_t(group)].y>=support.y+support.h+24);
   assert(all.y==workspace.y+32);
   if(width<1000)assert(all.y==events.y&&all.x<events.x);
@@ -99,10 +99,10 @@ int wmain(int argc,wchar_t** argv){
    for(size_t i=0;i<g.body.tiles.size();++i)assert(found.body.tiles[i].y==noticed.body.tiles[i].y+164);} // the Findings card sits under the notice and pushes the rest down
   assert(g.body.height==g.body.footer+4);
   if(width>=1000){
-   // Wide: System maintenance, Diagnostics, Troubleshoot and repair side by side under the cards (four rows each); Workspace starts the next row.
+   // Wide: System maintenance, Diagnostics, Troubleshoot and repair side by side under the cards (five, four and five rows); Workspace starts the next row.
    assert(g.body.tiles[1].x==file.x&&g.body.tiles[4].x==disk.x&&g.body.tiles[12].x==support.x&&all.x==file.x);
-   for(int i:{1,2,3,15})assert(g.body.tiles[size_t(i)].x==file.x);for(int i:{4,11,14,17})assert(g.body.tiles[size_t(i)].x==disk.x);for(int i:{5,16,13,12})assert(g.body.tiles[size_t(i)].x==support.x);
-   assert(g.body.tiles[3].y<g.body.tiles[15].y&&g.body.tiles[17].y<g.body.tiles[4].y&&g.body.tiles[4].y<g.body.tiles[11].y&&g.body.tiles[11].y<g.body.tiles[14].y&&g.body.tiles[5].y<g.body.tiles[16].y&&g.body.tiles[13].y<g.body.tiles[12].y&&g.body.tiles[1].y==g.body.tiles[17].y&&g.body.tiles[17].y==g.body.tiles[5].y&&g.body.tiles[15].y==g.body.tiles[12].y);
+   for(int i:{1,2,3,19,15})assert(g.body.tiles[size_t(i)].x==file.x);for(int i:{4,11,14,17})assert(g.body.tiles[size_t(i)].x==disk.x);for(int i:{5,16,13,12})assert(g.body.tiles[size_t(i)].x==support.x);
+   assert(g.body.tiles[3].y<g.body.tiles[19].y&&g.body.tiles[19].y<g.body.tiles[15].y&&g.body.tiles[17].y<g.body.tiles[4].y&&g.body.tiles[4].y<g.body.tiles[11].y&&g.body.tiles[11].y<g.body.tiles[14].y&&g.body.tiles[5].y<g.body.tiles[16].y&&g.body.tiles[13].y<g.body.tiles[12].y&&g.body.tiles[1].y==g.body.tiles[17].y&&g.body.tiles[17].y==g.body.tiles[5].y&&g.body.tiles[19].y==g.body.tiles[12].y&&g.body.tiles[15].y==g.body.tiles[18].y);
    assert(workspace.y>=g.body.tiles[13].y+g.body.tiles[13].h+20&&workspace.y>=g.body.tiles[16].y+g.body.tiles[16].h+20);
   }
  }

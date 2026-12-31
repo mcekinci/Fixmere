@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cwctype>
 #include <map>
+#include <set>
 #include <optional>
 #include <string>
 #include <vector>
@@ -60,6 +61,7 @@ struct Second {
  double cpuSpeed=-1.0,cpuLimit=-1.0; // the lowest reading in this second; -1 not measured
  double wifi=-1.0;bool roamed=false,wifiDown=false; // the lowest Wi-Fi quality in this second (-1 not measured), an access point change, a dropped link
  std::map<std::wstring,double> driverMicros;
+ std::set<std::wstring> driverOver; // drivers with a single time at or over the limit in this second
  const Peak& peak(Kind kind)const{return peaks[index(kind)];}
  bool hasDriverTiming()const{return peak(Kind::Dpc).measured()||peak(Kind::Isr).measured();}
 };
@@ -92,7 +94,7 @@ public:
   if(d.file.empty())d.file=file;if(d.description.empty())d.description=description;if(d.device.empty())d.device=device;
   ++d.count;d.total+=micros;if(micros>=Good)++d.over;++d.buckets[bucketOf(micros)];
   if(micros>d.highest){d.highest=micros;d.worst=kind;}
-  bucket.driverMicros[key]+=micros;return true;
+  bucket.driverMicros[key]+=micros;if(micros>=Good)bucket.driverOver.insert(key);return true;
  }
  // One gateway ping sent at `at` seconds: its round trip in microseconds, or a negative value when no reply came.
  bool addPing(double at,double micros){
@@ -415,7 +417,7 @@ inline WifiMatch wifiMatch(const Stats& s){
  }
  return out;
 }
-// Seconds with a lost or slow gateway reply, and how many of them had a wake-up spike or a busy network driver within a
+// Seconds with a lost or slow gateway reply, and how many of them had a wake-up spike or a slow network driver within a
 // second; `covered` counts those where driver timings were measured at all.
 struct NetworkMatch {std::size_t problems=0,nearby=0,covered=0;};
 inline NetworkMatch networkMatch(const Stats& s){
@@ -426,7 +428,7 @@ inline NetworkMatch networkMatch(const Stats& s){
   for(std::size_t n=sec?sec-1:0;n<list.size()&&n<=sec+1;++n){
    const auto& b=list[n];timed|=b.hasDriverTiming();
    busy|=b.peak(Kind::Wake).micros>=WakeGood;
-   for(const auto& [file,micros]:b.driverMicros)busy|=micros>=Good&&family(file).name==networkName;
+   for(const auto& file:b.driverOver)busy|=family(file).name==networkName;
   }
   if(timed)++out.covered;
   if(busy)++out.nearby;
@@ -501,7 +503,7 @@ inline Verdict judge(const Stats& s,const Run& run,const std::vector<const Drive
  if(netLevel>=2){
   const auto match=networkMatch(s);if(!v.related.empty())v.related+=L" ";
   const auto count=std::to_wstring(match.problems)+L" second"+(match.problems==1?L"":L"s")+L" with lost or slow gateway replies";
-  if(match.nearby)v.related+=std::to_wstring(match.nearby)+L" of "+count+L" came within a second of a wake-up spike or a busy network driver on this PC.";
+  if(match.nearby)v.related+=std::to_wstring(match.nearby)+L" of "+count+L" came within a second of a wake-up spike or a slow network driver on this PC.";
   else if(match.covered==match.problems)v.related+=L"Wake-up and network driver timing stayed normal around the "+count+L", so the delay was outside this PC's drivers: the Wi-Fi link, cable or router.";
   else v.related+=L"Driver timings did not cover all "+count+L", so the PC's part in them is unresolved.";
  }
@@ -574,9 +576,9 @@ inline std::wstring report(const Stats& s,const Run& run,const std::wstring& whe
      nearby=true;out+=L"  "+elapsedText(peak.at,true)+L" · "+peakText(kind,peak)+L"\r\n";
     }
     const auto& b=s.seconds()[sec];
-    if(b.pingLost){nearby=true;out+=L"  "+elapsedText(static_cast<double>(sec))+L" · "+std::to_wstring(b.pingLost)+L" gateway "+(b.pingLost==1?L"reply":L"replies")+L" lost\r\n";}
+    if(b.pingLost&&s.pingReplies()){nearby=true;out+=L"  "+elapsedText(static_cast<double>(sec))+L" · "+std::to_wstring(b.pingLost)+L" gateway "+(b.pingLost==1?L"reply":L"replies")+L" lost\r\n";}
     if(b.ping.measured()&&b.ping.micros>=PingGood){nearby=true;out+=L"  "+elapsedText(b.ping.at,true)+L" · gateway ping "+millis(b.ping.micros)+L"\r\n";}
-    if(b.internetLost){nearby=true;out+=L"  "+elapsedText(static_cast<double>(sec))+L" · "+std::to_wstring(b.internetLost)+L" internet "+(b.internetLost==1?L"reply":L"replies")+L" lost\r\n";}
+    if(b.internetLost&&s.internetReplies()){nearby=true;out+=L"  "+elapsedText(static_cast<double>(sec))+L" · "+std::to_wstring(b.internetLost)+L" internet "+(b.internetLost==1?L"reply":L"replies")+L" lost\r\n";}
     if(b.internet.measured()&&b.internet.micros>=internetSpike){nearby=true;out+=L"  "+elapsedText(b.internet.at,true)+L" · internet ping "+millis(b.internet.micros)+L"\r\n";}
    }
    for(std::size_t sec=second?second-1:0;sec<s.seconds().size()&&sec<=second+1;++sec)

@@ -159,6 +159,9 @@ int main(){INITCOMMONCONTROLSEX common{sizeof(common),ICC_PROGRESS_CLASS};InitCo
   const bool blankCode=suggestion(healthy,selected.wstring(),blankMbr)==-9&&suggestion(healthy,selected.wstring(),blankGpt)==int(Operation::VerifyFiles)
    &&suggestion(healthy,selected.wstring(),mbr)==int(Operation::VerifyFiles)&&suggestion(boot,selected.wstring(),blankMbr)==-2;
   if(!blankCode)printf("DETAIL: blank MBR boot code not suggested correctly\n");ok=ok&&blankCode;
+  auto withRow=healthy,without=healthy;checkBootCode(withRow,selected.wstring(),blankMbr);checkBootCode(without,selected.wstring(),blankGpt);
+  const bool row=withRow.size()==6&&withRow.back().level==Bad&&!withRow.back().detail.empty()&&without.size()==5;
+  if(!row)printf("DETAIL: missing MBR boot code is not a check of its own\n");ok=ok&&row;
   const bool bios=biosResult==-2,uefi=uefiResult==-1,manual=manualResult==SelectBootMode;
   if(!suggests||!bios||!uefi||!manual)printf("DETAIL: order=%d BIOS result=%d UEFI result=%d manual result=%d\n",suggests,biosResult,uefiResult,manualResult);
   ok=ok&&suggests&&bios&&uefi&&manual&&offline_windows::fileSize(efiFile.wstring())==7;}

@@ -108,12 +108,15 @@ required_fixtures = (
     'fixmere_latency_analysis-tests.exe',
     'fixmere_latency_core-tests.exe',
     'fixmere_latency_ui-tests.exe',
+    'graph_line-tests.exe',
     'fixmere_job-tests.exe',
     'fixmere_preferences-tests.exe',
     'fixmere_session-tests.exe',
     'fixmere_monitor-window-tests.exe',
+    'fixmere_apps-tests.exe',
     'fixmere_privacy-tests.exe',
     'fixmere_uninstaller_core-tests.exe',
+    'fixmere_uninstaller_ui-tests.exe',
     'fixmere_sensors_core-tests.exe',
     'window_bounds-tests.exe',
     'knowledge_base-tests.exe',
@@ -123,6 +126,13 @@ required_fixtures = (
     'windows_recovery-tests.exe',
     'workspace_model-tests.exe',
     'workspace_routes-tests.exe',
+    # A NEW TEST goes here and on the marked TESTS line of build-review-native.cmd.
+    'locked_ntfs-tests.exe',
+    'fixmere_sensors_board-tests.exe',
+    'astra_nice_board-tests.exe',
+    'fixmere_sensors_memory_retry-tests.exe',
+    'pixel_test-tests.exe',
+    'shared_ui-tests.exe',
 )
 for name in required_fixtures:
     if not (native / name).is_file():

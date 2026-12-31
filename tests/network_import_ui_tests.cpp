@@ -122,6 +122,10 @@ static int longImportTests(HWND w){
  if(imported&&copies==1&&payload.native().size()>MAX_PATH)return 0;
  std::cout<<"FAIL long path package import\n";return 1;
 }
+#pragma comment(lib,"oleacc.lib")
+static int heard=0;static HWND listened=nullptr;static void CALLBACK onLive(HWINEVENTHOOK,DWORD,HWND h,LONG,LONG,DWORD,DWORD){if(h==listened)++heard;}
+static std::wstring spoken(HWND h){IAccessible* a=nullptr;VARIANT self{};self.vt=VT_I4;BSTR s=nullptr;if(FAILED(AccessibleObjectFromWindow(h,DWORD(OBJID_CLIENT),IID_IAccessible,reinterpret_cast<void**>(&a))))return {};a->get_accName(self,&s);a->Release();std::wstring out=s?s:L"";SysFreeString(s);return out;}
+static void pumpFor(int& flag){MSG m{};for(int i=0;i<60;++i){while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}if(flag)return;Sleep(5);}}
 int main(){
  ui::awareness();INITCOMMONCONTROLSEX common{sizeof(common),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&common);ui::taskDialog=fakeDialog;
  HWND w=CreateWindowW(L"STATIC",L"Network import fixture",WS_OVERLAPPED,0,0,800,600,nullptr,nullptr,nullptr,nullptr);
@@ -294,6 +298,17 @@ int main(){
     ++failures;std::cout<<"FAIL healthy BE211 newer driver is a secondary action\n";
    }
   }
-  busy=true;dialogs=0;SendMessageW(real,WM_CLOSE,0,0);if(!IsWindow(real)||dialogs!=1){++failures;std::cout<<"FAIL closing during a driver operation is refused with a dialog\n";}busy=false;DestroyWindow(real);}
+  { // the keyboard works during and after a job whatever had the focus, and the result is announced once; later texts are still read
+   int none=0;SetWindowPos(real,nullptr,-20000,0,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);SetActiveWindow(real);
+   const auto away=[&]{return GetActiveWindow()!=real;}; /* another program took the front: nothing to check */
+   for(HWND from:{listBox,filterButton,scanButton,installButton}){SetActiveWindow(real);SetFocus(from);if(GetFocus()!=from){++failures;std::cout<<"FAIL the fixture could not set the focus\n";}
+    scanControls(true,true);working(true,L"Rechecking before install");pumpFor(none);const HWND during=GetFocus();const bool alive=away()||(during&&IsWindowEnabled(during));
+    scanControls(false);working(false);pumpFor(none);if(!alive||(!away()&&(!GetFocus()||!IsWindowEnabled(GetFocus())))){++failures;std::cout<<"FAIL the keyboard is dead during or after a scan\n";}}
+   const auto hook=SetWinEventHook(0x8019,0x8019,nullptr,onLive,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);listened=noticeLabel;heard=0;
+   importRun=std::make_shared<ImportRun>();importRun->result=L"Import failed. Choose another folder.";importRun->done=true;pollImport(real);pumpFor(heard);UnhookWinEvent(hook);
+   if(heard!=1||spoken(noticeLabel)!=L"Import failed. Choose another folder."){++failures;std::cout<<"FAIL a finished import is announced once\n";}
+   SetWindowTextW(noticeLabel,L"Later text");if(spoken(noticeLabel)!=L"Later text"){++failures;std::cout<<"FAIL an old announcement hides later texts\n";}
+  }
+  busy=true;dialogs=0;if(SendMessageW(real,WM_QUERYENDSESSION,0,0)){++failures;std::cout<<"FAIL shutdown during a driver operation\n";}SendMessageW(real,WM_CLOSE,0,0);if(!IsWindow(real)||dialogs!=1){++failures;std::cout<<"FAIL closing during a driver operation is refused with a dialog\n";}busy=false;DestroyWindow(real);}
  std::cout<<"Network import outcome fixture: "<<failures<<" failures; no scan/import/install\n";return failures?1:0;
 }

@@ -258,7 +258,7 @@ startup_ui::Result Coordinator::one(const startup_ui::Wish& wish,const std::shar
  const auto registry=std::get_if<RegistryId>(&entry->snapshot.id);const auto service=std::get_if<ServiceState>(&entry->snapshot.raw);
  const auto task=registry?now->delayTask(*registry):std::wstring{};
  const auto step=[&](Action action,Start start=Start::Manual,bool delayed=false)->startup_ui::Result{
-  if(service&&!startup_ui::actionEligible(*entry)){inspect(*entry,operation);now=frame();entry=find(*now);if(!entry||!startup_ui::actionEligible(*entry))return no(L"This service could not be verified, so it was left alone.");}
+  if(service&&!startup_ui::actionEligible(*entry)){inspect(*entry,operation);now=frame();entry=find(*now);if(!entry||!startup_ui::actionEligible(*entry))return startup_ui::Result{Outcome::Failed,L"This service could not be verified, so it was left alone."+(entry&&!entry->inspection.empty()?L" "+entry->inspection:std::wstring()),{}};}
   const auto wanted=startup_ui::intended(*entry,action,start,delayed);if(!wanted)return no(L"There is no saved state to go back to.");
   const auto planned=startup_core::plan(entry->snapshot,action,*wanted,entry->safety);if(planned.decision==Decision::NoChange)return {Outcome::AppliedVerified,L"",{}};if(!planned.plan)return no(L"This item cannot be changed here.");
   return direct(*planned.plan,entry->review,std::make_shared<startup_ui::Operation>());};

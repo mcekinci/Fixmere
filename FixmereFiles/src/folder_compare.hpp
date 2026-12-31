@@ -3,6 +3,7 @@
 // "Newer" is the copy's own "Update newer" rule (a strictly later last-write time), so "Copy missing and newer" copies
 // exactly the rows marked on that side. Links are listed, never followed.
 #include <windows.h>
+#include "cloud_files.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -15,7 +16,7 @@ inline int newer(const FILETIME&a,const FILETIME&b){const LONGLONG d=LONGLONG((U
 inline int order(const std::wstring&a,const std::wstring&b){return CompareStringOrdinal(a.c_str(),-1,b.c_str(),-1,TRUE)-CSTR_EQUAL;}
 inline bool list(const std::wstring&dir,std::vector<Entry>&out){WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileExW((dir+L"\\*").c_str(),FindExInfoBasic,&d,FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
  if(f==INVALID_HANDLE_VALUE)return GetLastError()==ERROR_FILE_NOT_FOUND;
- do{const std::wstring n=d.cFileName;if(n==L"."||n==L"..")continue;out.push_back({n,(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0,(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)!=0,(ULONGLONG(d.nFileSizeHigh)<<32)|d.nFileSizeLow,d.ftLastWriteTime});}while(FindNextFileW(f,&d));
+ do{const std::wstring n=d.cFileName;if(n==L"."||n==L"..")continue;out.push_back({n,(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0,(FoundAttributes((dir+L"\\"+n).c_str(),d)&FILE_ATTRIBUTE_REPARSE_POINT)!=0,(ULONGLONG(d.nFileSizeHigh)<<32)|d.nFileSizeLow,d.ftLastWriteTime});}while(FindNextFileW(f,&d));
  const bool complete=GetLastError()==ERROR_NO_MORE_FILES;FindClose(f);std::sort(out.begin(),out.end(),[](const Entry&a,const Entry&b){return order(a.name,b.name)<0;});return complete;}
 struct Walk {const volatile LONG*cancel;size_t limit;std::vector<Difference> out;bool limited=false;
  bool add(const std::wstring&relative,Kind kind,bool folder){if(out.size()>=limit){limited=true;return false;}out.push_back({relative,kind,folder});return true;}

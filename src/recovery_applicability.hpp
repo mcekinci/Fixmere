@@ -21,7 +21,7 @@ inline bool ToolSupports(const Image& target,const Image& tool,DWORD hostBuild,W
  if(target.machine!=hostMachine||tool.machine!=hostMachine){error=L"This build requires matching native target, servicing tool and host architectures. Cross-architecture servicing is not offered.";return false;}
  if(hostBuild<10240 || tool.major!=10 || target.major<6 || (target.major==6&&target.minor<1)){error=L"This servicing environment or target family is outside this build's supported matrix.";return false;}
  if(hostBuild>=22000 && target.build<9600){error=L"A Windows 11 servicing environment does not support this older target. Use an appropriate Windows 10 servicing environment.";return false;}
- if(tool.build<target.build){error=L"The servicing tool is older than the target image. Use an appropriate newer native servicing environment.";return false;}
+ if(tool.build<target.build){error=L"This PC's Windows is older than the Windows to repair. Start from a Fixmere PE made with the newer Windows.";return false;}
  (void)pe;return true;
 }
 inline std::wstring RegText(HKEY root,const wchar_t* key,const wchar_t* name){wchar_t text[512]{};DWORD bytes=sizeof(text);return RegGetValueW(root,key,name,RRF_RT_REG_SZ,nullptr,text,&bytes)==ERROR_SUCCESS?text:L"";}

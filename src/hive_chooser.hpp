@@ -108,10 +108,10 @@ inline bool pickWindows(HWND owner,const wchar_t* hive,Found& found){
  std::wstring folder;if(!pickFolder(owner,L"Choose the Windows folder (for example D:\\Windows) or the drive it is on",folder))return false;
  if(fromFolder(folder,hive,found))return true;
  ui::notify(owner,L"Fixmere",L"No Windows was found there.",(L"Choose the Windows folder of the installation, for example D:\\Windows, or the drive it is on.\n\nChosen: "+folder).c_str());return false;}
-// windows (optional) receives the chosen Windows folder.
-inline bool choose(HWND owner,const wchar_t* title,const wchar_t* hive,std::wstring& path,std::wstring* windows=nullptr){
+// windows (optional) receives the chosen Windows folder. always: ask also when only one is found, so another location can be picked.
+inline bool choose(HWND owner,const wchar_t* title,const wchar_t* hive,std::wstring& path,std::wstring* windows=nullptr,bool always=false){
  const auto found=find(hive);
- if(found.size()==1){path=found[0].hive;if(windows)*windows=found[0].windows;return true;}
+ if(found.size()==1&&!always){path=found[0].hive;if(windows)*windows=found[0].windows;return true;}
  std::vector<TASKDIALOG_BUTTON> buttons;for(size_t i=0;i<found.size()&&i<20;++i)buttons.push_back({int(1000+i),found[i].label.c_str()});
  constexpr int Other=999;buttons.push_back({Other,L"Another location\nChoose its Windows folder, for example on a mounted image."});
  const wchar_t* content=found.empty()?L"No other Windows was found on the connected disks. Connect its disk and open this again, or choose its Windows folder.":L"These Windows installations are on the connected disks. Choose one.";

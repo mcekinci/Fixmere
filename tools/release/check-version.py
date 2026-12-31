@@ -22,6 +22,7 @@ for label, found in (
     ('version.rc2 ProductVersion', f'"ProductVersion", "{version}"' in rc2),
     ('root.manifest', f'version="{full}"' in (resources / 'root.manifest').read_text(encoding='utf-8')),
     ('Fixmere Files manifest', f'version="{full}"' in (suite / 'FixmereFiles/resources/fixmere.manifest').read_text(encoding='utf-8')),
+    ('Fixmere Files test manifest', f'version="{full}"' in (suite / 'FixmereFiles/resources/fixmere.test.manifest').read_text(encoding='utf-8')),
     (f'release notes {notes.name}', notes.is_file() and notes.read_text(encoding='utf-8').strip() != ''),
 ) + ((
     (f'previous workspace {previous_stage.name}/Runtime and payload-manifest.json',

@@ -12,6 +12,7 @@
 #include "checked_tool_launch.hpp"
 #include "network_catalog_runtime.hpp"
 #include "native_ui.hpp"
+#include "local_time.hpp"
 #include "home_model.hpp"
 #include "app_preferences.hpp"
 #include "workspace_ui.hpp"
@@ -44,6 +45,11 @@ constexpr int RecentControl=48,MoreControl=37,FindControl=620,BenchLogControl=62
 std::thread statusWorker;
 home_status::Figures collectedStatus; // read on the UI thread after joining the collector
 bool statusDirty=false,statusRefreshRequested=false;
+std::vector<HANDLE> openedTools; // tools started from Home that may still write a result
+bool toolStillOpen(){
+ for(auto it=openedTools.begin();it!=openedTools.end();)if(WaitForSingleObject(*it,0)==WAIT_TIMEOUT)++it;else{CloseHandle(*it);it=openedTools.erase(it);}
+ return !openedTools.empty();
+}
 bool firstPaintPending=false,packedToolsPending=false;
 runtime_home::StartupTiming startupTiming;
 HWND heading,subtitle,groups[home::groupCounts.size()+1],statusCells[_countof(statusTools)],buttons[home::tools.size()],links[home::links.size()],notice,recentCard,moreButton,findBox,benchLink,copyContext;
@@ -260,10 +266,9 @@ std::wstring updateTime(const wchar_t* format){
  constexpr std::int64_t epoch=11644473600000LL;
  if(updateResult.checkedMs>INT64_MAX/10000-epoch)return L"";
  ULARGE_INTEGER ticks{};ticks.QuadPart=static_cast<ULONGLONG>(updateResult.checkedMs+epoch)*10000;
- FILETIME utc{ticks.LowPart,ticks.HighPart},local{};
  SYSTEMTIME time{};
  wchar_t text[64]{};
- if(FileTimeToLocalFileTime(&utc,&local)&&FileTimeToSystemTime(&local,&time))
+ if(localTime(FILETIME{ticks.LowPart,ticks.HighPart},time))
   GetTimeFormatW(LOCALE_USER_DEFAULT,0,&time,format,text,_countof(text));
  return text;
 }
@@ -592,7 +597,8 @@ bool start(HWND window,const std::wstring& path,const wchar_t* args=nullptr,int 
  }
  const wchar_t* leaf=wcsrchr(path.c_str(),L'\\');
  const bool opensFixes=leaf&&!_wcsicmp(leaf+1,L"FixmereRepair.exe");
- const bool changesStatus=opensFixes||(leaf&&(!_wcsicmp(leaf+1,L"FixmereCleaner.exe")||!_wcsicmp(leaf+1,L"FixmereDisk.exe")||!_wcsicmp(leaf+1,L"FixmereWindowsRecovery.exe"))); /* tools that write Recent activity rows */
+ const auto opened=[&]{statusDirty=true; /* every tool can write Recent activity rows or findings */
+  if(window&&!noticeText.empty()&&noticeText!=workspacePreferenceWarning){noticeText.clear();SetWindowTextW(notice,L"");if(!catalogOpen)layoutHome(window);}}; /* an older launch problem is over */
  if(shellRun==shellReal){
   std::vector<secure_launch::Pin> held;
   std::wstring image;
@@ -604,7 +610,8 @@ bool start(HWND window,const std::wstring& path,const wchar_t* args=nullptr,int 
    if(!taken)message(window,L"Fixmere Repair is busy and did not select that fix. Choose it there, or try again when the current repair ends.");
    return true;
   }
-  const auto error=verified?secure_launch::create(image,args?args:L"",show):ERROR_INVALID_IMAGE_HASH;
+  HANDLE process=nullptr;
+  const auto error=verified?secure_launch::create(image,args?args:L"",show,&process):ERROR_INVALID_IMAGE_HASH;
   if(error==ERROR_INVALID_IMAGE_HASH){
    message(window,checked_tools::blocked(display?display:leaf?leaf+1:path),3);
    return false;
@@ -614,14 +621,15 @@ bool start(HWND window,const std::wstring& path,const wchar_t* args=nullptr,int 
       L". Windows error "+std::to_wstring(error)+L".");
    return false;
   }
-  statusDirty|=changesStatus;
+  if(process){toolStillOpen();openedTools.push_back(process);}
+  opened();
   return true;
  }
  if(opensFixes)if(HWND open=findFixes();open&&sameImage(open,path)){statusDirty=true;const bool taken=!(args&&*args)||sendFix(open,args);bringForward(open);if(!taken)message(window,L"Fixmere Repair is busy and did not select that fix. Choose it there, or try again when the current repair ends.");return true;} // the fix to tick goes to the open window first
  if(!exists(path)){message(window,L"Tool files are missing. Use the complete Fixmere folder or repair its files.");return false;}
  const auto dir=path.substr(0,path.find_last_of(L"\\/"));SHELLEXECUTEINFOW launch{sizeof(launch)};launch.hwnd=window;launch.fMask=SEE_MASK_NOASYNC;launch.lpFile=path.c_str();launch.lpParameters=args;launch.lpDirectory=dir.c_str();launch.nShow=SW_SHOWNORMAL;
  if(!shellRun(launch)){const DWORD error=GetLastError();if(error!=ERROR_CANCELLED)message(window,L"The tool could not open. Windows error "+std::to_wstring(error)+L". Check the Fixmere files.");return false;}
- statusDirty|=changesStatus;
+ opened();
  return true;
 }
 bool openWindowsTool(HWND window,const workspace::Feature& feature){
@@ -633,6 +641,7 @@ bool openWindowsTool(HWND window,const workspace::Feature& feature){
 #endif
  std::wstring parameters;const wchar_t* args=feature.args;
  if(feature.command==2817){parameters=L"/e,/root,\""+fullPath(L"..\\..")+L"\"";args=parameters.c_str();}
+ const auto explorer=ui::explorerPath();if(!explorer.empty()&&!_wcsicmp(file,L"explorer.exe"))file=explorer.c_str(); /* never another program of that name */
  SHELLEXECUTEINFOW launch{sizeof(launch)};launch.hwnd=window;launch.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;launch.lpFile=file;launch.lpParameters=args;launch.nShow=SW_SHOWNORMAL;
  if(shellRun(launch))return true;
  const DWORD error=GetLastError();
@@ -666,8 +675,7 @@ void findTool(HWND window){const int n=GetWindowTextLengthW(findBox);if(n<=0)ret
 // Open bench log: the CSV in its default program (read only from Home's side).
 // A document (the activity log CSV, the offline guide) opens in its default program. When Home runs as administrator it is
 // handed to Explorer, which opens it as the signed-in user: Excel or the browser never run elevated on a file from a user folder.
-bool openDocument(HWND window,const std::wstring& file){const bool admin=ui::elevated();const std::wstring quoted=L"\""+file+L"\"";SHELLEXECUTEINFOW launch{sizeof(launch)};
- launch.hwnd=window;launch.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;launch.lpVerb=admin?nullptr:L"open";launch.lpFile=admin?L"explorer.exe":file.c_str();launch.lpParameters=admin?quoted.c_str():nullptr;launch.nShow=SW_SHOWNORMAL;return shellRun(launch);}
+bool openDocument(HWND window,const std::wstring& file){return ui::openOutside(window,file);}
 void openBenchLog(HWND window){if(preview){message(window,L"Preview: activity log selected. No tool was opened.");return;}const auto log=bench_log::lastLog();if(log.empty()){message(window,L"No activity log has been written yet.");return;}if(!openDocument(window,log))message(window,L"The activity log could not open. Its file is "+log+L".");}
 // Copy the model and serial line (as shown under Fixmere) for a ticket or a label.
 void copyContextLine(HWND window){const auto line=home_status::context();if(line.empty())return;bool copied=false;const SIZE_T bytes=(line.size()+1)*sizeof(wchar_t);
@@ -748,11 +756,11 @@ int fakeAsk(TASKDIALOGCONFIG& dialog){++probe.ask;probe.defaultButton=dialog.nDe
 // Runs real dispatch with preview off, but every launch, power call and dialog goes to the recorders above.
 bool checkNative(HWND window){
  bool ok=true;const auto check=[&](bool good,const wchar_t* what){if(!good){ok=false;failures+=L"FAIL: ";failures+=what;failures+=L"\r\n";}};
- const auto savedShell=shellRun;const auto savedPower=powerRun;const auto savedAsk=askUser;const auto savedFind=findFixes;const auto savedSame=sameImage;const auto savedForward=bringForward;const auto savedSend=sendFix;const bool savedPreview=preview;
- shellRun=fakeShell;powerRun=fakePower;askUser=fakeAsk;findFixes=fakeFind;sameImage=fakeSameImage;bringForward=fakeForward;sendFix=fakeSend;preview=false;
+ const auto savedShell=shellRun,savedOpen=ui::shellRun;const auto savedPower=powerRun;const auto savedAsk=askUser;const auto savedFind=findFixes;const auto savedSame=sameImage;const auto savedForward=bringForward;const auto savedSend=sendFix;const bool savedPreview=preview;
+ shellRun=ui::shellRun=fakeShell;powerRun=fakePower;askUser=fakeAsk;findFixes=fakeFind;sameImage=fakeSameImage;bringForward=fakeForward;sendFix=fakeSend;preview=false;
  const auto guide=fullPath(L"Fixmere-Help.html");
  probe=Probe{};noticeText.clear();SendMessageW(window,WM_COMMAND,31,0);
- check(probe.shell==1&&(ui::elevated()?probe.file==L"explorer.exe"&&probe.params==L"\""+guide+L"\"":probe.file==guide)&&noticeText.empty(),L"the offline guide did not open through the shell (through Explorer when elevated)");
+ check(probe.shell==1&&(ui::elevated()?probe.file==ui::explorerPath()&&probe.params==L"\""+guide+L"\"":probe.file==guide)&&noticeText.empty(),L"the offline guide did not open through the shell (through Explorer when elevated)");
  probe.shellError=ERROR_NO_ASSOCIATION;SendMessageW(window,WM_COMMAND,31,0);
  check(probe.shell==2&&noticeText.find(L"could not open")!=std::wstring::npos&&noticeText.find(guide)!=std::wstring::npos,L"the offline guide launch failure did not show its path");
  probe=Probe{};noticeText.clear();
@@ -790,12 +798,12 @@ bool checkNative(HWND window){
  reset();probe.found=window;probe.sameImage=false;dispatchFeature(window,*workspace::find(3289)); /* some other program owns a window of that class: nothing is sent to it, Fixes is launched normally */
  check(probe.shell==1&&probe.file==fixes&&probe.params==L"--fix 3289"&&probe.forwards==0&&probe.copies==0,L"a window of the Fixes class owned by another program was trusted");
  reset();dispatchFeature(window,*workspace::find(2817));
- check(probe.shell==1&&probe.file==L"explorer.exe"&&probe.params==L"/e,/root,\""+fullPath(L"..\\..")+L"\"",L"Browse Fixmere did not open Explorer rooted at the Fixmere folder");
+ check(probe.shell==1&&probe.file==ui::explorerPath()&&probe.params==L"/e,/root,\""+fullPath(L"..\\..")+L"\"",L"Browse Fixmere did not open Explorer rooted at the Fixmere folder");
  reset();activate(window,2);
  check(probe.shell==1&&probe.file==cleaner&&probe.params.empty()&&probe.ask==0,L"the Fixmere Cleaner tile did not launch FixmereCleaner.exe natively");
  const auto disk=fixesDir+L"\\FixmereDisk.exe";
  HANDLE madeDisk=CreateFileW(disk.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);const bool madeDiskFile=madeDisk!=INVALID_HANDLE_VALUE;if(madeDiskFile)CloseHandle(madeDisk);
- reset();activateLink(window,3); // links 2-5 are Fixmere Disk's four pages
+ reset();activateLink(window,3); // links 2-6 are Fixmere Disk's pages
  check(probe.shell==1&&probe.file==disk&&probe.params==L"--mode restore"&&probe.ask==0,L"the Fixmere Disk Restore link did not launch FixmereDisk.exe --mode restore");
  reset();dispatchFeature(window,*workspace::find(DriveHealthCommand));
  check(probe.shell==1&&probe.file==disk&&probe.params==L"--drive-health",L"the drive space cell's Drive Health route did not launch Fixmere Disk --drive-health");
@@ -822,10 +830,15 @@ bool checkNative(HWND window){
  check(waitForStatus(2),L"returning from Fixmere Cleaner during a scan did not queue a follow-up snapshot");
  SendMessageW(window,WM_ACTIVATE,WA_ACTIVE,0);
  check(!statusWorker.joinable(),L"activating Home again without launching a tool started another status scan");
+ // A tool that is still open can finish later: every return reads again, and once more after it closed.
+ {HANDLE own=CreateEventW(nullptr,TRUE,FALSE,nullptr),kept=nullptr;DuplicateHandle(GetCurrentProcess(),own,GetCurrentProcess(),&kept,0,FALSE,DUPLICATE_SAME_ACCESS);openedTools.push_back(kept);statusDirty=true;
+ for(int reading=3;reading<=5;++reading){if(reading==5)SetEvent(own);SendMessageW(window,WM_ACTIVATE,WA_ACTIVE,0);check(waitForStatus(reading),L"Home did not read the status again while a started tool was open");}
+ SendMessageW(window,WM_ACTIVATE,WA_ACTIVE,0);check(!statusWorker.joinable()&&openedTools.empty(),L"Home kept reading the status after the started tool closed");CloseHandle(own);}
+ noticeText=L"An older launch problem";reset();noticeText=L"An older launch problem";activate(window,2);check(probe.shell==1&&noticeText.empty(),L"an older notice stayed after a tool started");statusDirty=false;
  home_status::collector=nullptr;
  if(madeCleanerFile)DeleteFileW(cleaner.c_str());
  if(madeFile)DeleteFileW(fixes.c_str());if(madeDir)RemoveDirectoryW(fixesDir.c_str());if(madeSupport)RemoveDirectoryW(supportDir.c_str());
- shellRun=savedShell;powerRun=savedPower;askUser=savedAsk;findFixes=savedFind;sameImage=savedSame;bringForward=savedForward;sendFix=savedSend;preview=savedPreview;noticeText.clear();
+ shellRun=savedShell;ui::shellRun=savedOpen;powerRun=savedPower;askUser=savedAsk;findFixes=savedFind;sameImage=savedSame;bringForward=savedForward;sendFix=savedSend;preview=savedPreview;noticeText.clear();
  return ok;
 }
 bool checkControls(HWND window){
@@ -833,7 +846,7 @@ bool checkControls(HWND window){
  using home_status::resultTone;
  if(resultTone(L"Capture complete")!=1||resultTone(L"3 intact, 0 failed")!=1||resultTone(L"1 intact, 2 failed")!=3||resultTone(L"Verification failed")!=3||resultTone(L"Cancelled")!=2||resultTone(L"freed 12 MB")!=1||resultTone(L"exit code 5")!=0){ok=false;failures+=L"FAIL: a bench log result has the wrong tone.\r\n";}
  {const auto rows=home_status::recentRows(L"Date,Operation,Image,Source serial,Disk size,SHA-256,Result\r\n2026-11-17 09:15:02,Fixmere Disk Capture,a.wimg,,,,Capture complete\r\n2026-11-18 10:20:30,Fixmere Cleaner,\"x, y\",,,,freed 3 MB\r\n2026-11-18 11:00:00,Drive Health,,,,,exit code 5\r\n2026-11-18 11:05:00,Drive Health,,,,,exit code 5\r\n");
-  if(rows.size()!=3||rows[0].when!=L"2026-11-18 11:05"||rows[0].count!=2||rows[1].image!=L"x, y"||rows[2].operation!=L"Fixmere Disk Capture"||home_status::plainResult(L"exit code 5")!=L"exit code 5"||home_status::plainResult(L"exit code 3010")!=L"Restart needed (exit code 3010)"||home_status::recentRows(L"2026-11-17 09:15:02,Old,,,,,done\r\n2026-11-18 10:20:30,New,,,,,done\r\n",L"2026-11-18 00:00").size()!=1){ok=false;failures+=L"FAIL: the activity log rows were not read newest first, or a repeated failure was not one line with its count.\r\n";}
+  if(rows.size()!=3||rows[0].when!=L"2026-11-18 11:05"||rows[0].count!=2||rows[1].image!=L"x, y"||rows[2].operation!=L"Fixmere Disk Capture"||home_status::plainResult(L"failed: Set HKLM\\A = 3")!=L"Failed"||home_status::recentRows(L"2026-11-18 10:20:30,R,Fix,,,,failed: a\r\n2026-11-18 10:20:31,R,Fix,,,,failed: b\r\n").size()!=1||home_status::plainResult(L"exit code 5")!=L"exit code 5"||home_status::plainResult(L"exit code 3010")!=L"Restart needed (exit code 3010)"||home_status::recentRows(L"2026-11-17 09:15:02,Old,,,,,done\r\n2026-11-18 10:20:30,New,,,,,done\r\n",L"2026-11-18 00:00").size()!=1){ok=false;failures+=L"FAIL: the activity log rows were not read newest first, or a repeated failure was not one line with its count.\r\n";}
   home_status::now.recent=rows;layoutHome(window);RECT card{},start{};GetWindowRect(recentCard,&card);GetWindowRect(groups[0],&start);
   if(!(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE)||card.bottom>start.top){ok=false;failures+=L"FAIL: the Recent card is hidden or overlaps Start here.\r\n";}
   home_status::now.recent.clear();layoutHome(window);if(GetWindowLongPtrW(recentCard,GWL_STYLE)&WS_VISIBLE){ok=false;failures+=L"FAIL: the Recent card stays without bench rows.\r\n";}}
@@ -960,7 +973,7 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
               L"The local settings could not be written.",TD_WARNING_ICON);
   if(choice==IDYES){
    const bool opened=start(window,fixmere_network.wstring(),L"--build-driver-pack",SW_SHOWMINNOACTIVE,L"Fixmere Network");
-   if(!opened)ui::notify(window,L"Fixmere",L"Fixmere Network did not start",L"Open Fixmere Network and choose Build offline driver pack.",TD_WARNING_ICON);
+   if(!opened)ui::notify(window,L"Fixmere",L"Fixmere Network did not start",L"Open Fixmere Network and choose Update pack.",TD_WARNING_ICON);
   }
   return 0;}
  case WM_CREATE:{ui::init(window);ui::surface(window);heading=ui::text(window,L"Fixmere",1,ui::section);subtitle=ui::text(window,homeSubtitle(),2,nullptr,SS_ENDELLIPSIS);ui::secondary(subtitle);SetPropW(heading,L"FixmereCanvas",(HANDLE)1);SetPropW(subtitle,L"FixmereCanvas",(HANDLE)1);
@@ -984,7 +997,8 @@ LRESULT CALLBACK proc(HWND window,UINT m,WPARAM a,LPARAM b){
   // The All tools catalogue is built after the first frame (WinMain): nobody sees it before a search, and it costs 30-50 ms.
   refreshAvailability();fonts();refreshWorkspacePreferences(window);return 0;}
  case WM_ACTIVATE:if(LOWORD(a)!=WA_INACTIVE&&!firstPaintPending){
-  if(statusDirty){statusDirty=false;statusRefreshRequested=true;}refreshStatus(window);
+  if(statusDirty){statusDirty=toolStillOpen();statusRefreshRequested=true;} // a result can come after the first look back
+  refreshStatus(window);
   refreshAvailability();if(catalogOpen)catalog::fill(true);refreshWorkspacePreferences(window);refreshUpdatePreference();
  }else closeUpdatePanel();break; // DefWindowProc still gives the window keyboard focus
  case WM_MOVE:closeUpdatePanel(true);break;

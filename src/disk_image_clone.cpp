@@ -28,6 +28,7 @@
 #pragma comment(lib,"user32.lib")
 #pragma comment(lib,"comdlg32.lib")
 #pragma comment(lib,"comctl32.lib")
+#include "error_text.hpp"
 #include "wimg_format.hpp"
 namespace physical {struct Disk;}
 namespace image {
@@ -179,7 +180,7 @@ static std::wstring describeWimg(const wimg::Reader&r){std::wstring source(r.hea
  return L"Fixmere image captured "+capturedAt(r.header.created)+(comment.empty()?L"":L"\r\nComment: "+comment)+L"\r\nSource: "+(source.empty()?L"not recorded":source)+L"\r\nDisk size: "+sizeLabel(r.header.diskBytes)+L" ("+std::to_wstring(r.header.diskBytes)+L" bytes), "+std::to_wstring(r.header.sectorBytes)+L"-byte sectors\r\nImage file: "+sizeLabel(r.fileBytes)+L"\r\n"+hashName(r.header.version)+L": "+hex(digest)+((r.trailer.flags&wimg::UnreadableZeroed)?L"\r\nWARNING: unreadable source sectors were stored as zeros; this image is not an exact copy.":L"");}
 // Resumable capture journal (UTF-8 text): what was captured, then one "chunk" line per chunk known to be on disk.
 constexpr DWORD ResumeChanged=ERROR_REVISION_MISMATCH; // the source differs from the interrupted capture: it starts over
-struct Journal {int format=2;std::wstring source;ULONGLONG length=0;DWORD sector=0;int compression=0;bool free=false;std::vector<std::wstring> snapshots;std::vector<wimg::Entry> chunks;BootStores bootStores;};
+struct Journal {int format=2;std::wstring source;ULONGLONG length=0;DWORD sector=0;int compression=0;bool free=false;std::vector<std::wstring> snapshots;std::vector<wimg::Entry> chunks;BootStores bootStores,bad;};
 static constexpr wchar_t journalSuffix[]=L".fixmere-journal",oldJournalSuffix[]=L".waymark-journal";
 static std::wstring journalPath(const std::wstring& image){
  const auto current=image+journalSuffix;
@@ -259,11 +260,18 @@ static bool readJournal(const std::wstring&path,Journal&j){Handle f(CreateFileW(
    j.bootStores.emplace_back(start,length);
    continue;
   }
+  if(key=="bad"){ /* sectors skipped in a chunk listed further down; a damaged line ends the list before that chunk */
+   uint64_t start=0,length=0;char extra=0;
+   if(!(l>>start>>length)||(l>>extra)||!length||start%512||length%512||start>=j.length||length>j.length-start||start/Chunk<j.chunks.size()||start/Chunk!=(start+length-1)/Chunk)break;
+   j.bad.emplace_back(start,length);
+   continue;
+  }
   std::getline(l,rest);if(!rest.empty()&&rest[0]==' ')rest.erase(0,1);
   if(key=="source")j.source=fromUtf8(rest);else if(key=="length")j.length=_strtoui64(rest.c_str(),nullptr,10);else if(key=="sector")j.sector=DWORD(strtoul(rest.c_str(),nullptr,10));
   else if(key=="compression")j.compression=atoi(rest.c_str());else if(key=="free")j.free=rest=="1";else if(key=="snapshot")j.snapshots.push_back(fromUtf8(rest));}
  /* A crash can truncate an append after some EFI chunks were listed. Rewind the whole partition. */
  while(!j.chunks.empty()&&splitsBootStore(j.bootStores,j.chunks.size()*ULONGLONG(Chunk)))j.chunks.pop_back();
+ j.bad.erase(std::remove_if(j.bad.begin(),j.bad.end(),[&](const auto& range){return range.first/Chunk>=j.chunks.size();}),j.bad.end());
  return true;}
 static std::wstring resumeSource(const std::wstring& source){
  const auto bytes=utf8(source);
@@ -308,16 +316,24 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
   }
   if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);
   std::vector<wimg::Entry> resumed;
-  BootStores journalBootStores=hooks.bootStores;
+  BootStores journalBootStores=hooks.bootStores,journalBad;
+  std::string badLines; /* skipped sectors the journal does not list yet */
+  const auto noteBad=[&](const std::vector<std::pair<ULONGLONG,ULONGLONG>>& ranges){for(auto&r:ranges){
+   badLines+="bad "+std::to_string(r.first)+" "+std::to_string(r.second-r.first)+"\n";
+   if(!result.bad.empty()&&result.bad.back().second==r.first)result.bad.back().second=r.second;else result.bad.push_back(r);}};
   if(resumable){temporary=resumePartial(dst);Journal j;
    if(hooks.resume&&readJournal(journalFile,j)&&j.format==2&&j.source==resumeSource(hooks.sourceId)&&j.length==length&&j.sector==hooks.sector&&j.compression==hooks.compression&&j.free==bool(hooks.unused)&&j.snapshots==hooks.snapshots&&!j.chunks.empty()&&j.chunks.size()*ULONGLONG(Chunk)<length){
     if(!j.bootStores.empty()&&j.bootStores!=hooks.bootStores){
      result.partial=temporary.wstring(); /* Preserve the prior capture and its owned snapshots until the technician discards it. */
-     throw Failure("The saved EFI partition ranges no longer match this capture. Choose No to start a new capture.",ERROR_INVALID_DATA);
+     throw Failure("The saved EFI partition ranges no longer match this capture. Choose Start a new capture.",ERROR_INVALID_DATA);
+    }
+    if(!j.bad.empty()&&!hooks.skipBad){
+     result.partial=temporary.wstring();
+     throw Failure("Unreadable sectors were skipped in the saved part. Tick Skip unreadable sectors to resume it, or start a new capture.",ERROR_CRC);
     }
     output.h=CreateFileW(temporary.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
    }
-   if(output.valid()){resumed=j.chunks;journaled=resumed.size();ownsJournal=true;journalBootStores=std::move(j.bootStores);}}
+   if(output.valid()){resumed=j.chunks;journaled=resumed.size();ownsJournal=true;journalBootStores=std::move(j.bootStores);journalBad=std::move(j.bad);}}
   else temporary=fs::path(dst).wstring()+L".fixmere-partial-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
   // Read sharing only, for the uncached read-back handle: nobody else can write, rename or delete the partial.
   if(!output.valid())output.h=CreateFileW(temporary.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL|FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
@@ -345,13 +361,29 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
      if(wimg::compressed(e.method)){auto&slot=decompressors.d[wimg::codecSlot(e.method)];if(!slot)require(CreateDecompressor(wimg::codec(e.method),nullptr,&slot)!=FALSE,"The Windows compression engine is unavailable.");d=slot;}
      wimg::decodeChunk(readImage,e,i,Chunk,d,packed,decoded);
      const uint64_t offset=i*ULONGLONG(Chunk);
+     std::vector<std::pair<ULONGLONG,ULONGLONG>> bad;for(auto&r:journalBad)if(r.first/Chunk==i)bad.push_back({r.first,r.first+r.second});
      if(insideBootStore(journalBootStores,offset,Chunk)){
-      keptBootStore=true;
+      keptBootStore=true;noteBad(bad);
       hooks.seek(input.h,offset+Chunk);
      }else{
       DWORD read=0;
-      require(hooks.read(input.h,buffer.p,Chunk,&read)!=FALSE,"Cannot reread the source for resume; saved progress was kept.");
-      if(read!=Chunk)throw Failure("Short source read during resume; saved progress was kept.",ERROR_HANDLE_EOF);
+      const BOOL readOk=bad.empty()?hooks.read(input.h,buffer.p,Chunk,&read):FALSE;
+      if(hooks.skipBad&&(!readOk||read!=Chunk)){
+       // Sectors that were skipped stay zero and stay listed, even when they can be read now. A journal from before 1.0 does
+       // not list them: a sector that cannot be read and is zero in the image counts as skipped.
+       std::vector<std::pair<ULONGLONG,ULONGLONG>> skipped;
+       for(DWORD s=0;s<Chunk;s+=hooks.sector){if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);const ULONGLONG from=offset+s;
+        if(std::none_of(bad.begin(),bad.end(),[from](const auto&r){return from>=r.first&&from<r.second;})){
+         if(hooks.readAt(input.h,from,buffer.p+s,hooks.sector))continue;
+         const DWORD error=GetLastError();
+         if(!std::all_of(decoded.begin()+s,decoded.begin()+s+hooks.sector,[](uint8_t v){return v==0;}))throw Failure("Cannot reread the source for resume; saved progress was kept.",error);}
+        memset(buffer.p+s,0,hooks.sector);
+        if(!skipped.empty()&&skipped.back().second==from)skipped.back().second+=hooks.sector;else skipped.push_back({from,from+hooks.sector});}
+       noteBad(skipped);hooks.seek(input.h,offset+Chunk);
+      }else{
+       require(readOk!=FALSE,"Cannot reread the source for resume; saved progress was kept.");
+       if(read!=Chunk)throw Failure("Short source read during resume; saved progress was kept.",ERROR_HANDLE_EOF);
+      }
       same=!memcmp(buffer.p,decoded.data(),Chunk);if(!same)differs=i;
      }
      if(same){addChunk(sourceHash,sparse,i,decoded.data(),Chunk);progress.done=(i+1)*ULONGLONG(Chunk);}}
@@ -362,9 +394,9 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
     throw Failure(why.c_str(),ResumeChanged);}
    writer=std::make_unique<wimg::Writer>(writeAll,length,hooks.sector,hooks.description,hooks.comment,hooks.compression,hooks.parts,bool(unusedChunk),&resumed);
    position=resumed.size()*ULONGLONG(Chunk);result.bytes=position;progress.done=position;progress.phase=1;resumedRun=true;}
-  auto commitJournal=[&]{require(FlushFileBuffers(output.h)!=FALSE,"Could not flush destination data.");std::string lines;const auto&e=writer->entries();
+  auto commitJournal=[&]{require(FlushFileBuffers(output.h)!=FALSE,"Could not flush destination data.");std::string lines=badLines;const auto&e=writer->entries();
    for(;journaled<e.size();++journaled)lines+="chunk "+std::to_string(e[journaled].offset)+" "+std::to_string(e[journaled].stored)+" "+std::to_string(e[journaled].crc)+" "+std::to_string(unsigned(e[journaled].method))+"\n";
-   require(writeText(journal.h,lines)&&FlushFileBuffers(journal.h)!=FALSE,"Could not write the resume journal.");};
+   require(writeText(journal.h,lines)&&FlushFileBuffers(journal.h)!=FALSE,"Could not write the resume journal.");badLines.clear();};
   if(resumable&&resumed.empty()){journal.h=CreateFileW(journalFile.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);ownsJournal=journal.valid();journaled=0;require(journal.valid()&&writeText(journal.h,journalHeader(hooks,length,journalBootStores)),"Cannot create the resume journal beside the image.");if(!writer->entries().empty())commitJournal();}
   else if(resumable){
    // Resuming: the saved checkpoint is rewritten to a side file and swapped in, so a second interruption (power loss)
@@ -398,7 +430,7 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
    while(position<length){if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);
     {std::unique_lock<std::mutex> l(ring.m);ring.cv.wait(l,[&]{return ring.count>0;});}auto&it=ring.item[ring.head];BYTE*const p=ring.buffer[ring.head].p;if(it.failed)std::rethrow_exception(it.failed);
     if(it.skip)writer->skip(it.n);
-    else{for(auto&r:it.bad)if(!result.bad.empty()&&result.bad.back().second==r.first)result.bad.back().second=r.second;else result.bad.push_back(r);
+    else{noteBad(it.bad);
      addChunk(sourceHash,sparse,position/Chunk,p,it.n);if(writer)writer->add(p,it.n);else writeAll(p,it.n);if(journal.valid()&&writer->entries().size()>=journaled+hooks.journalEvery&&!splitsBootStore(hooks.bootStores,writer->entries().size()*ULONGLONG(Chunk)))commitJournal();}
     position+=it.n;progress.done=position;result.bytes=position;
     {std::lock_guard<std::mutex> l(ring.m);ring.head=(ring.head+1)%4;--ring.count;}ring.cv.notify_all();}}
@@ -421,29 +453,37 @@ static Result copy(const std::wstring&source,const std::wstring&destination,std:
   require(SetFileInformationByHandle(output.h,FileRenameInfo,rename,(DWORD)renameStorage.size())!=FALSE,"Cannot publish image. Destination may have appeared during the copy.");ownsPartial=false;result.partial.clear();result.success=true;result.sha256=hex(sourceDigest);result.message=container&&!verified?L"Completed. The image was written with its chunk checksums and SHA-256, but not read back (Verify after capture was off). Run Verify image before relying on it. Image size "+sizeLabel(storedBytes)+L" for a "+sizeLabel(length)+L" disk.":container?L"Completed. The image was read back and decoded: every chunk checksum and the SHA-256 match the source. Image size "+sizeLabel(storedBytes)+L" for a "+sizeLabel(length)+L" disk.":L"Completed. Destination read-back SHA-256 matches the bytes read from the source.";if(verified)result.message+=readNote(fromDrive);
   if(!result.bad.empty()){ULONGLONG lost=0;for(auto&r:result.bad)lost+=r.second-r.first;result.message+=L" WARNING: "+std::to_wstring(lost/hooks.sector)+L" unreadable sectors ("+std::to_wstring(lost)+L" bytes in "+std::to_wstring(result.bad.size())+L" ranges) were written as zeros. The image is NOT an exact copy of the source; the ranges are listed in the report.";}
   output.close();if(!container)result.message+=writeSidecar(dst,result.sha256,capturedSector)?L" SHA-256 saved beside the image as "+fs::path(sidecarPath(dst)).filename().wstring()+L".":L" The .sha256 file could not be written beside the image.";progress.phase=4;
- }catch(const Failure&e){result.error=e.code;result.cancelled=e.code==ERROR_CANCELLED;std::string message=e.what();result.message.assign(message.begin(),message.end());}
- catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;std::string m=e.what();result.message=L"Operation failed: "+std::wstring(m.begin(),m.end());}
+ }catch(const Failure&e){result.error=e.code;result.cancelled=e.code==ERROR_CANCELLED;std::string message=e.what();result.message=live::widen(message);}
+ catch(const std::exception&e){result.error=ERROR_GEN_FAILURE;std::string m=e.what();result.message=L"Operation failed: "+live::widen(m);}
  journal.close();
  // A failure keeps the finished part for a resume; a cancel, a success or a changed source removes the journal.
- if(resumable&&ownsPartial&&!result.cancelled&&result.error!=ResumeChanged&&journaled>0){output.close();ownsPartial=false;result.partial=temporary.wstring();result.message+=L" The finished part was kept: start the same capture again to resume it.";if(!hooks.snapshots.empty())result.message+=L" Windows keeps a snapshot of the disk for it, which uses space on that disk; to drop both, start the capture into the same folder and choose No.";}
- else{if(ownsJournal&&!journalFile.empty())DeleteFileW(journalFile.c_str());}
+ if(resumable&&ownsPartial&&!result.cancelled&&result.error!=ResumeChanged&&journaled>0){output.close();ownsPartial=false;result.partial=temporary.wstring();result.message+=L" The finished part was kept: start the same capture again to resume it.";if(!hooks.snapshots.empty())result.message+=L" Windows keeps a snapshot of the disk for it, which uses space on that disk; to drop both, start the capture into the same folder and choose Start a new capture.";}
+ else{if(result.cancelled&&ownsPartial)result.message+=L" The unfinished image was removed; nothing was saved.";if(ownsJournal&&!journalFile.empty())DeleteFileW(journalFile.c_str());}
  if(result.success&&resumedRun)result.message+=keptBootStore
   ?L" It was resumed after an interruption. Fixmere Disk kept the original EFI data and checked the other saved data against the source."
   :L" It was resumed after an interruption: the part captured before was read again and matched the source.";
+ if(result.success&&resumedRun&&!result.bad.empty())result.message+=L" Sectors skipped before the interruption could not be compared.";
  output.close();if(ownsPartial){if(DeleteFileW(temporary.c_str()))result.partial.clear();else result.message+=L" Partial-file removal failed; remove this incomplete file: "+temporary.wstring();}return result;
 }
 
-// The 512-byte footer of a fixed VHD (Microsoft's VHD format, big-endian): geometry by the specification's CHS rule,
+// The 512-byte footer of a dynamic VHD (Microsoft's VHD format, big-endian): geometry by the specification's CHS rule,
 // the checksum is the one's complement of the byte sum with the checksum field zero.
 static std::array<BYTE,512> vhdFooter(ULONGLONG bytes,DWORD timestamp,const BYTE id[16]){std::array<BYTE,512> f{};
  auto be=[&](size_t at,ULONGLONG v,int n){for(int i=n-1;i>=0;--i){f[at+size_t(i)]=BYTE(v&0xff);v>>=8;}};
- memcpy(f.data(),"conectix",8);be(8,2,4);be(12,0x00010000,4);be(16,~0ull,8);be(24,timestamp,4);memcpy(f.data()+28,"wmrk",4);be(32,0x00010000,4);memcpy(f.data()+36,"Wi2k",4);be(40,bytes,8);be(48,bytes,8);
+ memcpy(f.data(),"conectix",8);be(8,2,4);be(12,0x00010000,4);be(16,512,8);be(24,timestamp,4);memcpy(f.data()+28,"wmrk",4);be(32,0x00010000,4);memcpy(f.data()+36,"Wi2k",4);be(40,bytes,8);be(48,bytes,8);
  ULONGLONG sectors=std::min<ULONGLONG>(bytes/512,65535ull*16*255);ULONGLONG spt,heads,cth;
  if(sectors>=65535ull*16*63){spt=255;heads=16;cth=sectors/spt;}
  else{spt=17;cth=sectors/spt;heads=std::max<ULONGLONG>(4,(cth+1023)/1024);if(cth>=heads*1024||heads>16){spt=31;heads=16;cth=sectors/spt;}if(cth>=heads*1024){spt=63;heads=16;cth=sectors/spt;}}
- be(56,cth/heads,2);f[58]=BYTE(heads);f[59]=BYTE(spt);be(60,2,4);memcpy(f.data()+68,id,16);
+ be(56,cth/heads,2);f[58]=BYTE(heads);f[59]=BYTE(spt);be(60,3,4);memcpy(f.data()+68,id,16);
  DWORD sum=0;for(auto b:f)sum+=b;be(64,~sum&0xffffffffu,4);return f;}
-// Export a .wimg as a fixed VHD beside it (<name>.vhd). Zero chunks stay holes in a sparse file. The VHD's disk bytes are
+constexpr DWORD VhdBlock=2*1024*1024,VhdStep=VhdBlock+4096; /* one sector says which sectors are used; the data after it starts on 4 KB */
+// The 1024-byte header of a dynamic VHD: where the block table stands and how many blocks it has.
+static std::array<BYTE,1024> vhdHeader(ULONGLONG blocks){std::array<BYTE,1024> h{};
+ auto be=[&](size_t at,ULONGLONG v,int n){for(int i=n-1;i>=0;--i){h[at+size_t(i)]=BYTE(v&0xff);v>>=8;}};
+ memcpy(h.data(),"cxsparse",8);be(8,~0ull,8);be(16,1536,8);be(24,0x00010000,4);be(28,blocks,4);be(32,VhdBlock,4);
+ DWORD sum=0;for(auto b:h)sum+=b;be(36,~sum&0xffffffffu,4);return h;}
+// Export a .wimg as a dynamic VHD beside it (<name>.vhd). Empty blocks are left out. Not a sparse file: Windows refuses to
+// mount one. The VHD's disk bytes are
 // read back and must match the image's SHA-256 before the file gets its final name. Windows mounts a .vhd from Explorer.
 static Result exportVhd(const std::wstring& source,std::atomic<bool>&cancel,Progress&progress){
  Result r;fs::path temporary;Handle out;bool owns=false;
@@ -455,26 +495,35 @@ static Result exportVhd(const std::wstring& source,std::atomic<bool>&cancel,Prog
   const ULONGLONG bytes=reader->diskBytes();if(bytes>(2040ull<<30))throw Failure("A VHD holds at most 2.19 TB; this disk is larger.");
   const auto target=fs::path(path).replace_extension(L".vhd");if(GetFileAttributesW(target.c_str())!=INVALID_FILE_ATTRIBUTES)throw Failure("A file with the VHD's name already exists beside the image.",ERROR_FILE_EXISTS);
   temporary=target;temporary+=L".partial";
-  out.h=CreateFileW(temporary.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);require(out.valid(),"Cannot create the VHD file beside the image.");owns=true;
-  DWORD got=0;DeviceIoControl(out.h,FSCTL_SET_SPARSE,nullptr,0,nullptr,0,&got,nullptr); // best effort: FAT and exFAT write the zeros instead
+  out.h=CreateFileW(temporary.c_str(),GENERIC_READ|GENERIC_WRITE|DELETE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(!out.valid()&&GetLastError()==ERROR_FILE_EXISTS)throw Failure(("An unfinished VHD export is in the way: "+live::narrow(temporary.wstring())+". Delete that file, then export again.").c_str(),ERROR_FILE_EXISTS);
+  require(out.valid(),"Cannot create the VHD file beside the image.");owns=true;
+  const ULONGLONG blocks=(bytes+VhdBlock-1)/VhdBlock,tableBytes=(blocks*4+511)/512*512;std::vector<BYTE> table(size_t(tableBytes),0xff);ULONGLONG next=(1536+tableBytes+4095)/4096*4096+4096-512; /* so the data after each 512-byte map starts on 4 KB */
+  const std::vector<BYTE> used(512,0xff);
   progress.total=bytes*2;progress.phase=1;std::vector<BYTE> chunk(Chunk);Sha256 hash;ULONGLONG done=0;
   auto at=[&](ULONGLONG off){LARGE_INTEGER p{};p.QuadPart=LONGLONG(off);require(SetFilePointerEx(out.h,p,nullptr,FILE_BEGIN)!=FALSE,"Cannot position in the VHD file.");};
   auto writeAll=[&](const BYTE*p,size_t n){while(n){DWORD wrote=0;require(WriteFile(out.h,p,DWORD(std::min<size_t>(n,Chunk)),&wrote,nullptr)!=FALSE&&wrote,"Writing the VHD failed.");p+=wrote;n-=wrote;}};
   try{while(done<bytes){if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);const size_t n=size_t(std::min<ULONGLONG>(Chunk,bytes-done));const uint64_t i=done/Chunk;if(reader->hashed(i)){if(reader->read(done,chunk.data(),n)!=n)throw Failure("Image read failed.");addChunk(hash,reader->header.version>=3,i,chunk.data(),DWORD(n));
-    if(!std::all_of(chunk.begin(),chunk.begin()+n,[](BYTE b){return b==0;})){at(done);writeAll(chunk.data(),n);}}done+=n;progress.done=done;}}catch(const Failure&){throw;}catch(const std::exception&e){throw Failure(e.what(),ERROR_CRC);}
+    for(size_t part=0;part<n;part+=VhdBlock){const size_t size=std::min<size_t>(VhdBlock,n-part);const auto from=chunk.begin()+ptrdiff_t(part);if(std::all_of(from,from+ptrdiff_t(size),[](BYTE b){return b==0;}))continue;
+     const ULONGLONG sector=next/512;for(int k=0;k<4;++k)table[size_t((done+part)/VhdBlock)*4+size_t(k)]=BYTE(sector>>(24-8*k));
+     at(next);writeAll(used.data(),used.size());writeAll(chunk.data()+part,size);if(size<VhdBlock){const std::vector<BYTE> rest(VhdBlock-size,0);writeAll(rest.data(),rest.size());}next+=VhdStep;}}done+=n;progress.done=done;}}catch(const Failure&){throw;}catch(const std::exception&e){throw Failure(e.what(),ERROR_CRC);}
   const auto digest=hash.finish();if(memcmp(digest.data(),reader->trailer.sha256,32))throw Failure("The image decodes, but its SHA-256 does not match the value recorded at capture. The image is damaged.",ERROR_CRC);
   BYTE id[16]{};require(BCryptGenRandom(nullptr,id,16,BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0,"No random numbers for the VHD identifier.");
   FILETIME now{};GetSystemTimeAsFileTime(&now);const ULONGLONG ticks=(ULONGLONG(now.dwHighDateTime)<<32)|now.dwLowDateTime;const DWORD seconds=DWORD((ticks/10000000ull)-12591158400ull); // since 2000-01-01
-  const auto footer=vhdFooter(bytes,seconds,id);at(bytes);writeAll(footer.data(),footer.size());require(SetEndOfFile(out.h)!=FALSE&&FlushFileBuffers(out.h)!=FALSE,"Finishing the VHD file failed.");
-  progress.phase=2;at(0);Sha256 again;ULONGLONG back=0;
-  while(back<bytes){if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);const DWORD n=DWORD(std::min<ULONGLONG>(Chunk,bytes-back));const uint64_t i=back/Chunk;if(reader->hashed(i)){at(back);DWORD read=0;require(ReadFile(out.h,chunk.data(),n,&read,nullptr)!=FALSE&&read==n,"Reading the VHD back failed.");addChunk(again,reader->header.version>=3,i,chunk.data(),n);}back+=n;progress.done=bytes+back;}
-  at(bytes);std::array<BYTE,512> tail{};DWORD read=0;require(ReadFile(out.h,tail.data(),512,&read,nullptr)!=FALSE&&read==512,"Reading the VHD back failed.");
-  if(again.finish()!=digest||tail!=footer)throw Failure("The VHD read back differs from the image. It was not kept.",ERROR_CRC);
+  const auto footer=vhdFooter(bytes,seconds,id);const auto header=vhdHeader(blocks);at(0);writeAll(footer.data(),footer.size());writeAll(header.data(),header.size());writeAll(table.data(),table.size());at(next);writeAll(footer.data(),footer.size());require(SetEndOfFile(out.h)!=FALSE&&FlushFileBuffers(out.h)!=FALSE,"Finishing the VHD file failed.");
+  progress.phase=2;Sha256 again;ULONGLONG back=0;
+  auto readAll=[&](ULONGLONG from,void* to,DWORD n){at(from);DWORD read=0;require(ReadFile(out.h,to,n,&read,nullptr)!=FALSE&&read==n,"Reading the VHD back failed.");};
+  std::array<BYTE,512> first{};std::array<BYTE,1024> second{};std::vector<BYTE> map(512),kept(table.size());readAll(0,first.data(),512);readAll(512,second.data(),1024);readAll(1536,kept.data(),DWORD(kept.size()));
+  while(back<bytes){if(cancel)throw Failure("Cancelled.",ERROR_CANCELLED);const DWORD n=DWORD(std::min<ULONGLONG>(Chunk,bytes-back));const uint64_t i=back/Chunk;if(reader->hashed(i)){for(DWORD part=0;part<n;part+=VhdBlock){const DWORD size=std::min<DWORD>(VhdBlock,n-part);const BYTE*e=kept.data()+size_t((back+part)/VhdBlock)*4;const ULONGLONG sector=(ULONGLONG(e[0])<<24)|(e[1]<<16)|(e[2]<<8)|e[3];
+     if(sector==0xffffffff){std::fill_n(chunk.begin()+ptrdiff_t(part),size,BYTE(0));continue;}readAll(sector*512,map.data(),512);if(map!=used)throw Failure("The VHD read back differs from the image. It was not kept.",ERROR_CRC);readAll(sector*512+512,chunk.data()+part,size);}
+    addChunk(again,reader->header.version>=3,i,chunk.data(),n);}back+=n;progress.done=bytes+back;}
+  std::array<BYTE,512> tail{};readAll(next,tail.data(),512);
+  if(again.finish()!=digest||tail!=footer||first!=footer||second!=header||kept!=table)throw Failure("The VHD read back differs from the image. It was not kept.",ERROR_CRC);
   out.close();require(MoveFileExW(temporary.c_str(),target.c_str(),MOVEFILE_WRITE_THROUGH)!=FALSE,"Cannot give the VHD its final name.");owns=false;
   r.success=true;r.bytes=bytes;r.sha256=hex(digest);r.partial=target.wstring();
-  r.message=L"Exported "+target.wstring()+L": a fixed VHD of "+std::to_wstring(bytes/1000000)+L" MB. Its disk bytes were read back and match the image (SHA-256). To look inside, right-click it in Explorer and choose Mount, then Eject when done. Do not mount it on the PC the disk came from while that disk is connected.";progress.phase=4;
- }catch(const Failure&e){r.error=e.code;r.cancelled=e.code==ERROR_CANCELLED;std::string m=e.what();r.message.assign(m.begin(),m.end());}
- catch(const std::exception&e){r.error=ERROR_GEN_FAILURE;std::string m=e.what();r.message=L"The VHD export failed: "+std::wstring(m.begin(),m.end());}
+  r.message=L"Exported "+target.wstring()+L": a VHD of a "+sizeLabel(bytes)+L" disk; the file takes "+sizeLabel(next+512)+L". Its disk bytes were read back and match the image (SHA-256). To look inside, right-click it in Explorer and choose Mount, then Eject when done. Do not mount it on the PC the disk came from while that disk is connected.";progress.phase=4;
+ }catch(const Failure&e){r.error=e.code;r.cancelled=e.code==ERROR_CANCELLED;std::string m=e.what();r.message=live::widen(m);}
+ catch(const std::exception&e){r.error=ERROR_GEN_FAILURE;std::string m=e.what();r.message=L"The VHD export failed: "+live::widen(m);}
  if(owns){out.close();DeleteFileW(temporary.c_str());}
  return r;
 }
@@ -500,8 +549,8 @@ static Result verifyImage(const std::wstring& source,const std::wstring& expecte
   if(done!=(ULONGLONG)size.EndOfFile.QuadPart||last.EndOfFile.QuadPart!=size.EndOfFile.QuadPart||before.LastWriteTime.QuadPart!=after.LastWriteTime.QuadPart)throw Failure("Image changed while being read.");
   r.bytes=done;r.sha256=hex(hash.finish());if(!expected.empty()&&_wcsicmp(expected.c_str(),r.sha256.c_str()))throw Failure("Image SHA-256 does not match the supplied reference.",ERROR_CRC);
   r.success=true;r.message=expected.empty()?L"Read completed. SHA-256 fingerprint calculated; no reference hash was supplied.":L"Read completed. SHA-256 matches the supplied reference.";r.message+=readNote(fromDrive);progress.phase=4;
- }catch(const Failure&e){r.error=e.code;r.cancelled=e.code==ERROR_CANCELLED;std::string m=e.what();r.message.assign(m.begin(),m.end());}
- catch(const std::exception&e){r.error=ERROR_GEN_FAILURE;std::string m=e.what();r.message=L"Image reading failed: "+std::wstring(m.begin(),m.end());}
+ }catch(const Failure&e){r.error=e.code;r.cancelled=e.code==ERROR_CANCELLED;std::string m=e.what();r.message=live::widen(m);}
+ catch(const std::exception&e){r.error=ERROR_GEN_FAILURE;std::string m=e.what();r.message=L"Image reading failed: "+live::widen(m);}
  return r;
 }
 } // namespace image

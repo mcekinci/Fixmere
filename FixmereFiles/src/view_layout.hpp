@@ -10,7 +10,7 @@ struct ViewRect { int x=0,y=0,w=0,h=0; };
 struct WorkspaceLayout {
     ViewRect body,panes[2],divider,treeDividers[2];
     int treeWidths[2]={};
-    bool visible[2]={};
+    bool visible[2]={},stacked=false;
 };
 inline int ViewClamp(int value,int low,int high) {
     if (high<low) low=high;
@@ -18,22 +18,25 @@ inline int ViewClamp(int value,int low,int high) {
 }
 // On a short window the open Transfers panel puts its options beside the progress card, leaving 32 DIP more for the files.
 inline bool TransfersCompact(int width,int height) { return height<640 && width>=760; }
-inline int TransfersPanelHeight(int width,int height,bool transfers) {
-    return !transfers ? 38 : TransfersCompact(width,height) ? 108 : 140;
+inline constexpr int TransferTabsHeight=40; // one tab per transfer, above the card
+inline int TransfersPanelHeight(int width,int height,bool transfers,bool tabs=false) {
+    return !transfers ? 38 : (TransfersCompact(width,height) ? 108 : 140)+(tabs ? TransferTabsHeight : 0);
 }
 inline WorkspaceLayout CalculateWorkspaceLayout(int width,int height,WorkspaceView view,
-        unsigned active,int split,bool transfers,bool trees,const int* preferredTrees) {
+        unsigned active,int split,bool transfers,bool trees,const int* preferredTrees,bool tabs=false) {
     WorkspaceLayout out;
     int w=width>16 ? width-16 : 0;
     const int top=132;
-    int h=height-top-TransfersPanelHeight(width,height,transfers);
+    int h=height-top-TransfersPanelHeight(width,height,transfers,tabs);
     if (h<0) h=0;
     out.body={8,top,w,h};
     if (view==WorkspaceView::Single) {
         active=active ? 1u : 0u;
         out.panes[active]=out.body; out.visible[active]=true;
     } else {
-        bool stacked=view==WorkspaceView::Stacked;
+        // Too low for two lists above each other (a laptop at 200%): side by side, so both keep their rows.
+        bool stacked=view==WorkspaceView::Stacked && (h>=2*150+8 || w<2*360+8);
+        out.stacked=stacked;
         int total=(stacked ? h : w)-8;
         if (total<0) total=0;
         int minimum=stacked ? 150 : 360;

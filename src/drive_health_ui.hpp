@@ -127,7 +127,7 @@ inline void show(HWND w,State&s){for(HWND c:s.cards)DestroyWindow(c);s.cards.cle
   add(s.history.partial?L"Some records could not be read.\nDisconnect counts are unavailable.":
       L"No matching partition records in the last 7 days.\nEarlier connections may be missing.");
  EnableWindow(s.save,s.read);EnableWindow(s.copy,s.read);layout(w,s);}
-inline void refresh(HWND w,State&s){if(s.worker.joinable()||s.confirming||!collect)return;if(s.clear)EnableWindow(s.clear,FALSE);EnableWindow(s.refresh,FALSE);s.bannerLevel=0;s.bannerText=L"Reading drives...";SetWindowTextW(s.banner,s.bannerText.c_str());InvalidateRect(s.banner,nullptr,FALSE);
+inline void refresh(HWND w,State&s){if(s.worker.joinable()||s.confirming||!collect)return;if(s.clear)EnableWindow(s.clear,FALSE);EnableWindow(s.refresh,FALSE);s.bannerLevel=0;s.bannerText=L"Reading drives...";SetWindowTextW(s.banner,s.bannerText.c_str());ui::named(s.banner,s.bannerText.c_str());InvalidateRect(s.banner,nullptr,FALSE);
  // The worker owns the visit until join. Save before reading events, even if the window is closing.
  s.worker=std::thread([w,&s,read=collect]{std::vector<Drive> found;std::wstring error;s.incomingHistory={};if(!s.pe)try{s.visit.start();}catch(...){}
  try{found=read();}catch(const std::exception&e){error.assign(e.what(),e.what()+strlen(e.what()));}catch(...){}try{s.visit.update(found,s.pe);}catch(...){for(auto& d:found)drive_health_history::status(d,drive_health_history::unavailable);}
@@ -166,10 +166,11 @@ inline void drawCard(DRAWITEMSTRUCT*p,const Drive&d,bool full){ui::buffered(p,[&
    powerHours(dc,s.value,d.health.hours/24,v.right-v.left):s.value;
   SetTextColor(dc,s.level<0?ui::muted:s.level==0?ui::ink:strong);DrawTextW(dc,value.c_str(),-1,&v,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
   SelectObject(dc,ui::captionFont);SetTextColor(dc,ui::muted);DrawTextW(dc,cell<ui::d(165)&&!wcscmp(s.label,L"Spare / threshold")?L"Spare / limit":s.label,-1,&n,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS|DT_NOPREFIX);
-  if(s.label==std::wstring(L"Temperature")&&d.health.celsius>0){ // gauge 20-80 C: green, amber from 50, red from the hot limit
+  if(s.label==std::wstring(L"Temperature")&&d.health.celsius>0){ // gauge 20-80 C: green, amber and red from the limits of this kind of drive
    RECT gauge{v.left,f.bottom-ui::d(12),f.right-ui::d(10),f.bottom-ui::d(7)};const int w=gauge.right-gauge.left;const auto at=[&](int c){return gauge.left+MulDiv(w,(std::clamp)(c,20,80)-20,60);};
+   const auto& limit=drive_health::heatLimit(d.bus==L"NVMe"||d.health.critical>=0);const int warm=at(int(limit.warn)),hot=at(int(limit.hot));
    COLORREF okT,okS,warnT,warnS,badT,badS;ui::tone(1,okT,okS);ui::tone(2,warnT,warnS);ui::tone(3,badT,badS);
-   ui::roundRect(dc,RECT{gauge.left,gauge.top,at(50),gauge.bottom},ui::d(2),okS,CLR_NONE);ui::roundRect(dc,RECT{at(50),gauge.top,at(drive_health::HotCelsius),gauge.bottom},ui::d(2),warnS,CLR_NONE);ui::roundRect(dc,RECT{at(drive_health::HotCelsius),gauge.top,gauge.right,gauge.bottom},ui::d(2),badS,CLR_NONE);
+   ui::roundRect(dc,RECT{gauge.left,gauge.top,warm,gauge.bottom},ui::d(2),okS,CLR_NONE);ui::roundRect(dc,RECT{warm,gauge.top,hot,gauge.bottom},ui::d(2),warnS,CLR_NONE);ui::roundRect(dc,RECT{hot,gauge.top,gauge.right,gauge.bottom},ui::d(2),badS,CLR_NONE);
    const int x=at(d.health.celsius);ui::roundRect(dc,RECT{x-ui::d(2),gauge.top-ui::d(4),x+ui::d(2),gauge.bottom+ui::d(4)},ui::d(2),ui::ink,CLR_NONE);}}
  RECT why{left,r.top+ui::d(figures.empty()?70:78)+int((figures.size()+columns-1)/columns)*(tileH+ui::d(8)),r.right-pad,r.top+ui::d(bodyHeight(d)-6)};SelectObject(dc,ui::body);SetTextColor(dc,ui::ink);
  DrawTextW(dc,d.health.reason.c_str(),-1,&why,DT_LEFT|DT_WORDBREAK|DT_END_ELLIPSIS|DT_NOPREFIX|DT_EDITCONTROL);
@@ -212,7 +213,7 @@ inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){auto s=state(w);
  case WM_TIMER:if(a==HotplugTimer){if(s->confirming||s->worker.joinable())return 0; /* a read is running: the timer fires again, so a drive plugged in mid-scan is still picked up */KillTimer(w,HotplugTimer);SendMessageW(w,WM_COMMAND,MAKEWPARAM(RefreshId,BN_CLICKED),0);return 0;}if(a==ExitTimer)ExitProcess(0); // read-only tool: a bridge that never answers must not leave a hidden process behind
   if(a==GlideTimer){const int before=s->scroll;scrollTo(w,*s,ui::glideStep(s->scroll,s->glide));if(s->scroll==s->glide||s->scroll==before){KillTimer(w,GlideTimer);s->gliding=false;}return 0;}
   if(a==CaptionTimer){KillTimer(w,CaptionTimer);SetWindowTextW(s->save,L"Save report...");SetWindowTextW(s->copy,L"Copy report");InvalidateRect(s->save,nullptr,FALSE);InvalidateRect(s->copy,nullptr,FALSE);return 0;}break;
- case ResultMessage:if(s->worker.joinable())s->worker.join();if(s->closing){DestroyWindow(w);return 0;}s->history=std::move(s->incomingHistory);s->drives=std::move(s->incoming);s->error=std::move(s->incomingError);s->read=true;saveFindings(s->drives);show(w,*s);selectVolume(w,*s);EnableWindow(s->refresh,TRUE);if(s->clear)EnableWindow(s->clear,TRUE);if(!GetFocus()||GetFocus()==w)SetFocus(s->refresh);return 0;
+ case ResultMessage:if(s->worker.joinable())s->worker.join();if(s->closing){DestroyWindow(w);return 0;}s->history=std::move(s->incomingHistory);s->drives=std::move(s->incoming);s->error=std::move(s->incomingError);s->read=true;saveFindings(s->drives);show(w,*s);selectVolume(w,*s);ui::announce(s->banner,s->bannerText.c_str());EnableWindow(s->refresh,TRUE);if(s->clear)EnableWindow(s->clear,TRUE);if(!GetFocus()||GetFocus()==w)SetFocus(s->refresh);return 0;
  case WM_COMMAND:if(HIWORD(a)!=BN_CLICKED)break;if(LOWORD(a)==FullSerialId){for(size_t i=0;i<s->cards.size();++i){
    SetWindowTextW(s->cards[i],drive_health::driveBlock(s->drives[i],SendMessageW(s->fullSerial,BM_GETCHECK,0,0)!=BST_CHECKED).c_str());
    InvalidateRect(s->cards[i],nullptr,FALSE);

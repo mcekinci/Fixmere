@@ -7,10 +7,14 @@
 #include "computer_location.hpp"
 #include "folder_compare.hpp"
 #include "checksum_list.hpp"
+#include "../../src/progress_card.hpp"
+#include "progress_math.hpp"
 #include <shlobj.h>
 #pragma comment(lib,"uuid.lib")
 #include <vss.h>
+#include <algorithm>
 #include <initializer_list>
+#include <iterator>
 #include <vswriter.h>
 #include <vsbackup.h>
 
@@ -27,7 +31,9 @@ void FreeToolAction(ToolAction& a) { FreeShellPaths(a.files); Release(a.destinat
 struct History {
     History* next;
     unsigned id,copied,skipped,errors,moved;
-    bool canceled,complete,moving,compareCopy;
+    bool canceled,complete,moving,compareCopy,verified,disconnected,incomplete;
+    ULONGLONG completed; DWORD milliseconds; FILETIME ended;
+    FailedItem* failures; // the first ones, within the size limit below
     const wchar_t* filter;
     SIZE_T bytes;
     Task* tasks;
@@ -39,6 +45,8 @@ static History* history=nullptr;
 static unsigned historyCount=0;
 static SIZE_T historyBytes=0;
 unsigned CompletedJobCount(){return historyCount;}
+static unsigned historyRevision=0;
+unsigned CompletedJobRevision(){return historyRevision;}
 // Transfers keep \\?\Volume{...}\ paths so a repeat finds the same disk; people read drive letters.
 wchar_t* DriveLetterPath(const wchar_t* path) {
     if (!path || Length(path)<12 || CompareStringOrdinal(path,11,L"\\\\?\\Volume{",11,TRUE)!=CSTR_EQUAL) return Duplicate(path ? path : L"");
@@ -56,14 +64,16 @@ wchar_t* DriveLetterPath(const wchar_t* path) {
 static void FreeHistory(History* h) {
     if (!h) return;
     while (h->tasks) { auto t=h->tasks; h->tasks=t->next; Release(t->source); Release(t->destination); Release(t); }
-    Release(h->source); Release(h->destination); Release(h->log); Release(h);
+    FreeFailures(h->failures); Release(h->source); Release(h->destination); Release(h->log); Release(h);
 }
 void FreeCompletedJobs() { while (history) { auto h=history; history=h->next; FreeHistory(h); } historyCount=0; historyBytes=0; }
 void RememberCompletedJob(const Job* j) {
     auto h=static_cast<History*>(Allocate(sizeof(History))); if (!h) return;
     h->id=j->id; h->copied=j->copied; h->skipped=j->skipped; h->errors=j->errors; h->moved=j->moved;
     h->canceled=j->canceled!=0; h->moving=j->moving; h->complete=true; h->bytes=sizeof(History);
-    h->compareCopy=j->compareCopy;
+    h->incomplete=j->skipped || j->filtered || j->extraDataLost || j->zoneLost || j->listingIncomplete || j->queueIncomplete;
+    h->compareCopy=j->compareCopy; h->verified=j->verify; h->disconnected=j->storageDisconnected; h->completed=j->completedBytes;
+    h->milliseconds=j->copyStarted ? GetTickCount()-j->copyStarted-j->pausedMilliseconds : 0; GetSystemTimeAsFileTime(&h->ended);
     h->filter=j->filter; // Category patterns are static for the life of the session.
     h->source=Duplicate(j->sourceLabel); h->destination=Duplicate(j->destinationLabel); h->log=Duplicate(j->logPath);
     if (!h->source || !h->destination || !h->log) { FreeHistory(h); return; }
@@ -80,11 +90,34 @@ void RememberCompletedJob(const Job* j) {
         }
         *tail=copy; tail=&copy->next; h->bytes+=bytes;
     }
-    h->next=history; history=h; ++historyCount; historyBytes+=h->bytes;
+    FailedItem** end=&h->failures;
+    for (auto f=j->failures;f;f=f->next) {
+        const SIZE_T bytes=sizeof(FailedItem)+(Length(f->source)+Length(f->destination)+2)*sizeof(wchar_t);
+        if (h->bytes+bytes>2*1024*1024) break;
+        auto copy=static_cast<FailedItem*>(Allocate(sizeof(FailedItem))); if (!copy) break;
+        copy->source=Duplicate(f->source); copy->destination=Duplicate(f->destination); copy->error=f->error; copy->fromMove=f->fromMove;
+        if (!copy->source || !copy->destination) { FreeFailures(copy); break; }
+        *end=copy; end=&copy->next; h->bytes+=bytes;
+    }
+    ++historyRevision; h->next=history; history=h; ++historyCount; historyBytes+=h->bytes;
     while (historyCount>16 || historyBytes>4*1024*1024) {
         History** at=&history; while ((*at)->next) at=&(*at)->next;
         auto last=*at; *at=nullptr; --historyCount; historyBytes-=last->bytes; FreeHistory(last);
     }
+}
+std::vector<CompletedTransfer> CompletedTransfers() {
+    std::vector<CompletedTransfer> all;
+    const auto plain=[](const wchar_t* path) { auto p=DriveLetterPath(path); std::wstring s=p ? p : L""; Release(p); return s; };
+    for (auto h=history;h;h=h->next) {
+        CompletedTransfer t; t.id=h->id; t.copied=h->copied; t.skipped=h->skipped; t.errors=h->errors; t.moved=h->moved; t.canceled=h->canceled; t.moving=h->moving;
+        t.verified=h->verified; t.disconnected=h->disconnected; t.incomplete=h->incomplete; t.repeatable=h->complete && !h->moving && h->tasks; t.bytes=h->completed; t.milliseconds=h->milliseconds; t.ended=h->ended; t.log=h->log; t.failures=h->failures;
+        for (auto task=h->tasks;task;task=task->next) ++t.items;
+        auto from=h->tasks ? ParentPath(h->tasks->source) : Duplicate(h->source),to=h->tasks ? ParentPath(h->tasks->destination) : Duplicate(h->destination);
+        t.source=plain(from); t.destination=plain(to); Release(from); Release(to);
+        t.name=t.items==1 ? Leaf(h->tasks->source) : L"";
+        all.push_back(std::move(t));
+    }
+    return all;
 }
 Job* RepeatCompletedJob(unsigned id) {
     for (auto h=history;h;h=h->next) if (h->id==id && h->complete && !h->moving) {
@@ -102,7 +135,7 @@ Job* RepeatCompletedJob(unsigned id) {
 }
 struct ToolRow { ToolRow* next; wchar_t* name; wchar_t* detail; wchar_t* path; wchar_t* other; unsigned id; };
 struct ToolState {
-    HWND window,owner,list,status,header,description,labels[4],root,include,exclude,target,start,stop,open,copy,close,extra,checks[7],browse[2];
+    HWND window,owner,progress,list,status,header,description,labels[4],root,include,exclude,target,start,stop,open,copy,close,extra,checks[7],browse[2];
     HFONT font,headingFont,boldFont;
     HBRUSH canvasBrush,cardBrush;
     RECT frames[4]; // painted frames of root, include, exclude and target
@@ -120,7 +153,7 @@ struct ToolState {
     ToolRow* displayed;
     bool renderPending;
     volatile LONG cancel,done;
-    bool closing,finished,limited,failed,started,confirmed;
+    bool closing,finished,limited,failed,started,ran;
     unsigned count,errors,visited,deleted;
     SIZE_T bytes;
     wchar_t* scanRoot;
@@ -128,13 +161,25 @@ struct ToolState {
     wchar_t* compareRoots[2]; // Canonical roots of the displayed results.
     bool verifyList; // Checksum list: verify (true) or create
     std::wstring approvedChecksumList;
+    std::wstring scannedAs,shownAs; // Search: the folder as the walk names it, and with its drive letter
+    checksum_list::Live checked; // written by the checksum worker, shown by the window's timer
+    std::atomic<unsigned> total; std::atomic<ULONGLONG> totalBytes,deletedBytes,began; // Delete: what was counted first, and when deleting began
+    ULONGLONG opened; // Delete: a short one never shows its window
+    std::wstring place; // Delete: the folder being emptied; read and written under the lock
     wchar_t summary[700];
     wchar_t patterns[256],exclusions[256];
 };
+// The spoken name follows the text: ui::announce gives the line a name of its own when work ends.
+static void SetStatus(ToolState* s,const wchar_t* text) { SetWindowTextW(s->status,text); ui::named(s->status,text); }
 static constexpr unsigned MAX_RESULTS=5000;
 static bool Canceled(ToolState* s) { return InterlockedCompareExchange(&s->cancel,0,0)!=0; }
 static bool Active(ToolState* s) { return s->thread && WaitForSingleObject(s->thread,0)!=WAIT_OBJECT_0; }
+// A path below the scanned folder, with its drive letter instead of the volume's own name.
+static std::wstring ShownPath(const ToolState* s,const wchar_t* path) {
+    return !s->scannedAs.empty() && !wcsncmp(path,s->scannedAs.c_str(),s->scannedAs.size()) ? s->shownAs+(path+s->scannedAs.size()) : std::wstring(path);
+}
 static bool AddRow(ToolState* s,const wchar_t* name,const wchar_t* detail,const wchar_t* path,const wchar_t* other=L"",unsigned id=0) {
+    const std::wstring shown=ShownPath(s,path); path=shown.c_str();
     SIZE_T bytes=sizeof(ToolRow)+(Length(name)+Length(detail)+Length(path)+Length(other)+4)*sizeof(wchar_t);
     EnterCriticalSection(&s->lock);
     bool limited=s->count>=MAX_RESULTS || s->bytes+bytes>8*1024*1024;
@@ -153,14 +198,14 @@ static bool AddRow(ToolState* s,const wchar_t* name,const wchar_t* detail,const 
 }
 static void Problem(ToolState* s,const wchar_t* path,DWORD code) {
     ++s->errors; wchar_t error[512]={}; ErrorText(code,error,512);
-    AddRow(s,L"Unavailable / incomplete",error,path,L"",0xffffffffu);
+    AddRow(s,s->mode==ToolMode::Delete ? Leaf(path) : L"Unavailable / incomplete",error,path,L"",0xffffffffu);
 }
 static void Search(ToolState* s,const wchar_t* root,unsigned depth) {
     if (Canceled(s) || s->limited) return;
     if (depth>128 || s->visited>=200000) { s->limited=true; return; }
     HANDLE pin=CreateFileW(root,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     BY_HANDLE_FILE_INFORMATION info={};
-    if (pin==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(pin,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (pin==INVALID_HANDLE_VALUE || !OpenedInfo(pin,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
         DWORD error=GetLastError(); if (pin!=INVALID_HANDLE_VALUE) CloseHandle(pin); Problem(s,root,error ? error : ERROR_NOT_SUPPORTED); return;
     }
     auto pattern=Join(root,L"*"); WIN32_FIND_DATAW data={};
@@ -173,8 +218,8 @@ static void Search(ToolState* s,const wchar_t* root,unsigned depth) {
             if (++s->visited>200000) { s->limited=true; break; }
             if (NameMatches(data.cFileName,s->exclusions,false,SameNameCharacter)) continue;
             auto path=Join(root,data.cFileName); if (!path) { s->limited=true; break; }
-            bool link=(data.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)!=0;
-            if (NameMatches(data.cFileName,s->patterns,true,SameNameCharacter)) {
+            bool link=(FoundAttributes(path,data)&FILE_ATTRIBUTE_REPARSE_POINT)!=0;
+            if (NameMatches(data.cFileName,s->patterns,true,SameNameCharacter,s->mode==ToolMode::Search)) {
                 wchar_t size[64]={};
                 if (data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) CopyText(size,64,link ? L"Link (not followed)" : L"Folder");
                 else SizeText(size,64,(static_cast<ULONGLONG>(data.nFileSizeHigh)<<32)|data.nFileSizeLow);
@@ -192,7 +237,7 @@ static void Search(ToolState* s,const wchar_t* root,unsigned depth) {
 static void Streams(ToolState* s) {
     HANDLE pin=CreateFileW(s->scanRoot,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     BY_HANDLE_FILE_INFORMATION info={};
-    if (pin==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(pin,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (pin==INVALID_HANDLE_VALUE || !OpenedInfo(pin,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
         DWORD error=GetLastError(); if (pin!=INVALID_HANDLE_VALUE) CloseHandle(pin); Problem(s,s->scanRoot,error ? error : ERROR_NOT_SUPPORTED); return;
     }
     WIN32_FIND_STREAM_DATA data={}; HANDLE find=FindFirstStreamW(s->scanRoot,FindStreamInfoStandard,&data,0);
@@ -201,7 +246,7 @@ static void Streams(ToolState* s) {
         do {
             if (Canceled(s) || s->limited) break;
             wchar_t size[64]; SizeText(size,64,static_cast<ULONGLONG>(data.StreamSize.QuadPart));
-            AddRow(s,data.cStreamName,size,s->scanRoot,L"Read only; stream content is not opened or executed");
+            AddRow(s,data.cStreamName,size,s->scanRoot,L"Listed only");
         } while (FindNextStreamW(find,&data));
         DWORD error=GetLastError(); if (!Canceled(s) && !s->limited && error!=ERROR_HANDLE_EOF) Problem(s,s->scanRoot,error);
         FindClose(find);
@@ -209,7 +254,7 @@ static void Streams(ToolState* s) {
     CloseHandle(pin);
 }
 static bool Directory(const wchar_t* path) {
-    DWORD a=GetFileAttributesW(path); return a!=INVALID_FILE_ATTRIBUTES && (a&FILE_ATTRIBUTE_DIRECTORY) && !(a&FILE_ATTRIBUTE_REPARSE_POINT);
+    DWORD a=PathAttributes(path); return a!=INVALID_FILE_ATTRIBUTES && (a&FILE_ATTRIBUTE_DIRECTORY) && !(a&FILE_ATTRIBUTE_REPARSE_POINT);
 }
 static std::wstring ProfileKnownFolder(REFKNOWNFOLDERID id) {
     PWSTR value=nullptr;
@@ -323,15 +368,31 @@ static void Shadows(ToolState* s) {
     if (vss) FreeLibrary(vss);
     if (ole) FreeLibrary(ole);
 }
+// How much there is to delete, so that the progress means something. Unreadable folders are reported by the delete itself.
+static void CountNode(ToolState* s,const wchar_t* path,DWORD attributes,ULONGLONG size,unsigned depth) {
+    if (Canceled(s) || depth>128) return;
+    ++s->total;
+    if (!(attributes&FILE_ATTRIBUTE_DIRECTORY)) { s->totalBytes+=size; return; }
+    if (attributes&FILE_ATTRIBUTE_REPARSE_POINT) return;
+    auto pattern=Join(path,L"*"); WIN32_FIND_DATAW data={}; HANDLE find=pattern ? FindFirstFileW(pattern,&data) : INVALID_HANDLE_VALUE; Release(pattern);
+    if (find==INVALID_HANDLE_VALUE) return;
+    do {
+        if (Equal(data.cFileName,L".") || Equal(data.cFileName,L"..")) continue;
+        const bool folder=(data.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0; auto child=folder ? Join(path,data.cFileName) : nullptr; // only a folder needs its path
+        if (!folder || child) CountNode(s,child,folder ? FoundAttributes(child,data) : data.dwFileAttributes,(static_cast<ULONGLONG>(data.nFileSizeHigh)<<32)|data.nFileSizeLow,depth+1);
+        Release(child);
+    } while (!Canceled(s) && FindNextFileW(find,&data));
+    FindClose(find);
+}
 static bool DeleteNode(ToolState* s,const wchar_t* path,unsigned depth,const BY_HANDLE_FILE_INFORMATION* expected=nullptr) {
     if (Canceled(s)) return false;
-    if (depth>128 || ++s->visited>200000) { s->limited=true; return false; }
+    ++s->visited; if (depth>128) { s->limited=true; return false; } // no limit on the number: nothing is kept per item
     HANDLE pin=CreateFileW(path,DELETE|FILE_READ_ATTRIBUTES|FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     // FILE_LIST_DIRECTORY is FILE_READ_DATA for files and can unnecessarily fail
     // on ACLs that allow deletion. Deletion still requires a stable identity.
     if (pin==INVALID_HANDLE_VALUE) pin=CreateFileW(path,DELETE|FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
     BY_HANDLE_FILE_INFORMATION info={};
-    if (pin==INVALID_HANDLE_VALUE || !GetFileInformationByHandle(pin,&info)) {
+    if (pin==INVALID_HANDLE_VALUE || !OpenedInfo(pin,&info)) {
         DWORD error=GetLastError(); if (pin!=INVALID_HANDLE_VALUE) CloseHandle(pin); Problem(s,path,error); return false;
     }
     if (expected && (expected->dwVolumeSerialNumber!=info.dwVolumeSerialNumber || expected->nFileIndexHigh!=info.nFileIndexHigh || expected->nFileIndexLow!=info.nFileIndexLow)) {
@@ -339,6 +400,7 @@ static bool DeleteNode(ToolState* s,const wchar_t* path,unsigned depth,const BY_
     }
     bool ok=true;
     if ((info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY) && !(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)) {
+        EnterCriticalSection(&s->lock); s->place=path; LeaveCriticalSection(&s->lock);
         auto pattern=Join(path,L"*"); WIN32_FIND_DATAW data={};
         HANDLE find=pattern ? FindFirstFileW(pattern,&data) : INVALID_HANDLE_VALUE; Release(pattern);
         if (find==INVALID_HANDLE_VALUE) {
@@ -358,7 +420,7 @@ static bool DeleteNode(ToolState* s,const wchar_t* path,unsigned depth,const BY_
     }
     if (ok && !Canceled(s) && !s->limited) {
         ok=DeleteOpened(pin);
-        if (!ok) Problem(s,path,GetLastError()); else ++s->deleted;
+        if (!ok) Problem(s,path,GetLastError()); else { ++s->deleted; if (!(info.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)) s->deletedBytes+=(static_cast<ULONGLONG>(info.nFileSizeHigh)<<32)|info.nFileSizeLow; }
     } else ok=false;
     CloseHandle(pin); return ok;
 }
@@ -384,7 +446,7 @@ static void Checksums(ToolState* s) {
     auto root=CanonicalDirectory(s->scanRoot);
     if (!root) { Problem(s,s->scanRoot,GetLastError()); return; }
     const auto list=checksum_list::listPath(root);
-    auto r=s->verifyList ? checksum_list::verify(root,&s->cancel) : checksum_list::create(root,&s->cancel,list==s->approvedChecksumList);
+    auto r=s->verifyList ? checksum_list::verify(root,&s->cancel,&s->checked) : checksum_list::create(root,&s->cancel,list==s->approvedChecksumList,&s->checked);
     for (auto& p:r.problems) {
         wchar_t error[512]={}; if (p.error) ErrorText(p.error,error,512);
         wchar_t detail[700]; wsprintfW(detail,p.error ? L"%s: %s" : L"%s",checksum_list::label(p.kind),error);
@@ -393,26 +455,32 @@ static void Checksums(ToolState* s) {
     }
     wchar_t size[64]={}; SizeText(size,64,r.bytes); wchar_t error[512]={}; if (r.listFailed) ErrorText(r.listError,error,512);
     const unsigned differences=static_cast<unsigned>(r.problems.size());
+    const auto shown=checksum_list::listPath(s->scanRoot); // the path as it was typed, not the volume's own name
     if (r.canceled) lstrcpynW(s->summary,L"Canceled. No list was written or changed.",700);
-    else if (r.listErrorLine) swprintf_s(s->summary,700,L"Invalid checksum list %ls at line %zu.",list.c_str(),r.listErrorLine);
-    else if (r.listFailed) swprintf_s(s->summary,700,s->verifyList ? L"The list %ls could not be read: %ls" : L"The list %ls could not be written: %ls",list.c_str(),error);
-    else if (s->verifyList && !differences) swprintf_s(s->summary,700,L"Every file matches %ls (%u files, %ls).",list.c_str(),r.files,size);
-    else if (s->verifyList) swprintf_s(s->summary,700,L"%u differences from %ls are listed above (%u files hashed, %ls).",differences,list.c_str(),r.files,size);
-    else swprintf_s(s->summary,700,L"Wrote %ls: %u files, %ls.%ls",list.c_str(),r.files,size,differences ? L" Files that could not be read are listed above and are not in the list." : L"");
+    else if (r.listErrorLine) swprintf_s(s->summary,700,L"Invalid checksum list %ls at line %zu.",shown.c_str(),r.listErrorLine);
+    else if (r.listFailed) swprintf_s(s->summary,700,s->verifyList ? L"The list %ls could not be read: %ls" : L"The list %ls could not be written: %ls",shown.c_str(),error);
+    else if (s->verifyList && !differences) swprintf_s(s->summary,700,L"Every file matches %ls (%u files, %ls).",shown.c_str(),r.files,size);
+    else if (s->verifyList) swprintf_s(s->summary,700,L"%u differences from %ls are listed above (%u files hashed, %ls).",differences,shown.c_str(),r.files,size);
+    else swprintf_s(s->summary,700,L"Wrote %ls: %u files, %ls.%ls",shown.c_str(),r.files,size,differences ? L" Files that could not be read are listed above and are not in the list." : L"");
     Release(root);
 }
 static DWORD WINAPI ToolWorker(void* parameter) {
+    stay_awake::Scope awake;
     auto s=static_cast<ToolState*>(parameter);
     if (s->mode==ToolMode::Delete) while (!SizeServiceIdle() && !Canceled(s)) Sleep(20);
     if (s->mode==ToolMode::Search) {
         auto root=CanonicalDirectory(s->scanRoot);
-        if (!root) Problem(s,s->scanRoot,GetLastError()); else { Search(s,root,0); Release(root); }
+        if (!root) Problem(s,s->scanRoot,GetLastError()); else { auto letter=DriveLetterPath(root); if (letter) { s->scannedAs=root; s->shownAs=letter; } Release(letter); Search(s,root,0); Release(root); }
     } else if (s->mode==ToolMode::Streams) Streams(s);
     else if (s->mode==ToolMode::Profiles) Profiles(s);
     else if (s->mode==ToolMode::Shadows) Shadows(s);
     else if (s->mode==ToolMode::Compare) CompareFolders(s);
     else if (s->mode==ToolMode::Checksums) Checksums(s);
-    else if (s->mode==ToolMode::Delete) for (unsigned i=0;i<s->selection.count && !Canceled(s) && !s->limited;++i) DeleteNode(s,s->selection.paths[i],0,&s->deleteIds[i]);
+    else if (s->mode==ToolMode::Delete) {
+        for (unsigned i=0;i<s->selection.count;++i) { const auto& id=s->deleteIds[i]; CountNode(s,s->selection.paths[i],id.dwFileAttributes,(static_cast<ULONGLONG>(id.nFileSizeHigh)<<32)|id.nFileSizeLow,0); }
+        s->began=GetTickCount64();
+        for (unsigned i=0;i<s->selection.count && !Canceled(s) && !s->limited;++i) DeleteNode(s,s->selection.paths[i],0,&s->deleteIds[i]);
+    }
     InterlockedExchange(&s->done,1); return 0;
 }
 static HWND Widget(ToolState* s,const wchar_t* type,const wchar_t* label,DWORD style,int id) {
@@ -430,17 +498,14 @@ static ToolRow* SelectedRow(ToolState* s) {
 static void SelectionActions(ToolState* s){
     auto selected=SelectedRow(s);bool ready=selected && !Active(s);
     EnableWindow(s->open,ready && s->mode!=ToolMode::Streams && s->mode!=ToolMode::Delete);
-    bool repeat=ready;
-    if(s->mode==ToolMode::History){repeat=false;for(auto h=history;h;h=h->next)if(ready && h->id==selected->id){repeat=h->complete && !h->moving && h->tasks;break;}}
-    EnableWindow(s->copy,(s->mode==ToolMode::History?repeat:ready) && (s->mode==ToolMode::Search || s->mode==ToolMode::Profiles || s->mode==ToolMode::History));
-    EnableWindow(s->extra,ready && s->mode==ToolMode::History);
+    EnableWindow(s->copy,ready && (s->mode==ToolMode::Search || s->mode==ToolMode::Profiles));
+    EnableWindow(s->extra,FALSE);
     if (s->mode==ToolMode::Compare) { bool compared=!Active(s) && s->otherRoot && s->count; EnableWindow(s->copy,compared); EnableWindow(s->extra,compared); }
     if (s->mode==ToolMode::Checksums) EnableWindow(s->extra,!Active(s));
 }
-static wchar_t* ParentPath(const wchar_t* path) {
+wchar_t* ParentPath(const wchar_t* path) {
     auto p=Duplicate(path); if (p) *const_cast<wchar_t*>(Leaf(p))=0; return p;
 }
-static const wchar_t historyStatus[]=L"Last 16 jobs from this session (up to 4 MB). Select a job to inspect its source/destination or repeat an eligible copy.";
 static void RenderRows(ToolState* s) {
     EnterCriticalSection(&s->lock); auto row=s->displayed ? s->displayed->next : s->first; LeaveCriticalSection(&s->lock);
     s->renderPending=false;if (!row) return;
@@ -450,7 +515,9 @@ static void RenderRows(ToolState* s) {
         int index=ListView_InsertItem(s->list,&item);
         if(index<0){s->renderPending=true;break;}
         if (index>=0) {
-            ListView_SetItemText(s->list,index,1,row->detail); ListView_SetItemText(s->list,index,2,row->path); ListView_SetItemText(s->list,index,3,row->other);
+            ListView_SetItemText(s->list,index,1,row->detail); // no path on the side where the file does not exist
+            const bool compare=s->mode==ToolMode::Compare; wchar_t none[]=L"-";
+            ListView_SetItemText(s->list,index,2,compare && row->id==static_cast<unsigned>(folder_compare::Kind::OnlyRight) ? none : row->path); ListView_SetItemText(s->list,index,3,compare && row->id==static_cast<unsigned>(folder_compare::Kind::OnlyLeft) ? none : row->other);
         }
         s->displayed=row;
         EnterCriticalSection(&s->lock); row=row->next; LeaveCriticalSection(&s->lock);
@@ -470,7 +537,7 @@ static void StartWorker(ToolState* s) {
         CloseHandle(s->thread); s->thread=nullptr;
         ListView_DeleteAllItems(s->list);
         while (s->first) { auto r=s->first; s->first=r->next; Release(r->name); Release(r->detail); Release(r->path); Release(r->other); Release(r); }
-        s->last=s->displayed=nullptr; s->count=s->errors=s->visited=s->deleted=0; s->bytes=0; s->limited=false;
+        s->last=s->displayed=nullptr; s->count=s->errors=s->visited=s->deleted=0; s->bytes=0; s->limited=false; s->checked.files=0; s->checked.bytes=0;
         InterlockedExchange(&s->cancel,0); InterlockedExchange(&s->done,0);
     }
     Release(s->scanRoot); s->scanRoot=ReadEdit(s->root);
@@ -484,7 +551,7 @@ static void StartWorker(ToolState* s) {
             Release(root);
             const DWORD attributes=GetFileAttributesW(list.c_str());
             if (attributes!=INVALID_FILE_ATTRIBUTES && !(attributes&FILE_ATTRIBUTE_DIRECTORY)) {
-                const auto prompt=L"Replace the existing checksum list?\r\n\r\n"+list+
+                const auto prompt=L"Replace the existing checksum list?\r\n\r\n"+checksum_list::listPath(s->scanRoot)+
                     L"\r\n\r\nChoose No to keep it. Use Verify against list to check the existing baseline.";
                 if (UiAsk(s->window,prompt.c_str(),L"Replace checksum list",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
                 s->approvedChecksumList=list;
@@ -492,13 +559,10 @@ static void StartWorker(ToolState* s) {
         }
     }
     GetWindowTextW(s->include,s->patterns,256); GetWindowTextW(s->exclude,s->exclusions,256);
-    if (s->mode==ToolMode::Delete && !s->confirmed) {
-        if (UiAsk(s->window,L"Permanently delete every selected path shown in this window and its contents? There is no Recycle Bin or Undo. Links themselves are removed; their targets are not traversed. Cancel stops remaining work but cannot restore deleted items.",L"Confirm permanent deletion",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2)!=IDYES) return;
-    }
     s->thread=CreateThread(nullptr,0,ToolWorker,s,0,nullptr);
     if (!s->thread) { Problem(s,L"Could not start background work",GetLastError()); return; }
-    s->started=true; EnableWindow(s->start,FALSE); EnableWindow(s->root,FALSE); EnableWindow(s->include,FALSE); EnableWindow(s->exclude,FALSE);
-    EnableWindow(s->stop,TRUE); EnableWindow(s->open,FALSE); EnableWindow(s->copy,FALSE); SetWindowTextW(s->status,L"Working in the background. Stop cancels remaining work; close waits for the worker.");
+    s->started=s->ran=true; EnableWindow(s->stop,TRUE); if (s->mode!=ToolMode::Delete) SetFocus(s->stop); /* the focused box is disabled next, and Esc needs a focus */ EnableWindow(s->start,FALSE); EnableWindow(s->root,FALSE); EnableWindow(s->include,FALSE); EnableWindow(s->exclude,FALSE);
+    EnableWindow(s->stop,TRUE); EnableWindow(s->open,FALSE); EnableWindow(s->copy,FALSE); SetStatus(s,s->mode==ToolMode::Delete ? L"Stop keeps everything that is not deleted yet. Deleted items cannot be brought back." : L"Working in the background. Stop cancels remaining work; close waits for the worker.");
 }
 static Job* PrepareCompareCopy(const ToolState& s,bool toLeft) {
     const auto from=s.compareRoots[toLeft ? 1 : 0],to=s.compareRoots[toLeft ? 0 : 1];
@@ -532,16 +596,13 @@ static void CopyNewer(ToolState* s,bool toLeft) {
         else UiAsk(s->window,error==ERROR_BUFFER_OVERFLOW ? L"More than 4,096 items need copying. Compare smaller folders one at a time." : L"The comparison results could not be prepared safely. Compare the folders again.",L"Copy not started",MB_OK|MB_ICONINFORMATION);
         return;
     }
-    DestroyWindow(s->window); s->finished=true;
+    EnableWindow(s->owner,TRUE); DestroyWindow(s->window); s->finished=true;
 }
 static void ChooseAction(ToolState* s,bool copy,bool alternate=false) {
     if (s->mode==ToolMode::Compare && copy) { CopyNewer(s,alternate); return; }
     auto row=SelectedRow(s); if (!row || Active(s)) return;
     if (row->id==0xffffffffu) { UiAsk(s->window,L"This row reports an error, not an actionable filesystem result.",L"Choose a result",MB_OK|MB_ICONINFORMATION); return; }
-    if (s->mode==ToolMode::History) {
-        if (copy) { auto j=RepeatCompletedJob(row->id); if (!j) { UiAsk(s->window,L"This job cannot be repeated: move jobs and incomplete history records are summary-only.",L"Repeat unavailable",MB_OK|MB_ICONINFORMATION); return; } FreeJob(j); s->action.historyId=row->id; }
-        else s->action.navigate=Duplicate(alternate ? row->other : row->path);
-    } else if (!copy) {
+    if (!copy) {
         s->action.navigate=s->mode==ToolMode::Search || s->mode==ToolMode::Checksums ? ParentPath(row->path) : s->mode==ToolMode::Compare ? ParentPath(GetFileAttributesW(row->path)!=INVALID_FILE_ATTRIBUTES ? row->path : row->other) : Duplicate(row->path);
     } else if (s->mode==ToolMode::Profiles) {
         const wchar_t* names[]={L"Desktop",L"Documents",L"Downloads",L"Pictures",L"Music",L"Videos",L"Favorites"};
@@ -570,7 +631,7 @@ static void ChooseAction(ToolState* s,bool copy,bool alternate=false) {
             return;
         }
         if (!current || !excluded.empty()) {
-            auto note=current?std::wstring{}:std::wstring(L"Windows cannot verify folder redirection for this profile. Confirm these local paths are the intended sources. Use a direct copy for any folders stored elsewhere.\r\n\r\n");
+            auto note=current?std::wstring{}:std::wstring(L"This person's folders may be stored somewhere else, such as OneDrive or a server. These are the folders on this drive. Copy them?\r\n\r\n");
             note+=L"Include:\r\n"+sources;
             if (!excluded.empty()) note+=L"\r\nUnavailable and excluded:\r\n"+excluded;
             if (UiAsk(s->window,note.c_str(),L"Confirm profile backup sources",MB_OKCANCEL|MB_ICONWARNING|MB_DEFBUTTON2)!=IDOK) {
@@ -599,8 +660,8 @@ static void ChooseAction(ToolState* s,bool copy,bool alternate=false) {
             FreeToolAction(s->action); UiAsk(s->window,L"Enter an existing destination folder before starting the reviewed copy.",L"Choose a destination",MB_OK|MB_ICONINFORMATION); return;
         }
     }
-    if ((s->action.files.count && !s->action.destination) || (!s->action.files.count && !s->action.navigate && !s->action.historyId)) { FreeToolAction(s->action); return; }
-    DestroyWindow(s->window); s->finished=true;
+    if ((s->action.files.count && !s->action.destination) || (!s->action.files.count && !s->action.navigate)) { FreeToolAction(s->action); return; }
+    EnableWindow(s->owner,TRUE); DestroyWindow(s->window); s->finished=true;
 }
 static int ToolScale(ToolState* s,int value) { return MulDiv(value,static_cast<int>(s->dpi),96); }
 static void PlaceTool(ToolState* s,HWND h,int x,int y,int w,int height) { MoveWindow(h,ToolScale(s,x),ToolScale(s,y),ToolScale(s,w>0 ? w : 0),ToolScale(s,height>0 ? height : 0),TRUE); }
@@ -623,6 +684,29 @@ static void PlaceField(ToolState* s,unsigned index,int x,int y,int w,int height)
     const int inner=ToolScale(s,18),width=f.right-f.left-ToolScale(s,18);
     MoveWindow(edit,f.left+ToolScale(s,9),f.top+(f.bottom-f.top-inner)/2,width>0 ? width : 0,inner,TRUE);
 }
+static void AddCount(std::wstring& text,unsigned n) { wchar_t number[32]; Number(number,32,n); text+=number; }
+static progress_card::Card DeleteCard(ToolState* s) {
+    progress_card::Card c; const unsigned total=s->total,done=s->deleted; const ULONGLONG began=s->began; const bool running=Active(s); c.tone=progress_card::Info;
+    wchar_t size[48],whole[48]; SizeText(size,48,s->deletedBytes); SizeText(whole,48,s->totalBytes);
+    if (running && !began) { c.title=L"Counting: "; AddCount(c.title,total); c.title+=L" items so far"; c.detail=L"Nothing is deleted yet."; c.indeterminate=true; c.sweep=static_cast<int>(GetTickCount64()/2%1000); c.figures.push_back({L"Size",whole}); return c; }
+    c.permille=total ? static_cast<int>(RatioPixels(done,total,1000)) : 0;
+    c.title=running ? L"Deleting " : s->cancel ? L"Stopped: " : L"Deleted "; AddCount(c.title,done); c.title+=L" of "; AddCount(c.title,std::max(total,done)); c.title+=L" items";
+    if (running) { EnterCriticalSection(&s->lock); const std::wstring place=s->place; LeaveCriticalSection(&s->lock); c.detail=ShownPath(s,place.c_str()); }
+    else { c.detail=s->errors ? L"The items below are still there." : L"The rest is still there."; c.tone=s->errors ? progress_card::Bad : progress_card::Warn; }
+    if (s->errors) { std::wstring n; AddCount(n,s->errors); c.figures.push_back({L"Not deleted",n,progress_card::Bad}); }
+    const ULONGLONG spent=GetTickCount64()-began; // items, not bytes: deleting a large file takes no longer than a small one
+    if (running && spent>=2000 && done && total>done) { const ULONGLONG left=(spent/1000*(total-done)+done-1)/done; c.figures.push_back({L"Time left",left>=60 ? L"about "+std::to_wstring((left+30)/60)+L" min" : std::to_wstring(std::max<ULONGLONG>(left,1))+L" s"}); }
+    c.figures.push_back({L"Size",std::wstring(size)+L" of "+whole}); return c;
+}
+static void DrawDelete(ToolState* s,DRAWITEMSTRUCT* d) {
+    progress_card::Style style; UiColors colors; style.dpi=s->dpi; style.title=style.strong=s->boldFont; style.body=style.caption=s->font;
+    style.back=ColorRef(colors.surface); style.ink=ColorRef(colors.ink); style.muted=ColorRef(colors.muted); style.track=ColorRef(colors.sizeTrack); style.highContrast=s->plain;
+    style.round=[](HDC dc,RECT r,int radius,COLORREF fill,COLORREF edge) { FillRound(dc,r,radius,fill,edge==CLR_NONE ? fill : edge); };
+    const int w=d->rcItem.right,h=d->rcItem.bottom; HDC mem=CreateCompatibleDC(d->hDC); HBITMAP bitmap=CreateCompatibleBitmap(d->hDC,w>0 ? w : 1,h>0 ? h : 1); HGDIOBJ old=SelectObject(mem,bitmap);
+    progress_card::draw(mem,RECT{0,0,w,h},DeleteCard(s),style); BitBlt(d->hDC,0,0,w,h,mem,0,0,SRCCOPY); SelectObject(mem,old); DeleteObject(bitmap); DeleteDC(mem);
+}
+// Small while it works; higher when there is a list of what could not be deleted.
+static int DeleteHeight(const ToolState* s) { return s->errors && !s->started ? 520 : 340; }
 static void LayoutTool(ToolState* s) {
     RECT r={}; GetClientRect(s->window,&r); int w=MulDiv(r.right,96,static_cast<int>(s->dpi)),h=MulDiv(r.bottom,96,static_cast<int>(s->dpi));
     // The tool's icon and title on the canvas; fields and results on one white card; status and commands below it.
@@ -640,12 +724,13 @@ static void LayoutTool(ToolState* s) {
     }else if(s->mode==ToolMode::Compare){PlaceTool(s,s->labels[0],L,78+T,76,26);PlaceField(s,0,F,74+T,fw,28);PlaceTool(s,s->labels[3],L,114+T,76,26);PlaceField(s,3,F,110+T,fw,28);listTop=146;
     }else if(s->mode==ToolMode::Checksums){PlaceTool(s,s->labels[0],L,78+T,76,26);PlaceField(s,0,F,74+T,fw,28);listTop=112;
     }else if(s->mode==ToolMode::Streams){PlaceField(s,0,L,74+T,w-L-R,28);listTop=112;}
+    else if(s->mode==ToolMode::Delete){const bool list=IsWindowVisible(s->list)!=FALSE;const int card=list ? progress_card::height(DeleteCard(s),w-L-R) : h-94-84-T;PlaceTool(s,s->progress,L,74+T,w-L-R,card);listTop=74+T+card+8;}
     HWND buttons[6]={};int widths[6]={};int count=0;
     auto add=[&](HWND button,int width){buttons[count]=button;widths[count++]=width;};
-    if(s->mode!=ToolMode::History){add(s->start,s->mode==ToolMode::Delete?168:s->mode==ToolMode::Checksums?120:100);add(s->stop,72);}
-    if(s->mode==ToolMode::Search || s->mode==ToolMode::Profiles || s->mode==ToolMode::Shadows || s->mode==ToolMode::History || s->mode==ToolMode::Compare || s->mode==ToolMode::Checksums)add(s->open,112);
-    if(s->mode==ToolMode::Search || s->mode==ToolMode::Profiles || s->mode==ToolMode::History || s->mode==ToolMode::Compare)add(s->copy,s->mode==ToolMode::Compare?136:152);
-    if(s->mode==ToolMode::History || s->mode==ToolMode::Compare || s->mode==ToolMode::Checksums)add(s->extra,s->mode==ToolMode::Compare?136:s->mode==ToolMode::Checksums?160:144);add(s->close,88);
+    if(s->mode!=ToolMode::Delete)add(s->start,s->mode==ToolMode::Checksums?120:100);add(s->stop,72);
+    if(s->mode==ToolMode::Search || s->mode==ToolMode::Profiles || s->mode==ToolMode::Shadows || s->mode==ToolMode::Compare || s->mode==ToolMode::Checksums)add(s->open,112);
+    if(s->mode==ToolMode::Search || s->mode==ToolMode::Profiles || s->mode==ToolMode::Compare)add(s->copy,s->mode==ToolMode::Compare?136:152);
+    if(s->mode==ToolMode::Compare || s->mode==ToolMode::Checksums)add(s->extra,s->mode==ToolMode::Compare?136:160);add(s->close,88);
     // A row that does not fit (a small work area at high DPI) wraps: as many buttons as fit go on an upper row and
     // the list and status move up to make room. Each row stays right-aligned, in the same order.
     int total=0;for(int i=0;i<count;++i)total+=widths[i]+8;
@@ -656,14 +741,15 @@ static void LayoutTool(ToolState* s) {
     PlaceTool(s,s->list,L,listTop+T,w-L-R,h-106-listTop-T-extra);PlaceTool(s,s->status,20,h-84-extra,w-40,36);
     if(!s->plain)InvalidateRect(s->window,nullptr,FALSE);
     // Column widths from the list's own client width (less room for a vertical scroll bar), so they never add up to more than it shows.
-    RECT inside={}; GetClientRect(s->list,&inside); const int bar=UiScrollbarWidth(s->list),cw=inside.right>bar+2 ? inside.right-bar-2 : 0; const bool three=s->mode==ToolMode::Search || s->mode==ToolMode::Checksums;
+    RECT inside={}; GetClientRect(s->list,&inside); const int bar=UiScrollbarWidth(s->list),cw=inside.right>bar+2 ? inside.right-bar-2 : 0; const bool deleting=s->mode==ToolMode::Delete,three=s->mode==ToolMode::Search || s->mode==ToolMode::Checksums;
+    if(deleting){ListView_SetColumnWidth(s->list,0,cw/4);ListView_SetColumnWidth(s->list,1,cw*2/5);ListView_SetColumnWidth(s->list,2,cw-cw/4-cw*2/5);ListView_SetColumnWidth(s->list,3,0);return;} // the reason in full
     ListView_SetColumnWidth(s->list,0,cw/5);ListView_SetColumnWidth(s->list,1,cw/5);ListView_SetColumnWidth(s->list,2,three ? cw-2*(cw/5) : cw*3/10);ListView_SetColumnWidth(s->list,3,three ? 0 : cw-2*(cw/5)-cw*3/10);
 }
 static ToolbarIcon ToolIcon(ToolMode mode) {
     switch (mode) {
     case ToolMode::Search: return ToolbarIcon::Search;
     case ToolMode::Profiles: return ToolbarIcon::Copy;
-    case ToolMode::History: case ToolMode::Shadows: return ToolbarIcon::History;
+    case ToolMode::Shadows: return ToolbarIcon::History;
     case ToolMode::Delete: return ToolbarIcon::Delete;
     case ToolMode::Compare: return ToolbarIcon::Compare;
     case ToolMode::Checksums: return ToolbarIcon::Checksum;
@@ -723,15 +809,14 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         RefreshToolTheme(s);
         const wchar_t* help=s->mode==ToolMode::Search ? L"Root path; include and exclude NAME patterns separated by ; (excludes prune folders); destination for copies."
             : s->mode==ToolMode::Profiles ? L"Optional Windows-volume / Users-container path; blank scans local drives. Select one profile and standard folders."
-            : s->mode==ToolMode::Shadows ? L"Existing snapshots visible to the running Windows VSS provider. This does not scan offline-volume restore points."
-            : s->mode==ToolMode::History ? L"Session history: last 16 jobs, 4 MB limit. Jump to folders or repeat a copy with fresh preflight and conflict review."
-            : s->mode==ToolMode::Checksums ? L"Create writes <folder>.sha256 beside the folder (sha256sum format). Verify reports missing, changed and extra files. Links are not followed."
+            : s->mode==ToolMode::Shadows ? L"Older versions of the drives that this Windows has kept. Drives of another Windows are not searched."
+            : s->mode==ToolMode::Checksums ? L"Create saves <folder>.sha256 beside the folder. Verify finds missing, changed and extra files."
             : s->mode==ToolMode::Compare ? L"Files missing on one side, or newer on one side (last-write time). Nothing changes until you copy; links are not followed."
-            : s->mode==ToolMode::Delete ? L"Review every path below. Delete permanently removes contents without Recycle Bin or Undo. No links are traversed."
-            : L"Read-only alternate-stream names and logical sizes for the selected filesystem item. No stream content is executed.";
-        s->header=Widget(s,L"STATIC",s->mode==ToolMode::Search?L"Search files":s->mode==ToolMode::Profiles?L"Profile backup":s->mode==ToolMode::History?L"Transfer history":s->mode==ToolMode::Streams?L"Data streams":s->mode==ToolMode::Shadows?L"Shadow copies":s->mode==ToolMode::Compare?L"Compare folders":s->mode==ToolMode::Checksums?L"SHA-256 checksum list":L"Delete permanently",SS_LEFT|SS_NOPREFIX,0);
+            : s->mode==ToolMode::Delete ? L"Without the Recycle Bin. Links are removed, not what they point to."
+            : L"Extra data that Windows keeps beside the content of the selected item. It is only listed, never opened.";
+        s->header=Widget(s,L"STATIC",s->mode==ToolMode::Search?L"Search files":s->mode==ToolMode::Profiles?L"Profile backup":s->mode==ToolMode::Streams?L"Data streams":s->mode==ToolMode::Shadows?L"Shadow copies":s->mode==ToolMode::Compare?L"Compare folders":s->mode==ToolMode::Checksums?L"SHA-256 checksum list":L"Delete permanently",SS_LEFT|SS_NOPREFIX,0);
         SendMessageW(s->header,WM_SETFONT,reinterpret_cast<WPARAM>(s->headingFont),TRUE);
-        s->description=Widget(s,L"STATIC",s->mode==ToolMode::Search?L"Find files by name, then open their folder or review a copy.":s->mode==ToolMode::Profiles?L"Discover customer profiles and copy selected standard folders.":s->mode==ToolMode::History?L"Completed jobs from this session. Repeat copies always receive a fresh review.":help,SS_LEFT|SS_ENDELLIPSIS|SS_NOPREFIX,0);
+        s->description=Widget(s,L"STATIC",s->mode==ToolMode::Search?L"Find files by name, then open their folder or review a copy.":s->mode==ToolMode::Profiles?L"Discover customer profiles and copy selected standard folders.":help,SS_LEFT|SS_ENDELLIPSIS|SS_NOPREFIX,0);
         const bool compare=s->mode==ToolMode::Compare;
         const wchar_t* fieldNames[]={s->mode==ToolMode::Profiles?L"Look in":compare?L"Left":s->mode==ToolMode::Checksums?L"Folder":L"Search in",L"Include",L"Exclude",compare?L"Right":L"Copy to"};
         for(unsigned i=0;i<4;++i){s->labels[i]=Widget(s,L"STATIC",fieldNames[i],SS_LEFT,0);ShowWindow(s->labels[i],(s->mode==ToolMode::Search || ((s->mode==ToolMode::Profiles || compare) && (i==0 || i==3)) || (s->mode==ToolMode::Checksums && i==0))?SW_SHOW:SW_HIDE);}
@@ -744,37 +829,36 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         s->target=Widget(s,L"EDIT",s->action.destination ? s->action.destination : L"",WS_TABSTOP|ES_AUTOHSCROLL,13); SendMessageW(s->target,EM_SETLIMITTEXT,PATH_LIMIT-1,0); SendMessageW(s->target,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Existing destination folder for reviewed copies"));
         const wchar_t* names[]={L"Desktop",L"Documents",L"Downloads",L"Pictures",L"Music",L"Videos",L"Favorites"};
         for (unsigned i=0;i<7;++i) { s->checks[i]=Widget(s,L"BUTTON",names[i],WS_TABSTOP|BS_AUTOCHECKBOX,30+static_cast<int>(i)); SendMessageW(s->checks[i],BM_SETCHECK,BST_CHECKED,0); ShowWindow(s->checks[i],s->mode==ToolMode::Profiles ? SW_SHOW : SW_HIDE); }
-        s->list=Widget(s,WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS|(s->mode==ToolMode::Profiles || s->mode==ToolMode::History || s->mode==ToolMode::Shadows ? LVS_SINGLESEL : 0),20);
+        if(s->mode==ToolMode::Delete){s->progress=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,h,nullptr,GetModuleHandleW(nullptr),nullptr);}
+        s->list=Widget(s,WC_LISTVIEWW,L"",WS_TABSTOP|LVS_REPORT|LVS_SHOWSELALWAYS|(s->mode==ToolMode::Profiles || s->mode==ToolMode::Shadows ? LVS_SINGLESEL : 0),20);
         ListView_SetExtendedListViewStyle(s->list,LVS_EX_FULLROWSELECT|LVS_EX_DOUBLEBUFFER|LVS_EX_INFOTIP);
         if (!s->plain) { using SetTheme=HRESULT(WINAPI*)(HWND,LPCWSTR,LPCWSTR); HMODULE theme=GetModuleHandleW(L"uxtheme.dll");
             auto set=theme ? reinterpret_cast<SetTheme>(reinterpret_cast<void*>(GetProcAddress(theme,"SetWindowTheme"))) : nullptr; if (set) set(s->list,L"Explorer",nullptr); QuietHeader(s->list,&s->boldFont); }
         const wchar_t* columns[]={L"Name",L"Size / status",L"Full path",L"Details"};
-        if(s->mode==ToolMode::History){columns[0]=L"Job";columns[1]=L"Result";columns[2]=L"Source";columns[3]=L"Destination";}
+        if(s->mode==ToolMode::Delete){columns[1]=L"Why it is still there";columns[3]=L"";ShowWindow(s->list,SW_HIDE);}
         if(s->mode==ToolMode::Checksums){columns[0]=L"File";columns[1]=L"Result";columns[2]=L"Full path";columns[3]=L"";}
         if(compare){columns[0]=L"File";columns[1]=L"Difference";columns[2]=L"Left";columns[3]=L"Right";}
         if(s->mode==ToolMode::Profiles){columns[0]=L"Profile";columns[1]=L"Status";columns[2]=L"Profile folder";columns[3]=L"Windows volume";}
         for (int i=0;i<4;++i) { LVCOLUMNW c={}; c.mask=LVCF_TEXT|LVCF_WIDTH; c.cx=180; c.pszText=const_cast<wchar_t*>(columns[i]); ListView_InsertColumn(s->list,i,&c); }
-        s->status=Widget(s,L"STATIC",s->mode==ToolMode::Profiles ? L"Current account folders use Windows paths. Confirm local paths for other profiles. Choose an existing destination to review the copy." : L"Results are bounded to 5,000 rows / 8 MB. Work is not a filesystem snapshot.",SS_LEFT|SS_NOPREFIX,0);
+        s->status=Widget(s,L"STATIC",s->mode==ToolMode::Profiles ? L"Current account folders use Windows paths. Confirm local paths for other profiles. Choose an existing destination to review the copy." : L"The list shows up to 5,000 results.",SS_LEFT|SS_NOPREFIX,0);
         if(s->mode==ToolMode::Profiles)for(int i=0;i<2;++i)s->browse[i]=Widget(s,L"BUTTON",L"Browse...",WS_TABSTOP,105+i);
-        s->start=Widget(s,L"BUTTON",s->mode==ToolMode::Delete ? L"Delete permanently..." : s->mode==ToolMode::Profiles?L"Find profiles":compare?L"Compare":s->mode==ToolMode::Checksums?L"Create list":L"Search",WS_TABSTOP,100);
+        s->start=Widget(s,L"BUTTON",s->mode==ToolMode::Profiles?L"Find profiles":compare?L"Compare":s->mode==ToolMode::Checksums?L"Create list":s->mode==ToolMode::Streams?L"Refresh":L"Search",WS_TABSTOP,100);
         s->stop=Widget(s,L"BUTTON",L"Stop",WS_TABSTOP,101); EnableWindow(s->stop,FALSE);
-        s->open=Widget(s,L"BUTTON",s->mode==ToolMode::History ? L"Jump to source" : L"Open folder",WS_TABSTOP,102);
-        s->copy=Widget(s,L"BUTTON",s->mode==ToolMode::History ? L"Repeat copy..." : s->mode==ToolMode::Profiles ? L"Back up selected..." : compare ? L"Copy to right..." : L"Copy selected...",WS_TABSTOP,103);
-        s->extra=Widget(s,L"BUTTON",compare?L"Copy to left...":s->mode==ToolMode::Checksums?L"Verify against list":L"Jump to destination",WS_TABSTOP,104);
+        s->open=Widget(s,L"BUTTON",L"Open folder",WS_TABSTOP,102);
+        s->copy=Widget(s,L"BUTTON",s->mode==ToolMode::Profiles ? L"Back up selected..." : compare ? L"Copy to right..." : L"Copy selected...",WS_TABSTOP,103);
+        s->extra=Widget(s,L"BUTTON",compare?L"Copy to left...":L"Verify against list",WS_TABSTOP,104);
         s->close=Widget(s,L"BUTTON",L"Close",WS_TABSTOP,IDCANCEL);
         bool searchable=s->mode==ToolMode::Search,profiles=s->mode==ToolMode::Profiles;
         ShowWindow(s->include,searchable ? SW_SHOW : SW_HIDE); ShowWindow(s->exclude,searchable ? SW_SHOW : SW_HIDE);
-        ShowWindow(s->target,searchable || profiles || compare ? SW_SHOW : SW_HIDE); ShowWindow(s->extra,s->mode==ToolMode::History || compare || s->mode==ToolMode::Checksums ? SW_SHOW : SW_HIDE);
+        ShowWindow(s->target,searchable || profiles || compare ? SW_SHOW : SW_HIDE); ShowWindow(s->extra,compare || s->mode==ToolMode::Checksums ? SW_SHOW : SW_HIDE);
         ShowWindow(s->root,s->mode==ToolMode::Search || profiles || compare || s->mode==ToolMode::Checksums || s->mode==ToolMode::Streams ? SW_SHOW : SW_HIDE);
-        EnableWindow(s->copy,searchable || profiles || s->mode==ToolMode::History); EnableWindow(s->open,s->mode!=ToolMode::Streams && s->mode!=ToolMode::Delete);
-        ShowWindow(s->start,s->mode==ToolMode::History ? SW_HIDE : SW_SHOW);
-        ShowWindow(s->stop,s->mode==ToolMode::History ? SW_HIDE : SW_SHOW);
+        EnableWindow(s->copy,searchable || profiles); EnableWindow(s->open,s->mode!=ToolMode::Streams && s->mode!=ToolMode::Delete);
         ShowWindow(s->open,s->mode==ToolMode::Streams || s->mode==ToolMode::Delete ? SW_HIDE : SW_SHOW);
-        ShowWindow(s->copy,searchable || profiles || compare || s->mode==ToolMode::History ? SW_SHOW : SW_HIDE);
-        if(compare){SendMessageW(s->target,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Folder to compare with"));SetWindowTextW(s->status,L"Copy to right / Copy to left copies what is missing or newer on the other side, through the usual transfer review. Files that differ only in size are listed, not copied.");}
-        if(s->mode==ToolMode::History)SetWindowTextW(s->status,historyStatus);
+        ShowWindow(s->copy,searchable || profiles || compare ? SW_SHOW : SW_HIDE); if(s->mode==ToolMode::Delete)ShowWindow(s->start,SW_HIDE);
+        if(compare){SendMessageW(s->target,EM_SETCUEBANNER,0,reinterpret_cast<LPARAM>(L"Folder to compare with"));SetStatus(s,L"Copy to right / Copy to left copies the files the other side does not have, or has in an older version, through the usual transfer review. Files that differ only in size are listed, not copied.");}
         HWND formOrder[]={s->labels[0],s->root,s->browse[0],s->labels[1],s->include,s->labels[2],s->exclude,s->labels[3],s->target,s->browse[1]};
-        for(HWND field:formOrder)if(field)SetWindowPos(field,HWND_BOTTOM,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        std::reverse(std::begin(formOrder),std::end(formOrder)); // Tab starts in the fields, then the buttons and the list
+        for(HWND field:formOrder)if(field)SetWindowPos(field,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
         RefreshToolTheme(s); SelectionActions(s);SetTimer(h,1,100,nullptr); return 0;
     }
     if (message==WM_SYSCOLORCHANGE || message==WM_SETTINGCHANGE || message==WM_THEMECHANGED) {
@@ -785,11 +869,12 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         SetTextColor(dc,control==s->header ? ColorRef(colors.ink) : ColorRef(colors.muted));SetBkColor(dc,canvas ? ColorRef(colors.canvas) : ColorRef(colors.surface));return reinterpret_cast<LRESULT>(canvas ? s->canvasBrush : s->cardBrush);}
     if(message==WM_ERASEBKGND && !s->plain)return 1;
     if(message==WM_PAINT && !s->plain){PaintTool(s);return 0;}
+    if(message==WM_DRAWITEM && s->progress && reinterpret_cast<DRAWITEMSTRUCT*>(l)->hwndItem==s->progress){DrawDelete(s,reinterpret_cast<DRAWITEMSTRUCT*>(l));return TRUE;}
     if(message==WM_DRAWITEM && !s->plain){auto d=reinterpret_cast<DRAWITEMSTRUCT*>(l);UiColors colors;const bool start=d->CtlID==100;
-        PaintButton(d,s->font,s->boldFont,ToolScale(s,6),ColorRef(colors.canvas),start && s->mode!=ToolMode::Delete,start && s->mode==ToolMode::Delete,HotButton(d->hwndItem));return TRUE;}
+        PaintButton(d,s->font,s->boldFont,ToolScale(s,6),ColorRef(colors.canvas),start,false,HotButton(d->hwndItem));return TRUE;}
     if (message==WM_SIZE) { LayoutTool(s); return 0; }
     if (message==WM_GETMINMAXINFO) { auto m=reinterpret_cast<MINMAXINFO*>(l); RECT work={}; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
-        int width=ToolScale(s,800),height=ToolScale(s,520);
+        const bool small=s->mode==ToolMode::Delete; int width=ToolScale(s,small ? 780 : 800),height=ToolScale(s,small ? DeleteHeight(s) : 520);
         if (work.right-work.left>24 && width>work.right-work.left-24) width=work.right-work.left-24;
         if (work.bottom-work.top>24 && height>work.bottom-work.top-24) height=work.bottom-work.top-24;
         m->ptMinTrackSize={width,height}; return 0; }
@@ -823,7 +908,7 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if (message==WM_NOTIFY) {
         auto n=reinterpret_cast<NMHDR*>(l);
         if(n->hwndFrom==s->list && n->code==LVN_ITEMCHANGED){SelectionActions(s);return 0;}
-        if(n->hwndFrom==s->list && n->code==LVN_GETEMPTYMARKUP){auto empty=reinterpret_cast<NMLVEMPTYMARKUP*>(l);empty->dwFlags=EMF_CENTERED;lstrcpynW(empty->szMarkup,s->mode==ToolMode::History?L"No transfers recorded in this session.":s->mode==ToolMode::Profiles?L"Choose a Windows volume or Users folder, then Find profiles.":s->mode==ToolMode::Compare?L"No differences found.":s->mode==ToolMode::Checksums?L"Create a list, or verify the folder against its list.":L"Choose a folder and select Search to see results.",L_MAX_URL_LENGTH);return TRUE;}
+        if(n->hwndFrom==s->list && n->code==LVN_GETEMPTYMARKUP){auto empty=reinterpret_cast<NMLVEMPTYMARKUP*>(l);empty->dwFlags=EMF_CENTERED;lstrcpynW(empty->szMarkup,s->mode==ToolMode::Profiles?L"Choose a Windows volume or Users folder, then Find profiles.":s->mode==ToolMode::Compare?(Active(s)?L"Comparing...":s->cancel?L"Stopped. Not everything was compared.":s->limited||s->errors?L"Not everything could be compared.":L"No differences found."):s->mode==ToolMode::Checksums?(Active(s)?L"Reading the files...":s->ran?L"Nothing to list. The result is in the line below.":L"Create a list, or verify the folder against its list."):s->mode==ToolMode::Shadows?(Active(s)?L"Searching...":L"No shadow copies found."):Active(s)?L"Searching...":s->ran?(s->mode==ToolMode::Search?L"Nothing found.":L"Nothing to show."):L"Choose a folder and select Search to see results.",L_MAX_URL_LENGTH);return TRUE;}
         if (n->hwndFrom==s->list && n->code==LVN_GETINFOTIPW) {
             auto tip=reinterpret_cast<NMLVGETINFOTIPW*>(l); LVITEMW item={}; item.mask=LVIF_PARAM; item.iItem=tip->iItem;
             if (ListView_GetItem(s->list,&item)) { auto row=reinterpret_cast<ToolRow*>(item.lParam); lstrcpynW(tip->pszText,row->path,tip->cchTextMax); }
@@ -834,7 +919,7 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
         unsigned id=LOWORD(w);
         if (!s->plain && (HIWORD(w)==EN_SETFOCUS || HIWORD(w)==EN_KILLFOCUS)) { InvalidateRect(h,nullptr,FALSE); return 0; } // the field frame follows the focus
         if (id==100) { s->verifyList=false; StartWorker(s); }
-        else if (id==101) { CancelTool(s); SetWindowTextW(s->status,s->mode==ToolMode::Delete?L"Stopping at the next safe point. Completed deletions cannot be undone.":L"Stopping at the next safe point."); }
+        else if (id==101) { CancelTool(s); SetStatus(s,s->mode==ToolMode::Delete?L"Stopping. What is already deleted cannot be brought back.":L"Stopping at the next safe point."); }
         else if (id==102) ChooseAction(s,false);
         else if (id==103) ChooseAction(s,true);
         else if (id==104) { if (s->mode==ToolMode::Checksums) { s->verifyList=true; StartWorker(s); } else ChooseAction(s,s->mode==ToolMode::Compare,true); }
@@ -842,7 +927,7 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
             HWND edit=id==105 ? s->root : s->target; if (!IsWindowEnabled(edit)) return 0; // a scan is reading it
             archive_ui::Request request; request.extract=true; request.title=id==105 ? L"Choose a Windows drive or Users folder" : L"Choose where to save the backup";
             request.target.resize(static_cast<size_t>(GetWindowTextLengthW(edit))+1); request.target.resize(static_cast<size_t>(GetWindowTextW(edit,request.target.data(),static_cast<int>(request.target.size()))));
-            std::wstring path,error; if (archive_ui::pickDestination(h,request,path,error)) SetWindowTextW(edit,path.c_str()); else if (!error.empty()) SetWindowTextW(s->status,error.c_str());
+            std::wstring path,error; if (archive_ui::pickDestination(h,request,path,error)) SetWindowTextW(edit,path.c_str()); else if (!error.empty()) SetStatus(s,error.c_str());
         }
         else if (id==IDCANCEL) SendMessageW(h,WM_CLOSE,0,0);
         return 0;
@@ -850,34 +935,47 @@ static LRESULT CALLBACK ToolProc(HWND h,UINT message,WPARAM w,LPARAM l) {
     if (message==WM_TIMER) {
         const bool wasPending=s->renderPending;RenderRows(s);
         if (s->thread && WaitForSingleObject(s->thread,0)==WAIT_OBJECT_0 && (s->started || (wasPending&&!s->renderPending))) {
-            s->started=false; EnableWindow(s->stop,FALSE);
+            s->started=false; EnableWindow(s->stop,FALSE); SendMessageW(s->list,LVM_FIRST+84,0,0); /* LVM_RESETEMPTYTEXT: ask for the empty text again */ InvalidateRect(s->list,nullptr,TRUE);
             bool search=s->mode==ToolMode::Search,profile=s->mode==ToolMode::Profiles;
-            EnableWindow(s->open,s->mode==ToolMode::History || search || profile || s->mode==ToolMode::Shadows || s->mode==ToolMode::Compare || s->mode==ToolMode::Checksums); EnableWindow(s->target,TRUE);
-            EnableWindow(s->copy,search || profile || s->mode==ToolMode::History);
-            if (s->mode!=ToolMode::Delete) { EnableWindow(s->start,TRUE); EnableWindow(s->root,TRUE); EnableWindow(s->include,TRUE); EnableWindow(s->exclude,TRUE); }
+            EnableWindow(s->open,search || profile || s->mode==ToolMode::Shadows || s->mode==ToolMode::Compare || s->mode==ToolMode::Checksums); EnableWindow(s->target,TRUE);
+            EnableWindow(s->copy,search || profile);
+            if (s->mode!=ToolMode::Delete) { EnableWindow(s->start,TRUE); EnableWindow(s->root,TRUE); EnableWindow(s->include,TRUE); EnableWindow(s->exclude,TRUE); if (GetForegroundWindow()==h && (!GetFocus() || GetFocus()==s->stop || GetFocus()==h)) SetFocus(s->mode==ToolMode::Search ? s->include : s->start); }
             wchar_t status[420]; const wchar_t* result=s->cancel ? L"Canceled" : s->limited ? L"LIMIT REACHED: work/results are incomplete" : L"Finished";
             if (s->mode==ToolMode::Checksums) lstrcpynW(status,s->summary,420);
-            else if (s->mode==ToolMode::Delete) wsprintfW(status,L"%s. %u objects deleted; %u errors. Completed deletions cannot be undone. Remaining selected paths are retained.",result,s->deleted,s->errors);
-            else wsprintfW(status,L"%s. %u results; %u errors. %s",result,s->count,s->errors,
-                s->mode==ToolMode::Profiles ? L"Profile missing? Choose its Windows drive or Users folder above. Check redirected and cloud-only folders by hand." : s->mode==ToolMode::Shadows ? L"No rows with no errors means no visible snapshots." : s->mode==ToolMode::Compare ? L"Copy to right / Copy to left copies what is missing or newer on the other side." : L"Hover a result for its full path. Start can run another query.");
-            SetWindowTextW(s->status,status); if (!s->plain) InvalidateRect(h,nullptr,FALSE); // fields are enabled again
-            if (s->mode==ToolMode::Delete && s->confirmed && !s->errors && !s->cancel) PostMessageW(h,WM_CLOSE,0,0); // nothing to review: back to Fixmere Files
+            else if (s->mode==ToolMode::Delete) lstrcpynW(status,s->limited ? L"Too many items could not be deleted, so the rest was not tried." : L"An item in use can be deleted after its program is closed. For \"Access is denied\", right-click the item and choose Inspect > Permissions.",420);
+            else wsprintfW(status,L"%s. %u found, %u errors. %s",result,s->count>s->errors ? s->count-s->errors : 0,s->errors,
+                s->mode==ToolMode::Profiles ? L"Profile missing? Choose its Windows drive or Users folder above. Check redirected and cloud-only folders by hand." : s->mode==ToolMode::Shadows ? L"An empty list means that Windows has no shadow copies here." : s->mode==ToolMode::Compare ? L"Copy to right / Copy to left copies the files the other side does not have, or has in an older version." : L"Hover a result for its full path.");
+            SetStatus(s,status); ui::announce(s->status,status); if (!s->plain) InvalidateRect(h,nullptr,FALSE); // fields are enabled again
+            if (s->mode==ToolMode::Delete) {
+                if (!s->errors) PostMessageW(h,WM_CLOSE,0,0); // nothing to review: back to Fixmere Files
+                else { ShowWindow(s->list,SW_SHOW); ShowWindow(s->stop,SW_HIDE); RECT at={},work={}; GetWindowRect(h,&at); SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0); const int height=std::min(ToolScale(s,DeleteHeight(s)),static_cast<int>(work.bottom-work.top));
+                    SetWindowPos(h,nullptr,at.left,std::max(work.top,std::min(at.top,work.bottom-height)),at.right-at.left,height,SWP_NOZORDER|SWP_SHOWWINDOW); LayoutTool(s); InvalidateRect(s->progress,nullptr,FALSE); SetFocus(s->close); }
+            }
         }
-        if(s->renderPending)SetWindowTextW(s->status,L"Results are incomplete: waiting to display remaining rows. Retrying...");
-        else if(wasPending&&!s->thread)SetWindowTextW(s->status,s->mode==ToolMode::History?historyStatus:L"All results are displayed."); // rows listed without a worker (History, Delete review) have no completion pass
+        else if (s->mode==ToolMode::Delete && s->started) {
+            if (!IsWindowVisible(h) && GetTickCount64()-s->opened>=400) { ShowWindow(h,SW_SHOW); SetFocus(s->stop); }
+            SetWindowTextW(s->progress,progress_card::summary(DeleteCard(s)).c_str()); InvalidateRect(s->progress,nullptr,FALSE);
+        }
+        else if (s->mode==ToolMode::Checksums && s->started && !s->cancel && s->checked.bytes) {
+            wchar_t files[32],size[48],line[160],shown[160]={}; Number(files,32,s->checked.files); SizeText(size,48,s->checked.bytes);
+            wsprintfW(line,L"%s files, %s checked. Stop cancels remaining work.",files,size);
+            GetWindowTextW(s->status,shown,160); if (!Equal(line,shown)) SetStatus(s,line);
+        }
+        if(s->renderPending)SetStatus(s,L"The list is still incomplete: adding the remaining rows...");
+        else if(wasPending&&!s->thread)SetStatus(s,L"All results are displayed."); // rows listed without a worker (Delete review) have no completion pass
         SelectionActions(s);
         if (s->closing && !Active(s)) { DestroyWindow(h); s->finished=true; }
         return 0;
     }
     if (message==WM_CLOSE) {
-        if (Active(s)) { s->closing=true; CancelTool(s); SetWindowTextW(s->status,L"Waiting for the background operation to stop..."); }
+        if (Active(s)) { s->closing=true; CancelTool(s); SetStatus(s,L"Waiting for the background operation to stop..."); }
         else { DestroyWindow(h); s->finished=true; }
         return 0;
     }
     if (message==WM_DESTROY) { KillTimer(h,1); if (s->canvasBrush) DeleteObject(s->canvasBrush); if (s->cardBrush) DeleteObject(s->cardBrush); s->canvasBrush=s->cardBrush=nullptr; return 0; }
     return DefWindowProcW(h,message,w,l);
 }
-ToolAction ShowToolkit(HWND owner,ToolMode mode,const wchar_t* source,const wchar_t* destination,const ShellPaths* selection,bool confirmed) {
+ToolAction ShowToolkit(HWND owner,ToolMode mode,const wchar_t* source,const wchar_t* destination,const ShellPaths* selection) {
     ToolState s={}; s.owner=owner; s.mode=mode; s.scanRoot=Duplicate(mode==ToolMode::Profiles ? L"" : source);
     s.action.destination=Duplicate(IsComputerLocation(destination)?L"":destination); InitializeCriticalSection(&s.lock);
     HDC dc=GetDC(owner); s.dpi=static_cast<unsigned>(GetDeviceCaps(dc,LOGPIXELSX)); ReleaseDC(owner,dc);
@@ -889,7 +987,7 @@ ToolAction ShowToolkit(HWND owner,ToolMode mode,const wchar_t* source,const wcha
     WNDCLASSEXW wc={}; wc.cbSize=sizeof(wc); wc.hInstance=GetModuleHandleW(nullptr); wc.lpfnWndProc=ToolProc; wc.lpszClassName=L"FixmereTools";
     wc.hIcon=(HICON)LoadImageW(wc.hInstance,MAKEINTRESOURCEW(1),IMAGE_ICON,32,32,LR_SHARED);wc.hIconSm=(HICON)LoadImageW(wc.hInstance,MAKEINTRESOURCEW(1),IMAGE_ICON,16,16,LR_SHARED);
     wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1); RegisterClassExW(&wc);
-    const wchar_t* title=mode==ToolMode::Search ? L"Fixmere - Search Files" : mode==ToolMode::Profiles ? L"Fixmere - Profile Backup" : mode==ToolMode::History ? L"Fixmere - Transfer History" : mode==ToolMode::Shadows ? L"Fixmere - Shadow Copies" : mode==ToolMode::Delete ? L"Fixmere - Delete Permanently" : mode==ToolMode::Compare ? L"Fixmere - Compare Folders" : mode==ToolMode::Checksums ? L"Fixmere - SHA-256 Checksum List" : L"Fixmere - Data Streams";
+    const wchar_t* title=mode==ToolMode::Search ? L"Fixmere - Search Files" : mode==ToolMode::Profiles ? L"Fixmere - Profile Backup" : mode==ToolMode::Shadows ? L"Fixmere - Shadow Copies" : mode==ToolMode::Delete ? L"Fixmere - Delete Permanently" : mode==ToolMode::Compare ? L"Fixmere - Compare Folders" : mode==ToolMode::Checksums ? L"Fixmere - SHA-256 Checksum List" : L"Fixmere - Data Streams";
     bool valid=s.scanRoot && s.action.destination;
     if (mode==ToolMode::Delete && selection) {
         s.selection.paths=static_cast<wchar_t**>(Allocate(selection->count*sizeof(wchar_t*)));
@@ -900,45 +998,37 @@ ToolAction ShowToolkit(HWND owner,ToolMode mode,const wchar_t* source,const wcha
             auto parent=ParentPath(selection->paths[i]);
             HANDLE pin=INVALID_HANDLE_VALUE;
             auto canonical=parent ? CanonicalDirectory(parent,&pin) : nullptr;
-            auto path=canonical && IsSafeName(Leaf(selection->paths[i])) ? Join(canonical,Leaf(selection->paths[i])) : nullptr;
+            if (canonical && s.scannedAs.empty()) { auto letter=DriveLetterPath(canonical); if (letter) { s.scannedAs=canonical; s.shownAs=letter; } Release(letter); }
+            const wchar_t* leaf=Leaf(selection->paths[i]); const bool named=*leaf && !wcschr(leaf,L':') && !Equal(leaf,L".") && !Equal(leaf,L".."); // a name like "report." is exact below a canonical folder
+            auto path=canonical && named ? Join(canonical,Leaf(selection->paths[i])) : nullptr;
             valid=path && !IsShadowPath(path);
             HANDLE object=valid ? CreateFileW(path,FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr) : INVALID_HANDLE_VALUE;
             BY_HANDLE_FILE_INFORMATION identity={};
-            valid=valid && object!=INVALID_HANDLE_VALUE && GetFileInformationByHandle(object,&identity);
+            valid=valid && object!=INVALID_HANDLE_VALUE && OpenedInfo(object,&identity);
             if (object!=INVALID_HANDLE_VALUE) CloseHandle(object);
-            if (valid) {
-                s.deleteIds[s.selection.count]=identity; s.deletePins[s.selection.count]=pin; s.selection.paths[s.selection.count++]=path;
-                AddRow(&s,Leaf(path),(identity.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) ? L"Link only; target is not traversed" : L"Selected for permanent deletion",path);
-            }
+            if (valid) { s.deleteIds[s.selection.count]=identity; s.deletePins[s.selection.count]=pin; s.selection.paths[s.selection.count++]=path; }
             else { Release(path); if (pin!=INVALID_HANDLE_VALUE) CloseHandle(pin); }
             Release(parent); Release(canonical);
         }
         valid=valid && s.selection.count!=0;
     }
-    if (mode==ToolMode::History) for (auto job=history;job;job=job->next) {
-        wchar_t name[80],detail[180]; wsprintfW(name,L"Job %u%s",job->id,job->moving ? L" (move)" : L"");
-        wsprintfW(detail,L"%u copied / %u moved / %u skipped / %u errors%s",job->copied,job->moved,job->skipped,job->errors,job->canceled ? L" / canceled" : L"");
-        auto parentFrom=job->tasks ? ParentPath(job->tasks->source) : Duplicate(job->source);
-        auto parentTo=job->tasks ? ParentPath(job->tasks->destination) : Duplicate(job->destination);
-        auto from=DriveLetterPath(parentFrom),to=DriveLetterPath(parentTo); Release(parentFrom); Release(parentTo);
-        AddRow(&s,name,detail,from ? from : L"",to ? to : L"",job->id); Release(from); Release(to);
-    }
     RECT rect={}; GetWindowRect(owner,&rect);
     EnableWindow(owner,FALSE);
-    s.confirmed=confirmed;
-    int width=ToolScale(&s,confirmed?620:920),height=ToolScale(&s,confirmed?360:600); RECT work={}; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
+    const bool deleting=mode==ToolMode::Delete; s.opened=GetTickCount64();
+    int width=ToolScale(&s,deleting?780:920),height=ToolScale(&s,deleting?DeleteHeight(&s):600); RECT work={}; SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);
     if (work.right-work.left>24 && width>work.right-work.left-24) width=work.right-work.left-24;
     if (work.bottom-work.top>24 && height>work.bottom-work.top-24) height=work.bottom-work.top-24;
     int x=rect.left+20,y=rect.top+20; if (x+width>work.right) x=work.right-width; if (y+height>work.bottom) y=work.bottom-height;
-    HWND dialog=valid ? CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereTools",title,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN|WS_VISIBLE,
+    HWND dialog=valid ? CreateWindowExW(WS_EX_DLGMODALFRAME,L"FixmereTools",title,WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN|(deleting ? 0 : WS_VISIBLE),
         x,y,width,height,owner,nullptr,wc.hInstance,&s) : nullptr;
     // The destination edit owns its initial copy; release before an action reads it.
     Release(s.action.destination); s.action.destination=nullptr;
     bool quit=false; int quitCode=0;
     if (dialog) {
         LayoutTool(&s); RenderRows(&s);
-        if (confirmed) PostMessageW(dialog,WM_COMMAND,MAKEWPARAM(100,BN_CLICKED),reinterpret_cast<LPARAM>(s.start)); // already confirmed in Fixmere Files
-        if (mode!=ToolMode::Search && mode!=ToolMode::Delete && mode!=ToolMode::History && mode!=ToolMode::Checksums) StartWorker(&s);
+        if (mode!=ToolMode::Search && mode!=ToolMode::Checksums) StartWorker(&s);
+        if (deleting && !s.thread) { UiAsk(owner,L"The delete could not be started. Nothing was deleted.",L"Delete permanently",MB_OK|MB_ICONWARNING); DestroyWindow(dialog); s.finished=true; }
+        if (mode==ToolMode::Search) { SetFocus(s.include); SendMessageW(s.include,EM_SETSEL,0,-1); }
         MSG message={};
         while (!s.finished) {
             int result=GetMessageW(&message,nullptr,0,0);
@@ -957,10 +1047,13 @@ ToolAction ShowToolkit(HWND owner,ToolMode mode,const wchar_t* source,const wcha
             }
             if(RouteSystemOverviewMessage(message))continue;
             if ((message.hwnd==dialog || IsChild(dialog,message.hwnd)) && message.message==WM_KEYDOWN && message.wParam==VK_ESCAPE) { SendMessageW(dialog,WM_CLOSE,0,0); continue; }
+            if (message.message==WM_KEYDOWN && message.wParam==VK_RETURN && mode!=ToolMode::Delete && message.hwnd && (message.hwnd==s.root || message.hwnd==s.include || message.hwnd==s.exclude)) { // Enter in a field starts
+                if (IsWindowEnabled(s.start) && IsWindowVisible(s.start)) SendMessageW(dialog,WM_COMMAND,MAKEWPARAM(100,BN_CLICKED),reinterpret_cast<LPARAM>(s.start)); continue; }
             if (!IsDialogMessageW(dialog,&message)) { TranslateMessage(&message); DispatchMessageW(&message); }
         }
     } else UiAsk(owner,L"The tool could not be opened or the selected paths could not be prepared safely.",L"Fixmere tools",MB_OK|MB_ICONWARNING);
     EnableWindow(owner,TRUE); SetActiveWindow(owner);
+    if (deleting) { s.action.deleted=s.deleted; s.action.failed=s.errors; s.action.deletedBytes=s.deletedBytes; s.action.stopped=s.cancel!=0 || s.limited; }
     if (s.thread) CloseHandle(s.thread);
     while (s.first) { auto r=s.first; s.first=r->next; Release(r->name); Release(r->detail); Release(r->path); Release(r->other); Release(r); }
     for (unsigned i=0;i<s.selection.count;++i) if (s.deletePins[i]!=INVALID_HANDLE_VALUE) CloseHandle(s.deletePins[i]);
@@ -1058,7 +1151,7 @@ bool TestToolLayouts(){
  INITCOMMONCONTROLSEX common={sizeof(common),ICC_LISTVIEW_CLASSES};if(!InitCommonControlsEx(&common))return false;
  WNDCLASSW cls={};cls.lpfnWndProc=ToolProc;cls.hInstance=GetModuleHandleW(nullptr);cls.lpszClassName=L"FixmereToolLayoutTest";if(!RegisterClassW(&cls) && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS)return false;
  bool ok=true;
- for(auto mode:{ToolMode::Search,ToolMode::Profiles,ToolMode::History,ToolMode::Compare,ToolMode::Checksums})for(unsigned dpi:{96u,144u,192u}){
+ for(auto mode:{ToolMode::Search,ToolMode::Profiles,ToolMode::Compare,ToolMode::Checksums})for(unsigned dpi:{96u,144u,192u}){
   ToolState state={};state.dpi=dpi;state.mode=mode;InitializeCriticalSection(&state.lock);ToolFont(&state);
   HWND h=CreateWindowW(cls.lpszClassName,L"",WS_OVERLAPPEDWINDOW,0,0,1200,900,nullptr,nullptr,cls.hInstance,&state);ok=ok && h;
   if(h)for(int width:{800,920}){RECT outer={0,0,ToolScale(&state,width),ToolScale(&state,560)};AdjustWindowRect(&outer,WS_OVERLAPPEDWINDOW,FALSE);SetWindowPos(h,nullptr,0,0,outer.right-outer.left,outer.bottom-outer.top,SWP_NOMOVE|SWP_NOZORDER);LayoutTool(&state);RECT client;GetClientRect(h,&client);

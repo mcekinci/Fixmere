@@ -10,7 +10,7 @@ int main(){using checksum_list::Kind;
  const auto base=fs::temp_directory_path()/(L"ChecksumList-"+std::to_wstring(GetCurrentProcessId()));const auto folder=base/L"Photos";
  write(folder/L"a.txt","abc");write(folder/L"Sub"/L"b.txt","hello");write(folder/L"Sub"/L"c.txt","keep");
  assert(checksum_list::listPath(folder.wstring())==(base/L"Photos.sha256").wstring()&&checksum_list::listPath(L"E:\\")==L"E:\\checksums.sha256");
- auto made=checksum_list::create(folder.wstring());assert(made.files==3&&made.problems.empty()&&!made.listFailed);
+ checksum_list::Live live;auto made=checksum_list::create(folder.wstring(),nullptr,false,&live);assert(live.files==3&&live.bytes==12);assert(made.files==3&&made.problems.empty()&&!made.listFailed);
  FILE*f=nullptr;_wfopen_s(&f,(base/L"Photos.sha256").c_str(),L"rb");char line[200]{};fgets(line,200,f);fclose(f);
  assert(std::string(line)=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *a.txt\n"); // the published SHA-256 of "abc"
  assert(checksum_list::verify(folder.wstring()).problems.empty());

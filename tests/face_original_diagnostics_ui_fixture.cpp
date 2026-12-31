@@ -8,6 +8,7 @@ std::vector<wdiag::DiskFacts> wdiag::readDisks(){
 namespace face {
 RunState fixtureBatchState=RunState::Completed;
 bool fixtureStopBetweenBatches=false;
+const char* fixtureTemperature="Warning";
 std::vector<Profile> GetProfiles(){
  Profile cpu;cpu.id=ProfileId::CpuQuick;cpu.key=L"cpu-quick";cpu.title=L"CPU Quick";cpu.description=L"Fixture CPU tests.";cpu.coverage=L"Fixture only.";cpu.available=true;cpu.expectedComponent=L"CPU";cpu.expectedNativeNames={L"Register Test",L"SSE2 Test"};
  Profile memory;memory.id=ProfileId::RamQuick;memory.key=L"ram-quick";memory.title=L"Memory pattern check";memory.description=L"Allocated memory write/read coverage.";memory.coverage=L"64 MiB allocated memory only.";memory.unavailableReason=L"This profile is unavailable in the UI mock fixture.";memory.expectedComponent=L"Memory";memory.expectedNativeNames={L"RAM pattern write/read"};Profile battery=cpu;battery.id=ProfileId::BatteryCheck;battery.key=L"battery-check";battery.title=L"Battery health";battery.expectedComponent=L"Battery";battery.expectedNativeNames={L"Battery health"};Profile thermal=cpu;thermal.id=ProfileId::BurnThermal;thermal.key=L"burn-thermal";thermal.title=L"Thermal check 15 min";thermal.expectedComponent=L"Burn-in";thermal.expectedNativeNames={L"Verified Load"};Profile hour=thermal;hour.id=ProfileId::BurnHour;hour.key=L"burn-1h";hour.title=L"Stability 1 h";Profile four=hour;four.id=ProfileId::Burn4Hours;four.key=L"burn-4h";four.title=L"Stability 4 h";if(!fixtureInventoryGate)return {cpu,memory,battery,thermal,hour,four};
@@ -29,7 +30,7 @@ RunOutput RunProfile(ProfileId id,HANDLE cancel,const Progress& progress,std::op
   result.rawXml.assign(xml.begin(),xml.end());return result;
  }
  if(id==ProfileId::Burn4Hours){
-  const std::string xml="<FixmereDiagnostics schema='1' engine='Fixmere diagnostics'><Profile id='burn-4h'><Test component='Burn-in' name='Verified Load' result='Passed'/><Test component='Burn-in' name='Temperature' result='Warning'/></Profile></FixmereDiagnostics>";
+  const std::string xml="<FixmereDiagnostics schema='1' engine='Fixmere diagnostics'><Profile id='burn-4h'><Test component='Burn-in' name='Verified Load' result='Passed'/><Test component='Burn-in' name='Temperature' result='"+std::string(fixtureTemperature)+"'/></Profile></FixmereDiagnostics>";
   result.rawXml.assign(xml.begin(),xml.end());return result;
  }
  if(fixtureStopBetweenBatches)SetEvent(cancel);

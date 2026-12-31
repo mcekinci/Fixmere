@@ -29,10 +29,12 @@ struct FixtureEngine:Engine {
   return routine<2?&drivers[routine]:nullptr;
  }
 };
-std::wstring label(HWND control){wchar_t text[512]{};GetWindowTextW(control,text,512);return text;}
+std::wstring label(HWND control){wchar_t text[4096]{};GetWindowTextW(control,text,4096);return text;}
+int announced=0;
+void CALLBACK heard(HWINEVENTHOOK,DWORD,HWND w,LONG,LONG,DWORD,DWORD){if(w==app.banner)++announced;}
 }
 int main(){
- int failures=0;
+ namespace graph=fixmere_latency::graph;int failures=0;
  const auto check=[&](bool pass,const char* message){if(!pass){std::cerr<<"FAIL "<<message<<"\n";++failures;}};
  // Replay both classic payload layouts with a decoy header thread ID.
  const std::array<BYTE,32> x86={1,2,3,4,0,0,0,0,0,0,0,0,0,0,0,0,1,2,3,4,5,6,7,8,0x47,0,0,0,0,0x10,0,0};
@@ -108,11 +110,14 @@ int main(){
         "three ranked peaks have selectable graph points at this DPI");
   for(const auto& hit:app.hits){
    const auto series=hit.point.series;
-   const auto colour=series==graph::Wake?wakeColour(2800.0):chartStyles()[series].colour;
+   const auto colour=chartStyles()[series].colour;
    bool drawn=false;
-   for(int y=hit.box.top;y<hit.box.bottom&&!drawn;++y)for(int x=hit.box.left;x<hit.box.right;++x)if(GetPixel(dc,x,y)==colour){drawn=true;break;}
+   for(int y=hit.box.top;y<hit.box.bottom&&!drawn;++y)for(int x=hit.box.left;x<hit.box.right;++x)if(const auto ink=GetPixel(dc,x,y);ink==colour||ink==ui::accent){drawn=true;break;} /* a selected peak shows the selection dot */
    check(drawn,"each peak has visible ink in its plotted region");
   }
+  {COLORREF tint,strongInk;ui::tone(2,tint,strongInk);bool labelled=false;const auto p=app.hits[1].center;
+   for(LONG x=std::max(app.plotHit.left,p.x-ui::d(110));x<std::min(app.plotHit.right,p.x+ui::d(110))&&!labelled;++x)labelled=GetPixel(dc,x,p.y-ui::d(8))==tint;
+   check(labelled,"a wake-up peak over its limit is named beside the line");}
   const auto peakHit=app.hits.front();
   pickSpike(peakHit.center);
   check(app.selected&&app.selected->kind==Kind::Dpc&&selectedDriver(),"clicking a ranked driver peak selects its evidence");
@@ -143,7 +148,10 @@ int main(){
  check(app.selected&&app.selected->kind==Kind::Dpc&&selectedDriver()&&selectedDriver()->file==L"ndis.sys"&&label(app.advice).find(L"3.2 ms")!=std::wstring::npos,"the native evidence button selects the correct driver and spike");
  click(idMark);
  check(app.stats.symptoms().size()==1&&app.selected&&app.selected->symptom&&label(app.advice).find(L"Symptom marked at")!=std::wstring::npos,"Mark symptom selects the run-relative timestamp");
- click(idStart);
+ const HWINEVENTHOOK hook=SetWinEventHook(0x8019,0x8019,GetModuleHandleW(nullptr),heard,GetCurrentProcessId(),0,WINEVENT_INCONTEXT);
+ SendMessageW(w,WM_TIMER,1,0);check(hook&&!announced,"nothing is announced while a run goes on");
+ click(idStart);SendMessageW(w,WM_TIMER,1,0);check(announced==1,"the end of a run is announced once");UnhookWinEvent(hook);
+ check(label(app.summary).find(L"highest DPC 3.2 ms")!=std::wstring::npos,"the number cards have a name with their values");
  const auto capture=report(app.stats,app.run,L"fixture",L"fixture",true);
  check(app.run.phase==RunPhase::Stopped&&app.run.seconds>=5.2&&app.run.seconds<60.0&&capture.find(L"Symptom marks (elapsed)")!=std::wstring::npos,"stop freezes the report at actual elapsed time with the mark retained");
  check(capture.find(L"Gateway ping: 10.0.0.1 (Ethernet) · 2 sent, 1 lost")!=std::wstring::npos,"the gateway replies reach the report");
@@ -160,6 +168,24 @@ int main(){
  GetWindowRect(app.loss,&foot);GetClientRect(w,&clientArea);MapWindowPoints(w,nullptr,reinterpret_cast<POINT*>(&clientArea),2);
  check(app.scroll>0&&foot.bottom<=clientArea.bottom&&!(GetWindowLongW(app.status,GWL_STYLE)&SS_CENTERIMAGE),"page scroll reaches wrapped status");
  SendMessageW(w,WM_VSCROLL,SB_TOP,0);
+ // By keyboard: the page follows the focus, and the findings panel opens, scrolls and goes back.
+ SetWindowPos(w,nullptr,-4000,0,0,0,SWP_NOSIZE|SWP_NOZORDER);ShowWindow(w,SW_SHOWNA);SetActiveWindow(w);
+ const auto inside=[&](HWND control){RECT r{},view{};GetWindowRect(control,&r);GetClientRect(w,&view);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&r),2);return r.top>=0&&r.bottom<=view.bottom;};
+ SetFocus(app.start);check(app.scroll==0&&!inside(app.close),"Close starts below the visible part of the page");
+ SetFocus(app.close);check(GetFocus()==app.close&&inside(app.close),"the page scrolls to the focused button");
+ SetFocus(app.start);check(inside(app.start),"and back up");
+ const auto key=[](WPARAM k){SendMessageW(app.advice,WM_KEYDOWN,k,0);UpdateWindow(app.advice);};
+ SetFocus(app.advice);check((GetWindowLongW(app.advice,GWL_STYLE)&WS_TABSTOP)&&GetFocus()==app.advice&&inside(app.advice),"the findings panel takes the focus");
+ MSG enter{app.advice,WM_KEYDOWN,VK_RETURN};check(SendMessageW(app.advice,WM_GETDLGCODE,VK_RETURN,reinterpret_cast<LPARAM>(&enter))&DLGC_WANTMESSAGE,"Enter reaches the panel");
+ key(VK_BACK);check(!app.selected&&overview()&&app.found.size()>=2,"Backspace goes back to all findings");
+ if(app.found.size()>=2){
+  key(VK_UP);check(app.cursor==0,"Up stops at the first finding");
+  key(VK_DOWN);key(VK_RETURN);const auto said=label(app.advice);
+  check(app.open==1&&said.find(L"Finding 2 of ")==0&&said.find(app.found[1].title)!=std::wstring::npos&&said.find(app.found[1].cause)!=std::wstring::npos&&said.find(app.found[0].title)!=std::wstring::npos,"Down and Enter open the second finding and name it");
+  key(VK_SPACE);check(app.open==SIZE_MAX&&label(app.advice).find(app.found[1].cause)==std::wstring::npos,"Space closes it");
+  key(VK_SPACE);key(VK_NEXT);check(app.adviceMax>0&&app.adviceScroll>0,"Page Down scrolls the panel");key(VK_PRIOR);check(app.adviceScroll==0,"Page Up scrolls back");
+ }
+ SetFocus(app.start);ShowWindow(w,SW_HIDE);SendMessageW(w,WM_VSCROLL,SB_TOP,0);
  app.pinned=Inspection{{},graph::none,0};showPin();click(idUnpin);
  check(!app.pinned&&app.stats.symptoms().size()==1,"stopped symptom unpins without losing mark");
  app.pinned=Inspection{{},graph::none,0};showPin();

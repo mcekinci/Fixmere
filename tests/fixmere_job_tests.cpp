@@ -50,6 +50,30 @@ int wmain(int argc,wchar_t** argv){
  WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=proc;wc.lpszClassName=L"FixmereJobTest";assert(RegisterClassW(&wc));
  HWND w=CreateWindowW(wc.lpszClassName,L"",WS_OVERLAPPEDWINDOW|WS_VSCROLL,0,0,1000,780,nullptr,nullptr,wc.hInstance,nullptr);assert(w&&window==w);
  job_events::reader=[](std::vector<win_events::Event>&){return false;};setPage(LogPage);finishRead(); // no real log is read here
+  {// The keyboard keeps working while Refresh is grey, F5 presses it, and the result is said once.
+  static int reads=0,said=0;reads=said=0;
+  job_events::reader=[](std::vector<win_events::Event>&){++reads;Sleep(30);return false;};
+  const auto hook=SetWinEventHook(0x8019,0x8019,GetModuleHandleW(nullptr),[](HWINEVENTHOOK,DWORD,HWND h,LONG,LONG,DWORD,DWORD){if(h==subtitle)++said;},GetCurrentProcessId(),0,WINEVENT_INCONTEXT);
+  assert(hook);
+  RECT at{};GetWindowRect(w,&at);SetWindowPos(w,nullptr,-4000,0,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);ShowWindow(w,SW_SHOWNA); /* off screen: a hidden window cannot hold the focus */
+  SetActiveWindow(w);SetFocus(job_events::buttons[0]);assert(GetFocus()==job_events::buttons[0]);
+  MSG key{};key.hwnd=job_events::buttons[0];key.message=WM_KEYDOWN;key.wParam=VK_F5;
+  assert(refreshKey(key)&&job_events::busy&&!IsWindowEnabled(job_events::buttons[0]));
+  assert(refreshKey(key)); /* taken, but Refresh is grey */
+  for(MSG m;PeekMessageW(&m,nullptr,ui::RefocusMessage,ui::RefocusMessage,PM_REMOVE);)DispatchMessageW(&m);
+  assert(GetFocus()&&GetFocus()!=job_events::buttons[0]&&IsWindowEnabled(GetFocus()));
+  for(int i=0;i<500&&!job_events::poll(eventsRead);++i)Sleep(10);
+  assert(reads==1&&said==1);UnhookWinEvent(hook);
+  key.wParam=VK_F4;assert(!refreshKey(key));
+  ShowWindow(w,SW_HIDE);SetWindowPos(w,nullptr,at.left,at.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+ }
+ {// As administrator a page or the notices go through Explorer, never straight to the user's own handler.
+  static std::vector<std::wstring> started;started.clear();
+  const auto run=ui::shellRun;ui::shellRun=[](SHELLEXECUTEINFOW& s){started.push_back(std::wstring(s.lpFile)+L" "+(s.lpParameters?s.lpParameters:L""));return true;};
+  io.real=true;SendMessageW(w,WM_COMMAND,ProjectPage,0);SendMessageW(w,WM_COMMAND,ReportProblem,0);io.real=false;ui::shellRun=run;
+  assert(started.size()==2&&started[1].find(L"/issues")!=std::wstring::npos);
+  if(ui::elevated())for(const auto& s:started)assert(s.rfind(ui::explorerPath()+L" \"https://github.com/",0)==0);
+ }
  assert(job_events::cardCaption(L"Likely drive loss while writing: E:")==L"Drive disconnected during writes — E:");
  assert(job_events::cardCaption(L"Windows reported file-system problems on E:")==L"File-system errors — E:");
  assert(job_events::cardCaption(L"Windows reported file-system problems on "+std::wstring(100,L'X')).size()>100);

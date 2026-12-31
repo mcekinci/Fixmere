@@ -13,7 +13,7 @@ enum Kind {Permanent,Files,Registry};
 using Digest=std::array<BYTE,32>;
 using Pair=std::pair<std::wstring,std::wstring>; // saved copy, original location
 struct Created {std::wstring path,volume;BY_HANDLE_FILE_INFORMATION version{};};
-struct Entry {std::wstring what,note;int kind=Permanent;std::vector<Pair> files;registry_restore::Plan registry;bool undone=false;std::function<size_t()> revert;std::vector<std::wstring> volumes;std::vector<Created> created;std::vector<Digest> hashes;}; // revert: optional extra undo (registry values, services, attributes), returns the number of failures; volumes: see pin()
+struct Entry {std::wstring what,note;int kind=Permanent;std::vector<Pair> files;registry_restore::Plan registry;bool undone=false;std::function<size_t()> revert;std::vector<std::wstring> volumes;std::vector<Created> created;std::vector<Digest> hashes;bool changed=true;}; // changed: false for a repair that found nothing or could not run; revert: optional extra undo (registry values, services, attributes), returns the number of failures; volumes: see pin()
 inline bool guidPath(const std::wstring& path){
  return path.size()>=49&&_wcsnicmp(path.c_str(),L"\\\\?\\Volume{",11)==0&&path.compare(47,2,L"}\\")==0;
 }

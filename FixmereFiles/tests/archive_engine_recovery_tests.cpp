@@ -1,22 +1,27 @@
 // The real backend runs on owned fixture files; only selected recovery calls fail.
 #define NOMINMAX
 #include <windows.h>
+#include <shlobj.h>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
 #include <stdexcept>
 namespace recovery_fixture {
-enum class Mode { None, Restore, DenyRecoveryOpen, DenyRecoveryRename, UnexpectedReplacement, DenyRollback, DenyZoneWrite };
+enum class Mode { None, Restore, DenyRecoveryOpen, DenyRecoveryRename, UnexpectedReplacement, DenyRollback, DenyZoneWrite, DenyFlush, DenyVolume };
 inline Mode mode=Mode::None;
 inline bool moved=false, denied=false, blockedRemoval=false;
 inline unsigned renames=0;
-inline void reset(Mode next){mode=next;moved=denied=blockedRemoval=false;renames=0;}
+inline std::atomic<unsigned> flushes{0};
+BOOL WINAPI flush(HANDLE h){++flushes;if(mode==Mode::DenyFlush){denied=true;SetLastError(ERROR_WRITE_FAULT);return FALSE;}return ::FlushFileBuffers(h);}
+inline void reset(Mode next){mode=next;moved=denied=blockedRemoval=false;renames=0;flushes=0;}
 HANDLE WINAPI create(LPCWSTR path,DWORD access,DWORD share,LPSECURITY_ATTRIBUTES security,DWORD creation,DWORD flags,HANDLE templateFile){
  const std::wstring p=path;if(mode==Mode::DenyRecoveryOpen&&moved&&!denied&&p.size()>=16&&p.substr(p.size()-16)==L"previous.archive"){denied=true;SetLastError(ERROR_ACCESS_DENIED);return INVALID_HANDLE_VALUE;}
  if(mode==Mode::DenyZoneWrite&&(access&GENERIC_WRITE)&&p.size()>=16&&p.substr(p.size()-16)==L":Zone.Identifier"){
   denied=true;SetLastError(ERROR_ACCESS_DENIED);return INVALID_HANDLE_VALUE;
  }
+ if(mode==Mode::DenyVolume&&(access&GENERIC_WRITE)&&p.back()==L':'){denied=true;SetLastError(ERROR_ACCESS_DENIED);return INVALID_HANDLE_VALUE;} // Files without administrator rights
  return ::CreateFileW(path,access,share,security,creation,flags,templateFile);
 }
 BOOL WINAPI replace(LPCWSTR replaced,LPCWSTR replacement,LPCWSTR backup,DWORD flags,LPVOID exclude,LPVOID reserved){
@@ -30,6 +35,7 @@ BOOL WINAPI setInfo(HANDLE h,FILE_INFO_BY_HANDLE_CLASS kind,LPVOID info,DWORD si
 }
 }
 #define CreateFileW recovery_fixture::create
+#define FlushFileBuffers recovery_fixture::flush
 #define ReplaceFileW recovery_fixture::replace
 #define SetFileInformationByHandle recovery_fixture::setInfo
 #include "../src/archive_engine.cpp"
@@ -56,6 +62,13 @@ int wmain(int argc,wchar_t** argv){try{
  need(f::denied&&r.status==Status::Failed&&!fs::exists(markedTarget)&&
       r.message.find(L"Cannot write the downloaded-file mark")!=std::wstring::npos,
       "zone write failure stops extraction before destination changes");
+ // The staged files are saved together after the last one is unpacked, and a failed save changes nothing.
+ for(auto mode:{f::Mode::DenyFlush,f::Mode::DenyVolume,f::Mode::None}){
+  const auto target=root/(L"flush "+std::to_wstring(int(mode)));f::reset(mode);
+  r=Extract(archive.wstring(),target.wstring(),options);
+  if(mode==f::Mode::DenyFlush)need(f::denied&&r.status==Status::Failed&&!fs::exists(target)&&r.message.find(L"could not be saved")!=std::wstring::npos,"failed flush stops before the first destination change");
+  else need(r.status==Status::Complete&&readFixture(target/L"a.txt")=="NEW-A"&&f::flushes==(mode==f::Mode::None&&IsUserAnAdmin()?1u:4u),"one flush for the volume, or one for each staged file and its mark"); // the volume needs administrator rights
+ }
  f::reset(f::Mode::None);
  const auto inputTree=root/L"input tree",treeArchive=root/L"cancel.zip";
  fs::create_directories(inputTree/L"nested");writeFixture(inputTree/L"nested"/L"a.txt","A");writeFixture(inputTree/L"nested"/L"b.txt","B");

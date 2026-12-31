@@ -216,7 +216,7 @@ static void switchWindows(const std::wstring& windows){
  if(!standalone||reading||windows.empty())return;
  installLabel=windows;files.clear();labels.clear();for(auto name:{L"SOFTWARE",L"SYSTEM",L"SAM",L"SECURITY",L"DEFAULT"}){files.push_back(windows+L"\\System32\\config\\"+name);labels.push_back(std::wstring(L"HKLM\\")+name);}
  SendMessageW(hiveCombo,CB_RESETCONTENT,0,0);for(auto&l:labels)SendMessageW(hiveCombo,CB_ADDSTRING,0,LPARAM(l.c_str()));SendMessageW(hiveCombo,CB_SETCURSEL,0,0);ShowWindow(hiveCombo,SW_SHOWNA);layout();
- openHive();
+ openHive(windows.substr(0,windows.find_last_of(L'\\'))+L"\\Users\\"); // the user accounts too, as open() does
 }
 static void switchFile(const std::wstring& path){
  if(!standalone||reading||path.empty())return;
@@ -237,7 +237,7 @@ static LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:setFont();for(HWND c:{tree,values})SetWindowTheme(c,ui::highContrast?L"":L"Explorer",nullptr);SetWindowTheme(hiveCombo,ui::highContrast?L"":L"CFD",nullptr);layout();return 0;
  case WM_TIMER:if(a==1){finish();return 0;}break;
  case WM_DRAWITEM:if(ui::drawButton(b))return TRUE;break;
- case WM_COMMAND:if(!reading&&LOWORD(a)==1&&HIWORD(a)==CBN_SELCHANGE)openHive();if(HIWORD(a)==BN_CLICKED&&(LOWORD(a)==5||LOWORD(a)==6))editSelected(LOWORD(a)==6);if(LOWORD(a)==7&&HIWORD(a)==BN_CLICKED&&editActions)showActions();if(LOWORD(a)==8&&HIWORD(a)==BN_CLICKED&&openButton&&!reading){std::wstring path,windows;if(hive_chooser::choose(w,L"Choose the Windows to inspect",L"SOFTWARE",path,&windows)){if(windows.empty())switchFile(path);else switchWindows(windows);}}return 0;
+ case WM_COMMAND:if(!reading&&LOWORD(a)==1&&HIWORD(a)==CBN_SELCHANGE)openHive();if(HIWORD(a)==BN_CLICKED&&(LOWORD(a)==5||LOWORD(a)==6))editSelected(LOWORD(a)==6);if(LOWORD(a)==7&&HIWORD(a)==BN_CLICKED&&editActions)showActions();if(LOWORD(a)==8&&HIWORD(a)==BN_CLICKED&&openButton&&!reading){std::wstring path,windows;if(hive_chooser::choose(w,L"Choose the Windows to inspect",L"SOFTWARE",path,&windows,true)){if(windows.empty())switchFile(path);else switchWindows(windows);}}return 0;
  case WM_NOTIFY:{if(publishing||reading)break;auto n=reinterpret_cast<NMHDR*>(b);if(n->hwndFrom==values&&n->code==LVN_ITEMCHANGED)editEnabled();if(n->hwndFrom==tree&&n->code==TVN_ITEMEXPANDINGW){auto t=reinterpret_cast<NMTREEVIEWW*>(b);if(t->action==TVE_EXPAND&&!(t->itemNew.state&TVIS_EXPANDEDONCE)&&!TreeView_GetChild(tree,t->itemNew.hItem))start(t->itemNew.hItem,pathOf(t->itemNew.lParam),true,false);}
   if(n->hwndFrom==tree&&n->code==TVN_SELCHANGEDW){auto t=reinterpret_cast<NMTREEVIEWW*>(b);start(t->itemNew.hItem,pathOf(t->itemNew.lParam),false,true);}break;}
  case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(b)->ptMinTrackSize={d(640),d(420)};return 0;

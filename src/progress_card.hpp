@@ -22,15 +22,16 @@ enum StepState {Queued,Running,Done,Warned,Failed,Skipped};
 struct Figure {std::wstring label,value;int tone=-1;}; // -1: ink
 struct Step {std::wstring name,note;StepState state=Queued;};
 // indeterminate: no total is known; the main bar shows a sweeping thumb at sweep (0..999, the caller advances it from a timer).
-struct Card {int permille=-1;std::wstring title,detail;std::vector<Figure> figures;int tone=Info;int itemPermille=-1;std::vector<Step> steps;bool indeterminate=false;int sweep=0;bool showPercent=true;};
+struct Card {int permille=-1;std::wstring title,detail;std::vector<Figure> figures;int tone=Info;int itemPermille=-1;std::vector<Step> steps;bool indeterminate=false;int sweep=0;bool showPercent=true;bool picture=false;}; // picture: the caller draws something of its own (a graph) between the text and the figures where there is room
 struct Box {int x=0,y=0,w=0,h=0;};
-struct Geometry {Box percent,title,detail,bar,item,steps;std::vector<Box> figures;int height=0;};
+struct Geometry {Box percent,title,detail,bar,item,steps,picture;std::vector<Box> figures;int height=0;};
 // Layout in DIP for a card width in DIP. Figures sit beside the text while it keeps 200 DIP, else on their own row.
 inline Geometry geometry(const Card& c,int width){
  Geometry g;const int known=c.permille>=0&&c.showPercent,textX=known?122:0,count=int(std::min<size_t>(c.figures.size(),4)),figureW=124,figuresW=count*figureW;
  if(known)g.percent={0,0,110,56};
  int top=56;
  if(!count||width-textX-figuresW-16>=200){const int textW=width-textX-(count?figuresW+16:0);g.title={textX,4,textW,24};g.detail={textX,30,textW,20};
+  if(c.picture&&textW>=200+16+220){const int own=std::clamp(textW*2/5,200,340);g.title.w=g.detail.w=own;g.picture={textX+own+16,0,textW-own-16,56};}
   for(int i=0;i<count;++i)g.figures.push_back({width-figuresW+i*figureW,6,figureW-8,44});}
  else{g.title={textX,4,width-textX,24};g.detail={textX,30,width-textX,20};const int columns=std::max(1,std::min(count,width/96)),columnW=width/columns,rows=(count+columns-1)/columns;
   for(int i=0;i<count;++i)g.figures.push_back({(i%columns)*columnW,60+(i/columns)*48,columnW-8,44});top=60+rows*48;}

@@ -7,6 +7,25 @@ using namespace processes_ui;
 static Sample frame(unsigned n,std::uint64_t creation=100){Sample s;s.nowMs=n*1000;s.topology=1;s.processors=4;s.wholeMachine=true;s.frame.state=process_provider::State::Known;s.frame.enumerationComplete=s.frame.identitiesComplete=true;process_provider::Entry e;e.pid=42;e.snapshotName=L"Synthetic.exe";e.identity={Knowledge::Known,Identity{42,creation},0};e.times={Knowledge::Known,process_provider::Times{n*10000000ull,0,n*10000000ull},0};e.memory={Knowledge::Known,process_provider::Memory{4096},0};s.frame.rows.push_back(e);return s;}
 static void drain(Controller& c){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(10);while(c.busy()&&std::chrono::steady_clock::now()<end){c.poll();std::this_thread::sleep_for(std::chrono::milliseconds(1));}assert(!c.busy());} // a time limit, not a yield count: the release builds run alongside
 int main(){
+ {
+  // The parent's number: the parent itself, a later program that got the same number, and one Monitor could not open.
+  auto s=frame(1);auto& child=s.frame.rows.front();child.parentPidUnverified=7;
+  auto parent=child;parent.pid=7;parent.parentPidUnverified=0;parent.snapshotName=L"parent.exe";parent.identity.value=Identity{7,50};
+  s.frame.rows.push_back(parent);
+  Hooks h;h.sample=[&](const auto&){return s;};Controller c(h);
+  const auto shows=[&](const wchar_t* text){assert(c.refresh());drain(c);assert(c.selectIdentity(Identity{42,100}));return c.details().find(text)!=std::wstring::npos;};
+  assert(shows(L"parent.exe (PID 7)"));
+  s=frame(2);s.frame.rows.front().parentPidUnverified=7;parent.identity.value=Identity{7,500};s.frame.rows.push_back(parent);
+  assert(shows(L"PID 7 (not running now)"));
+  s=frame(3);s.frame.rows.front().parentPidUnverified=7;parent.identity={Knowledge::Denied,{},ERROR_ACCESS_DENIED};s.frame.identitiesComplete=false;s.frame.rows.push_back(parent);
+  assert(shows(L"parent.exe (PID 7, not confirmed)"));
+  /* one hidden process must not keep ended ones in the list; the hidden one itself is not called ended */
+  s=frame(4);s.frame.identitiesComplete=false;s.frame.rows.clear();s.frame.rows.push_back(parent);
+  assert(c.refresh());drain(c);
+  const auto ended=[&](Identity id){for(const auto& e:c.history())if(e.id==id)return true;return false;};
+  assert(c.history().size()==2&&ended({7,50})&&ended({42,100})&&!ended({7,500}));
+  c.rate(Rate::Slow);c.rate(Rate::Fast);assert(c.graphCadence()>c.cadence());
+ }
  {Controller c;assert(!c.refresh()&&!c.canEnd()&&c.count()==0);}
  unsigned calls=0;Sample current=frame(1);Hooks hooks;hooks.sample=[&](const auto&){++calls;return current;};hooks.confirmClose=[](const auto&){return true;};
  Controller c(hooks);assert(c.refresh());drain(c);assert(c.count()==1&&c.cell(0,2)==L"Unknown"&&c.cell(0,4)==L"Not read");c.select(0);assert(c.selected()&&c.selected()->creation==100);assert(c.details().find(L"42")!=std::wstring::npos);for(const wchar_t* debug:{L"sampled",L" / error ",L"Pending",L"[Known]",L"creation"})assert(c.details().find(debug)==std::wstring::npos&&c.status().find(debug)==std::wstring::npos);

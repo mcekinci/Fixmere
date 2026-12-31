@@ -201,7 +201,9 @@ inline Command command(const Program& program, bool quiet) {
         const auto machinePath = program.source == Source::HKLM64 && os64() ? known(FOLDERID_ProgramFilesX64) : L"";
         if (!machinePath.empty() && lower(executable).find(L"%programfiles%\\") == 0)
             executable = machinePath + executable.substr(14);
-        cmd.executable = nativePath(std::move(executable));
+        // ClickOnce programs register "rundll32.exe dfshim.dll,ShArpMaintain ..." without a folder.
+        cmd.executable = lower(executable) == L"rundll32.exe" && lower(trim(cmd.arguments)).rfind(L"dfshim.dll,", 0) == 0
+            ? systemExe(L"rundll32.exe") : nativePath(std::move(executable));
     }
     cmd.perUser = program.source == Source::HKCU;
     cmd.store = program.store;
@@ -214,12 +216,27 @@ inline bool available(const Command& cmd) {
     return flags != INVALID_FILE_ATTRIBUTES && !(flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
+// False for a disconnected drive, an empty card slot or a network folder: files there can be away, not gone.
+inline bool driveReady(const std::wstring& path) {
+    if (path.compare(0, 2, L"\\\\") == 0) return false;
+    return path.size() < 3 || path[1] != L':' || GetFileAttributesW(path.substr(0, 3).c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Many uninstallers exit with 0 when the technician closes or cancels them: the entry and its uninstaller are then still there.
+inline bool stillInstalled(const Program& program, const std::vector<Program>& current) {
+    const auto found = std::find_if(current.begin(), current.end(), [&](const Program& row) {
+        return row.source == program.source && lower(row.key) == lower(program.key);
+    });
+    return found != current.end() && (available(command(*found, false)) || available(command(*found, true)));
+}
+
 // The entry names an EXE uninstaller that is gone, and its install folder is gone too (MSI entries never count).
 inline bool uninstallerMissing(const Program& program) {
     if (program.store || program.windowsInstaller) return false;
     const auto normal = command(program, false), quiet = command(program, true);
     if ((normal.executable.empty() && quiet.executable.empty()) || normal.msi || quiet.msi) return false;
     if (available(normal) || available(quiet)) return false;
+    if (!driveReady(normal.executable) || !driveReady(quiet.executable) || !driveReady(program.location)) return false;
     return program.location.empty() || GetFileAttributesW(program.location.c_str()) == INVALID_FILE_ATTRIBUTES;
 }
 
@@ -758,6 +775,12 @@ inline std::wstring storeDisplayName(const std::wstring& full) {
     const std::wstring name = value;
     return name.rfind(L"ms-resource:", 0) == 0 ? L"" : resourceText(name);
 }
+inline std::wstring xmlText(std::wstring text) {
+    constexpr std::pair<const wchar_t*, wchar_t> names[] = {{L"&lt;", L'<'}, {L"&gt;", L'>'}, {L"&quot;", L'"'}, {L"&apos;", L'\''}, {L"&amp;", L'&'}};
+    for (const auto& [name, ch] : names) /* &amp; last, so "&amp;lt;" stays "&lt;" */
+        for (size_t at = 0; (at = text.find(name, at)) != std::wstring::npos; ++at) text.replace(at, wcslen(name), 1, ch);
+    return text;
+}
 inline std::wstring manifestPublisher(const std::wstring& folder) {
     if (folder.empty()) return L"";
     HANDLE file = CreateFileW((folder + L"\\AppxManifest.xml").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -774,7 +797,7 @@ inline std::wstring manifestPublisher(const std::wstring& folder) {
     const int n = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
     std::wstring wide(static_cast<size_t>(n > 0 ? n : 0), L'\0');
     if (n > 0) MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), wide.data(), n);
-    return wide;
+    return xmlText(std::move(wide));
 }
 // What Start shows for each packaged app: package family (lower case) -> the app's id and its name.
 inline std::map<std::wstring, std::pair<std::wstring, std::wstring>> startApps() {

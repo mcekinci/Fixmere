@@ -71,9 +71,11 @@ void timelineFixtures(){
  }
  auto healthy=make(L"Microsoft-Windows-Ntfs",98,2*hour,L"Volume D: is healthy. No action is needed.",4);
  healthy.corruptionState=L"0";
+ assert(!*help(healthy).meaning&&!fileSystemDamage(healthy)); // "no action is needed" must not be explained as damage
  drive.push_back(healthy);
  assert(one(drive,Action::DriveHealth,19).members.size()==19);
  healthy.corruptionState=L"1";healthy.message=L"Volume D: requires a repair.";
+ assert(*help(healthy).meaning&&fileSystemDamage(healthy));
  drive.back()=healthy;
  one(drive,Action::DriveHealth,20);
  auto guidDisk=make(L"Ntfs",55,minute,L"Corruption on Volume{00112233-4455-6677-8899-aabbccddeeff}.");
@@ -97,13 +99,13 @@ void timelineFixtures(){
  auto install=make(L"Microsoft-Windows-UserPnp",20001,0,L"Driver installation for graphics adapter",4);
  const auto display=make(L"Display",4101,hour);
  auto again=display;again.time+=hour;
- one({again,display,install},Action::Recovery,3);
+ one({again,display,install},Action::None,3);
  again.time=start+49*hour;
  assert(timelineFindings({install,display,again}).empty());
  install.message=L"Driver installation concluded.";
  install.classGuid=L"{4d36e968-e325-11ce-bfc1-08002be10318}";
  again.time=start+2*hour;
- one({install,display,again},Action::Recovery,3);
+ one({install,display,again},Action::None,3);
  install.classGuid.clear();
  install.message=L"Driver installation for network adapter";
  assert(timelineFindings({install,display,make(L"Display",4101,2*hour)}).empty());
@@ -150,9 +152,74 @@ void timelineFixtures(){
  assert(rowTitle(groupRows({diskA,diskB}).front(),{diskA,diskB})==L"Controller error");
 }
 
+// A German Windows: the same facts must come from the event's own fields.
+void otherLanguages(){
+ assert(lower(L"\u00D6ZT\u00DCRK \u0416")==L"\u00F6zt\u00FCrk \u0436"&&has(L"\u00DCberpr\u00FCfung",L"\u00FCBERPR\u00DCFUNG"));
+ auto crash=ev(L"Application",L"Application Error",1000);
+ crash.message=L"Name der fehlerhaften Anwendung: demo.exe, Version: 1.0";crash.appName=L"demo.exe";
+ assert(title(crash)==L"demo.exe crashed");
+ const auto found=findings({crash,crash,crash});
+ assert(found.size()==1&&found[0].times==3&&found[0].label==L"demo.exe crashed repeatedly");
+ assert(firstValue(L"<Event xmlns='x'><EventData><Data>R&amp;D.exe</Data><Data>1.0</Data></EventData></Event>")==L"R&D.exe");
+ assert(firstValue(L"<EventData><Data/></EventData>").empty()&&firstValue(L"").empty());
+ auto update=ev(L"System",L"Microsoft-Windows-WindowsUpdateClient",20);
+ update.message=L"Installationsfehler: Die Installation des folgenden Updates ist fehlgeschlagen.";
+ update.updateName=L"9MZ95KL8MR0L-Microsoft.ScreenSketch";update.updateCode=L"0x80073D02";
+ assert(title(update)==L"Microsoft.ScreenSketch update failed (0x80073D02)");
+ auto next=update;next.updateName=L"OpenAI.Codex";next.message+=L" ";
+ const std::vector<Event> updates{update,next};
+ assert(rowTitle(groupRows(updates)[0],updates)==L"Windows Update: 2 apps failed to install (0x80073D02)");
+ auto done=update;done.id=19;assert(title(done)==done.message);
+ auto popup=ev(L"System",L"Application Popup",26,4);popup.message=L"Windows - Fehler beim verz\u00F6gerten Schreiben: Daten f\u00FCr die Datei E:\\a.txt gingen verloren.";
+ const auto own=lostWriteTitle();assert(!own.empty()&&own.find(L'{')==own.npos);
+ assert(!delayedWrite(popup));lostWriteTitle()=L"Fehler beim verz\u00F6gerten Schreiben";
+ assert(delayedWrite(popup)&&classify(popup)==Storage&&findings({popup}).size()==1);
+ lostWriteTitle().clear();assert(!delayedWrite(popup));lostWriteTitle()=own;
+ auto disk=ev(L"System",L"disk",153);disk.message=L"Der E/A-Vorgang f\u00FCr den Datentr\u00E4ger 2 wurde wiederholt.";
+ disk.disk=storageTarget(firstValue(LR"(<EventData><Data>\Device\Harddisk2\DR7</Data></EventData>)")).label;
+ assert(findings({disk})[0].label==L"Windows reported storage problems on Disk 2");
+}
+// The tool behind a finding's button is one its steps name, and the repair it opens at is the first repair they name.
+void toolsMatchSteps(){
+ using namespace finding_steps;
+ const auto windows=runningDrive();runningDrive()=L"C:";
+ const auto ntfs=[](unsigned id,const wchar_t* drive){auto e=ev(L"System",L"Ntfs",id);e.message=std::wstring(L"Problem on volume ")+drive+L".";return e;};
+ const auto fixName=[](unsigned id){for(const auto& f:fixes::catalog())if(f.id==id)return std::wstring(f.name);return std::wstring();};
+ const auto check=[&](const std::vector<Event>& events,Action expected,unsigned wanted){
+  auto all=incidents(events,findings(events));assert(all.size()==1);
+  auto& f=all[0];const auto& first=events[f.members.front()];
+  assert(tool(f.action,&first)==expected);
+  const auto text=advice(f,events);
+  if(expected==Action::DriveHealth)assert(text.find(L"Open Drive Health")!=text.npos||text.find(L"open Drive Health")!=text.npos);
+  if(expected==Action::Fix){
+   assert(repair(first,&f,events)==wanted);
+   const auto quote=text.find(L'"');assert(text.compare(quote+1,fixName(wanted).size(),fixName(wanted))==0);
+  }
+  return text;
+ };
+ for(unsigned id:{55u,98u,137u}){
+  assert(check({ntfs(id,L"C:")},Action::Fix,fixes::kCheckDiskFix).find(L"Windows Recovery")==std::wstring::npos);
+  const auto other=check({ntfs(id,L"D:")},Action::None,0);
+  assert(other.find(L"chkdsk D: /f")!=other.npos&&other.find(L"Windows Recovery")==other.npos);
+ }
+ assert(check({ntfs(55,L"(none)")},Action::None,0).find(L"chkdsk with its letter")!=std::wstring::npos);
+ assert(findings({ntfs(55,L"D:")})[0].action==Action::Recovery&&"colour and saving still follow the damage");
+ for(unsigned id:{50u,57u,140u})check({ntfs(id,L"E:")},Action::DriveHealth,0);
+ check({ntfs(55,L"C:"),ntfs(140,L"C:")},Action::DriveHealth,0);
+ const auto update=[](const wchar_t* code){auto e=ev(L"System",L"Microsoft-Windows-WindowsUpdateClient",20);e.message=L"An update failed.";e.updateCode=code;return e;};
+ check({update(L"0x80070643")},Action::Fix,9002);
+ check({update(L"0x80070643"),update(L"0x80073712")},Action::Fix,fixes::kSystemFileRepair);
+ assert(repair(update(L"0x800F081F"),nullptr,{})==fixes::kSystemFileRepair&&repair(ev(L"System",L"Service Control Manager",7000),nullptr,{})==3391);
+ runningDrive().clear(); // Fixmere PE
+ const std::vector<Event> offline{ntfs(55,L"C:")};auto f=findings(offline)[0];
+ assert(tool(f.action,&offline[0])==Action::Recovery&&advice(f,offline).find(L"Windows Recovery")!=std::wstring::npos);
+ runningDrive()=windows;
+}
+
 int wmain(int argc,wchar_t**){
  timelineFixtures();
  assert(classify(ev(L"System",L"Microsoft-Windows-Kernel-Power",41,1))==Crashes&&classify(ev(L"System",L"EventLog",6008))==Crashes&&classify(ev(L"Application",L"Application Error",1000))==ProgramCrashes);
+ assert(classify(ev(L"Application",L"System Restore",8193))==Apps&&classify(ev(L"System",L"Microsoft-Windows-Store",1))==Updates);
  assert(classify(ev(L"System",L"Microsoft-Windows-Kernel-Power",109,3))!=Crashes); // only the unexpected-restart event counts
  for(int g=0;g<GroupCount;++g)assert(appGroup(g)==(g==ProgramCrashes||g==Apps||g==Other)); // System events hold the Windows groups, App events the program groups
  assert(classify(ev(L"System",L"disk",7))==Storage&&classify(ev(L"System",L"Microsoft-Windows-Ntfs",55))==Storage&&classify(ev(L"System",L"stornvme",11))==Storage&&classify(ev(L"System",L"iaStorAC",129,3))==Storage);
@@ -222,7 +289,7 @@ int wmain(int argc,wchar_t**){
   auto update=ev(L"System",L"Microsoft-Windows-WindowsUpdateClient",20);
   const auto issues=findings({a,b,disk,crash,shutdown,bugcheck,update,crash});
   assert(issues.size()==6&&issues[0].times==2&&issues[0].first==a.time&&issues[0].last==b.time);
-  assert(issues[0].label.find(L"E:")!=std::wstring::npos&&issues[0].action==Action::Recovery);
+  assert(issues[0].label.find(L"E:")!=std::wstring::npos&&issues[0].action==Action::DriveHealth);
   assert(issues[1].action==Action::DriveHealth&&issues[3].action==Action::BlueScreens);
   assert(issues[4].times==2&&issues[4].label.find(L"demo.exe")!=std::wstring::npos&&issues[5].action==Action::Fix);
   assert(findings({crash}).empty());
@@ -294,6 +361,9 @@ int wmain(int argc,wchar_t**){
  {FILETIME f{};SYSTEMTIME noon{2026,11,3,11,12,0,0,0};SystemTimeToFileTime(&noon,&f);const std::int64_t now=std::int64_t((std::uint64_t(f.dwHighDateTime)<<32)|f.dwLowDateTime),hour=36000000000ll,day=24*hour;
   // local-time words around a pinned UTC "now"; the 2-hour offsets stay inside the same local day for any time zone at noon UTC +-10 h
   assert(whenText(now,now).rfind(L"Today ",0)==0||whenText(now,now).rfind(L"Yesterday ",0)==0||whenText(now,now).find(L"Nov")!=std::wstring::npos);
+  // Each date uses its own clock offset: 15 January and 15 July, 16:00 UTC, as Windows itself converts them.
+  for(WORD month:{WORD(1),WORD(7)}){SYSTEMTIME utc{2026,month,0,15,16,0,0,0},local{};FILETIME stamp{};assert(SystemTimeToFileTime(&utc,&stamp)&&SystemTimeToTzSpecificLocalTime(nullptr,&utc,&local));
+   wchar_t clock[8];swprintf_s(clock,L"%02u:%02u",local.wHour,local.wMinute);const auto text=timeText((std::int64_t(stamp.dwHighDateTime)<<32)|stamp.dwLowDateTime);assert(text.size()==16&&text.substr(11)==clock);}
   assert(whenText(now-day,now).rfind(L"Yesterday ",0)==0&&whenText(now-3*day,now).find(L" Nov ")!=std::wstring::npos&&whenText(now,now).rfind(L"Today ",0)==0);}
  {const auto titled=[](std::wstring drive,std::wstring detail=L""){Finding f;f.label=L"Windows reported file-system problems"+std::wstring(unnamedDrive);f.driveName=drive;
    std::vector<Event> all(1);all[0].driveDetail=detail;f.members={0};nameDrive(f,all);return f;};
@@ -329,4 +399,5 @@ int wmain(int argc,wchar_t**){
   assert(first({},{crash}).size()==2);
   assert(finding_steps::advice({},{}).empty());
   usbGone.members={0};const auto text=finding_steps::advice(usbGone,{write});assert(text.rfind(L"1. Copy again",0)==0&&text.find(L"\r\n3. ")!=std::wstring::npos&&text.find(L"Why: ")!=std::wstring::npos);}
+  otherLanguages();toolsMatchSteps();
  std::cout<<"PASS Windows events: grouping, hints, summary wording, unnamed drives, What to try steps\n";return 0;}

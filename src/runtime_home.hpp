@@ -124,6 +124,16 @@ inline bool inUse(const std::wstring&dir){bool busy=false;WIN32_FIND_DATAW d{};H
 // update does not leave the old build on the PC. Only folders carrying Fixmere's own stamp are touched, copies of this build
 // (including its fresh-folder fallbacks) are kept, and so is a copy holding network drivers the user imported.
 // A build that is still open is left for a later start.
+// The tabs, favorites and layout of Files live beside the program: a new build takes them from the newest older copy.
+inline void carrySession(const std::wstring&home,const std::wstring&kind,const std::wstring&root){
+ for(auto a:{L"X64",L"X86",L"ARM64"}){
+  const std::wstring file=std::wstring(L"\\Apps\\Files\\")+a+L"\\Fixmere.session",target=root+file;if(GetFileAttributesW(target.c_str())!=INVALID_FILE_ATTRIBUTES)continue;
+  std::wstring best;FILETIME newest{};WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((home+L"\\"+kind+L"*").c_str(),&d);if(f==INVALID_HANDLE_VALUE)return;
+  do{const auto p=home+L"\\"+d.cFileName;WIN32_FILE_ATTRIBUTE_DATA i{};
+   if(!(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||GetFileAttributesW(stampPath(p).c_str())==INVALID_FILE_ATTRIBUTES)continue;
+   if(GetFileAttributesExW((p+file).c_str(),GetFileExInfoStandard,&i)&&!(i.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))&&CompareFileTime(&i.ftLastWriteTime,&newest)>0){best=p+file;newest=i.ftLastWriteTime;}
+  }while(FindNextFileW(f,&d));FindClose(f);
+  if(!best.empty())CopyFileW(best.c_str(),target.c_str(),TRUE);}}
 inline size_t sweepOld(const std::wstring&home,const std::wstring&kind,const std::wstring&current){std::vector<std::wstring> old;WIN32_FIND_DATAW d{};HANDLE f=FindFirstFileW((home+L"\\"+kind+L"*").c_str(),&d);if(f==INVALID_HANDLE_VALUE)return 0;
  do{const std::wstring n=d.cFileName;if(!(d.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)||(d.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)||n.compare(0,current.size(),current)==0)continue;const auto p=home+L"\\"+n;
   if(GetFileAttributesW(stampPath(p).c_str())==INVALID_FILE_ATTRIBUTES)continue;bool imported=false;for(auto a:{L"X64",L"X86",L"ARM64"})imported|=GetFileAttributesW((p+L"\\Drivers\\Network\\"+a+L"\\Imported-user").c_str())!=INVALID_FILE_ATTRIBUTES;if(!imported&&!inUse(p))old.push_back(p);}while(FindNextFileW(f,&d));FindClose(f);

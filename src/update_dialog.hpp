@@ -1,5 +1,6 @@
 #pragma once
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "update_install.hpp"
 #include <memory>
 
@@ -106,6 +107,7 @@ struct Dialog {
    done=false;success=false;render();
    if(!SetTimer(w,1,100,nullptr)){fail(L"Fixmere could not start the update.");return;}
    worker=std::thread([this,install]{
+    stay_awake::Scope awake;
     try{success=install?job->install(target,release.version):job->fetch(release,target);}
     catch(...){success=false;}
     done=true;

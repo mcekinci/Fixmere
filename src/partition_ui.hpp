@@ -43,7 +43,7 @@ class Page {
  struct Read {std::vector<Drive> drives;std::wstring error;};
  HWND root_=nullptr,view_=nullptr,map_=nullptr;Hooks hooks_;std::vector<Drive> drives_;std::map<std::wstring,std::vector<Step>> plans_;std::vector<Step> none_;
  int disk_=-1,scroll_=0,target_=0,range_=0;std::uint64_t at_=0;bool before_=false,form_=false,reading_=false,again_=false,laying_=false;Do doing_=Do::Create;std::wstring notice_;
- std::vector<HWND> cards_,rows_,adds_,tiles_,chips_;std::vector<Advice> advice_;std::vector<Action> actions_;std::thread reader_,asker_,writer_;std::atomic<bool> stop_{false};bool working_=false;std::size_t step_=0;Outcome outcome_;std::shared_ptr<Read> fresh_;
+ std::vector<HWND> cards_,rows_,adds_,tiles_,chips_;std::vector<Advice> advice_;std::vector<Action> actions_;std::thread reader_,asker_,writer_;std::atomic<bool> stop_{false};bool working_=false,closing_=false;std::wstring review_;std::size_t step_=0;Outcome outcome_;std::shared_ptr<Read> fresh_;
  static Page* of(HWND w){return reinterpret_cast<Page*>(GetWindowLongPtrW(w,GWLP_USERDATA));}
  static std::size_t z(int i){return static_cast<std::size_t>(i);}
  static int dip(int px){return MulDiv(px,96,static_cast<int>(ui::dpi));}
@@ -164,7 +164,7 @@ class Page {
   const HWND box=item(LetterBox);SendMessageW(box,CB_RESETCONTENT,0,0);SendMessageW(box,CB_ADDSTRING,0,LPARAM(L"No letter"));const auto used=usedLetters();const wchar_t want=what==Do::Create?freeLetter():b.letter;WPARAM at=0;
   for(wchar_t c=L'C';c<=L'Z';++c)if(c==want||!(used&(1u<<(c-L'A')))){const wchar_t t[]={c,L':',0};const auto i=SendMessageW(box,CB_ADDSTRING,0,LPARAM(t));if(c==want)at=WPARAM(i);}
   SendMessageW(box,CB_SETCURSEL,at,0);if(what==Do::Shrink)askReclaimable();
-  update();check();SetFocus(item(sized()?SizeEdit:what==Do::Format?FsBox:NameEdit));SendMessageW(item(SizeEdit),EM_SETSEL,0,-1);
+  update();check();reveal(item(FormAdd));SetFocus(item(sized()?SizeEdit:what==Do::Format?FsBox:NameEdit));for(const int id:{SizeEdit,NameEdit})SendMessageW(item(id),EM_SETSEL,0,-1);
  }
  std::vector<Step> formSteps(){
   const auto b=chosen();Step s=sample(b,doing_);s.bytes=parseSize(textOf(item(SizeEdit)));s.fs=pick(item(FsBox));s.label=textOf(item(NameEdit));const auto letter=pick(item(LetterBox));s.letter=letter.size()==2?letter[0]:wchar_t(0);
@@ -214,19 +214,19 @@ class Page {
   SetWindowTextW(item(MapTitle),!d?L"Disk":(L"Disk "+std::to_wstring(d->number)+(changed&&!before_?L" after your changes":L" now")).c_str());SetWindowTextW(item(Toggle),before_?L"Show after":L"Show now");show(item(Toggle),changed);
   SetWindowTextW(item(PartTitle),!d?L"":!b.length?L"Empty disk":((b.kind==Kind::Free?std::wstring(L"Free space"):name(b))+L", "+sizeText(b.length)).c_str());
   std::wstring sub;if(b.length&&b.kind!=Kind::Free)sub=(b.locked?L"BitLocker, locked":b.fs.empty()?L"No file system that Windows can read":b.fs)+std::wstring(b.windows?L", Windows runs from it":b.startsPc?L", this PC starts from it":b.pageFile?L", holds the page file":b.holdsWindows?L", holds a Windows that is not running":L"");
-  SetWindowTextW(item(PartSub),sub.c_str());show(GetDlgItem(root_,Clear),changed&&!working_);show(GetDlgItem(root_,Apply),changed);SetWindowTextW(GetDlgItem(root_,Apply),working_?L"Stop after this step":L"Review and apply");EnableWindow(GetDlgItem(root_,Apply),hooks_.apply!=nullptr&&!stop_);
+  SetWindowTextW(item(PartSub),sub.c_str());show(GetDlgItem(root_,Clear),changed&&!working_);show(GetDlgItem(root_,Apply),changed);SetWindowTextW(GetDlgItem(root_,Apply),working_?L"Stop after this step":review_.empty()?L"Review and apply":L"Reading the disk...");EnableWindow(GetDlgItem(root_,Apply),hooks_.apply!=nullptr&&!stop_);
   EnableWindow(view_,!working_);for(const HWND w:chips_)EnableWindow(w,!working_);
   relayout();names();RedrawWindow(root_,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
  }
- // The bar with the planned steps. Only the first rows are shown in a low window; the rest is a count. Returns its height.
+ // The bar with the planned steps. A low window shows only the newest ones; the older ones are a count. Returns its height.
  int bar(int width,int height,bool put,int top){
   const HWND apply=GetDlgItem(root_,Apply),clear=GetDlgItem(root_,Clear),note=GetDlgItem(root_,PlanNote);const std::size_t n=steps().size();const int applyW=ui::fitButton(apply),clearW=ui::fitButton(clear),x0=100,limit=n?width-applyW-clearW-48:width-24,rowsMost=height<560?1:2;
-  int x=x0,row=0;std::size_t hidden=0;
-  for(std::size_t i=0;i<n;++i){const int w=(std::max)(60,(std::min)(limit-x0,dip(ui::textPx(chips_[i],ui::body,chipText(static_cast<int>(i)).c_str()))+68));if(!hidden&&x>x0&&x+w>limit){if(row+1==rowsMost)++hidden;else{++row;x=x0;}}else if(hidden)++hidden;
-   if(put){show(chips_[i],!hidden);if(!hidden)ui::place(chips_[i],x,top+14+row*40,w,32);}
-   x+=w+8;}
+  std::vector<int> wide(n);for(std::size_t i=0;i<n;++i)wide[i]=(std::max)(60,(std::min)(limit-x0,dip(ui::textPx(chips_[i],ui::body,chipText(static_cast<int>(i)).c_str()))+68));
+  int x=x0,row=0;std::size_t hidden=0;const auto next=[&](std::size_t i){if(x>x0&&x+wide[i]>limit){++row;x=x0;}const int at=x;x+=wide[i]+8;return at;};
+  for(;hidden<n;++hidden){x=x0;row=0;for(std::size_t i=hidden;i<n;++i)next(i);if(row<rowsMost)break;}
+  x=x0;row=0;for(std::size_t i=0;i<n;++i){const bool on=i>=hidden;const int at=on?next(i):0;if(put){show(chips_[i],on);if(on)ui::place(chips_[i],at,top+14+row*40,wide[i],32);}}
   const int h=60+row*40+(hidden?20:0);if(!put)return h;
-  const auto say=hidden?L"and "+std::to_wstring(hidden)+L" more, listed in the review":!notice_.empty()?notice_:std::wstring(L"Nothing yet. Nothing is written until you apply.");SetWindowTextW(note,say.c_str());show(note,!n||hidden);
+  const auto say=hidden?std::to_wstring(hidden)+L" earlier, listed in the review":!notice_.empty()?notice_:std::wstring(L"Nothing yet. Nothing is written until you apply.");SetWindowTextW(note,say.c_str());show(note,!n||hidden);
   ui::place(GetDlgItem(root_,PlanTitle),24,top+18,72,24);ui::place(note,x0,hidden?top+h-26:top+20,limit-x0,20);ui::place(apply,width-24-applyW,top+12,applyW,36);ui::place(clear,width-32-applyW-clearW,top+12,clearW,36);return h;
  }
  int measure(HFONT f,const std::wstring& s,int width)const{HDC dc=GetDC(view_);const int h=ui::choice::block(dc,f,ui::ink,s,RECT{0,0,ui::d((std::max)(40,width)),0},false);ReleaseDC(view_,dc);return dip(h)+1;}
@@ -292,6 +292,7 @@ class Page {
  void addForm(){if(!form_||!IsWindowEnabled(item(FormAdd)))return;plan(formSteps());SetFocus(map_);}
  void closeForm(){form_=false;update();SetFocus(map_);}
  void command(int id,int event,HWND from){
+  if(event==BN_CLICKED&&id!=Apply&&!review_.empty()){review_.clear();update();} /* the plan may change now */
   if(from&&event==BN_SETFOCUS&&id>=DiskCard){reveal(from);return;}
   if(((id==SizeEdit||id==NameEdit)&&event==EN_CHANGE)||((id==FsBox||id==LetterBox)&&event==CBN_SELCHANGE)){check();return;}
   if(id==IDOK){addForm();return;}
@@ -312,20 +313,26 @@ class Page {
   default:break;
   }
  }
- // Review, then the work on its own thread. The page stays as it is until the worker reports.
+ // The disks are read again first, so the review shows what is on them now. take() opens it.
  void apply(){
   if(working_){stop_=true;EnableWindow(GetDlgItem(root_,Apply),FALSE);return;}
-  const auto* d=drive();if(!d||!hooks_.apply||steps().empty()||reading_)return;
-  const auto s=steps();const auto gone=lost(d->now,s);const auto count=std::to_wstring(s.size())+(s.size()==1?L" change":L" changes"),which=L"Disk "+std::to_wstring(d->number)+L", "+d->model;
+  const auto* d=drive();if(!d||!hooks_.apply||steps().empty())return;
+  review_=key(*d);refresh();update();
+ }
+ // Review, then the work on its own thread. The page stays as it is until the worker reports.
+ void review(){
+  const auto* d=drive();if(!d||steps().empty())return;
+  const auto reviewed=*d;const auto s=steps();const auto gone=lost(d->now,s);const auto count=std::to_wstring(s.size())+(s.size()==1?L" change":L" changes"),which=L"Disk "+std::to_wstring(d->number)+L", "+d->model;
   std::wstring text=which+L"\n"+sizeText(d->now.bytes)+L" "+d->bus+L", serial "+(d->serial.empty()?L"unknown":d->serial)+L"\n\n";
   if(gone.empty())text+=L"No files are erased by this plan.";else{text+=L"Everything on these partitions is erased and cannot be brought back:";for(const auto* b:gone)text+=L"\n\x2022 "+name(*b)+L", "+sizeText(b->length)+(b->used?L", "+sizeText(b->used)+L" used":L"")+(b->holdsWindows?L", holds Windows":b->locked?L", BitLocker":L"");}
   for(const auto& one:s)if(one.what==Do::Shrink||one.what==Do::Extend){text+=L"\n\nChanging the size keeps the files, but a power cut in the middle can damage them. Have a backup.";break;}
   SYSTEM_POWER_STATUS power{};if(GetSystemPowerStatus(&power)&&power.ACLineStatus==0)text+=L"\n\nThis PC runs on battery. Plug it in first.";
   std::wstring list;for(std::size_t i=0;i<s.size();++i)list+=(i?L"\n":L"")+std::to_wstring(i+1)+L". "+chipText(static_cast<int>(i));
   if(!hooks_.confirm(root_,L"Apply "+count+L" to disk "+std::to_wstring(d->number)+L"?",text+L"\n\n"+list,L"",gone.empty()?L"Apply":L"Erase and apply"))return;
-  d=drive();if(!d||working_||reading_||steps().size()!=s.size()||d->layout!=drives_[z(disk_)].layout)return; /* the dialog ran messages */
+  d=drive(); /* the dialog ran messages: another disk may be shown now */
+  if(!d||working_||reading_||key(*d)!=key(reviewed)||d->layout!=reviewed.layout||steps().size()!=s.size()){hooks_.tell(root_,L"Nothing was changed",L"The disks changed while the review was open. Check the plan and review it again.",false);return;}
   working_=true;stop_=form_=before_=false;step_=0;outcome_={};if(hooks_.working)hooks_.working(true);update();
-  writer_=std::thread([this,run=hooks_.apply,copy=*d,s,root=root_]{Outcome o;try{o=run(copy,s,[this,root](std::size_t i){PostMessageW(root,StepNow,WPARAM(i),0);return !stop_.load();});}catch(const std::exception&){o.error=L"Something went wrong, so Fixmere stopped. Refresh to see what is on the disk.";}outcome_=std::move(o);PostMessageW(root,ApplyDone,0,0);});
+  writer_=std::thread([this,run=hooks_.apply,copy=reviewed,s,root=root_]{Outcome o;try{o=run(copy,s,[this,root](std::size_t i){PostMessageW(root,StepNow,WPARAM(i),0);return !stop_.load();});}catch(const std::exception&){o.error=L"Something went wrong, so Fixmere stopped. Refresh to see what is on the disk.";}outcome_=std::move(o);PostMessageW(root,ApplyDone,0,0);});
  }
  void applied(){
   if(writer_.joinable())writer_.join();
@@ -344,7 +351,7 @@ class Page {
  void take(){
   if(reader_.joinable())reader_.join();
   if(working_){reading_=false;return;} /* the worker reads for itself; the page reads again when it is done */
-  reading_=false;const auto got=std::move(fresh_);if(again_||!got){again_=false;refresh();return;}
+  reading_=false;const auto got=std::move(fresh_);if(closing_){closeNow();return;}if(again_||!got){again_=false;refresh();return;}
   const auto keep=drive()?key(*drive()):std::wstring();std::map<std::wstring,std::wstring> layouts;for(const auto& d:drives_)layouts[key(d)]=d.layout;
   drives_=std::move(got->drives);if(!got->error.empty())notice_=got->error;
   // A plan is only good for the disk it was made for.
@@ -352,8 +359,10 @@ class Page {
   disk_=-1;for(std::size_t i=0;i<drives_.size();++i)if(key(drives_[i])==keep)disk_=static_cast<int>(i);
   if(disk_<0){disk_=drives_.empty()?-1:0;at_=0;form_=false;}
   const auto was=at_;chooseBlock();if(at_!=was||!chosen().length)form_=false;
-  update();check();
+  const auto asked=std::exchange(review_,{});update();check();
+  if(!asked.empty()&&drive()&&key(*drive())==asked&&IsWindowVisible(root_))review();
  }
+ void closeNow(){PostMessageW(GetAncestor(root_,GA_ROOT),WM_CLOSE,0,0);}
  LRESULT message(HWND w,UINT m,WPARAM a,LPARAM b){
   if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;
   switch(m){
@@ -367,7 +376,7 @@ class Page {
   case ReadDone:take();return 0;
   case StepNow:step_=a;for(const HWND c:chips_)InvalidateRect(c,nullptr,FALSE);return 0;
   case ApplyDone:applied();return 0;
-  case ReclaimDone:{const std::unique_ptr<Reclaim> got(reinterpret_cast<Reclaim*>(b));if(asker_.joinable())asker_.join();for(auto& d:drives_)if(key(d)==got->key)for(auto& p:d.now.parts)if(p.start==got->start)p.reclaimable=got->bytes;collect();check();return 0;}
+  case ReclaimDone:{const std::unique_ptr<Reclaim> got(reinterpret_cast<Reclaim*>(b));if(asker_.joinable())asker_.join();if(closing_){closeNow();return 0;}for(auto& d:drives_)if(key(d)==got->key)for(auto& p:d.now.parts)if(p.start==got->start)p.reclaimable=got->bytes;collect();check();return 0;}
   case WM_DESTROY:if(w==root_){if(reader_.joinable())reader_.join();stop_=true;if(writer_.joinable())writer_.join();if(asker_.joinable())asker_.join();MSG late{};while(PeekMessageW(&late,root_,ReclaimDone,ReclaimDone,PM_REMOVE))delete reinterpret_cast<Reclaim*>(late.lParam);}return 0;
   }
   return DefWindowProcW(w,m,a,b);
@@ -381,6 +390,8 @@ public:
  HWND view()const{return view_;}
  bool reading()const{return reading_;}
  bool working()const{return working_;}
+ // True while Windows still has to answer. The caller hides its window; it gets WM_CLOSE again after the answer.
+ bool closeLater(){closing_=reading_||asker_.joinable();return closing_;}
  const std::vector<Step>& planOf(){return steps();}
  // The parent has called ui::init. Starts reading the disks at once.
  HWND create(HWND parent,Hooks hooks={}){

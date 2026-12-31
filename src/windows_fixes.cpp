@@ -21,6 +21,7 @@ static void (*duringAsk)()=nullptr; // runs while a question is "open" (a messag
 static HRESULT WINAPI fixtureTaskDialog(const TASKDIALOGCONFIG*c,int*pressed,int*,BOOL*){++questions;if(duringAsk)duringAsk();lastDefault=c->nDefaultButton;lastYes=c->pButtons[0].pszButtonText;lastNo=c->pButtons[1].pszButtonText;lastInstruction=c->pszMainInstruction;lastContent=c->pszContent?c->pszContent:L"";lastExpanded=c->pszExpandedInformation?c->pszExpandedInformation:L"";if(pressed)*pressed=answer;return S_OK;}
 #endif
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "tool_links.hpp"
 #include "grouped_list.hpp"
 #ifdef WINDOWS_FIXES_TEST
@@ -37,7 +38,7 @@ namespace {
 using fixes::Fix;
 constexpr int idDisplayMore=60;
 constexpr int idHead=1,idSub=2,idList=10,idOption=11,idOption2=17,idOption3=18,idText=12,idReview=13,idRun=14,idUndo=15,idMonitor=16,idPreset=20,idKeep=24,idRevertBtn=25,idCard=26,idStatus=27,idCountdown=28,idDisplay=29,idFind=30,idFindLabel=31,idNote=32,idBanner=33,idDetail=35,idRecommend=36,idHistory=37,idOverview=38,idOverviewTitle=39,kStop=200,kApply=201,kUndoAll=202,kClose=203,kUndoEarlier=204,kCopyLog=205,kSaveLog=206,kUseMedia=207,kPickWindows=208,kOlderRuns=209,kNewerRuns=210,kRunRadio=300;
-constexpr UINT msgFix=WM_APP+1,msgDone=WM_APP+2,msgCount=WM_APP+3,msgReview=WM_APP+4,msgCheck=WM_APP+5,msgUndoProgress=WM_APP+6,msgRepair=WM_APP+7,msgValidated=WM_APP+8;constexpr UINT_PTR timerCountdown=2,timerUndoExpiry=3;
+constexpr UINT msgFix=WM_APP+1,msgDone=WM_APP+2,msgCount=WM_APP+3,msgReview=WM_APP+4,msgCheck=WM_APP+5,msgUndoProgress=WM_APP+6,msgRepair=WM_APP+7,msgValidated=WM_APP+8,msgRefocus=WM_APP+9;constexpr UINT_PTR timerCountdown=2,timerUndoExpiry=3;
 constexpr ULONG_PTR kFixTag=0x57465831; // "WFX1": WM_COPYDATA from Home carrying "--fix <id>" (UTF-16) to a window that is already open
 constexpr const wchar_t*optionText=L"Also unhide hidden items in user folders";
 constexpr const wchar_t*previewStatus=L"Preview: no changes are made";
@@ -54,19 +55,27 @@ struct App{
  // Saved Undo (0.9.9): each Apply is one run in the store; History lists them and undoes an earlier one through `earlier`.
  HWND history=nullptr;fixmere_repair_undo::Store undoStore;std::shared_ptr<fixmere_repair_undo::Run> current;std::vector<std::wstring> mine; // mine: the runs this window applied
  std::wstring jobId;
+ struct Undone{std::shared_ptr<fixmere_repair_undo::Run> run;std::set<const fixmere_repair_undo::Change*> already;std::wstring failed;};
+ std::vector<Undone> undone; // what the last Undo did, per run; written by the worker, reported by finishRun
  std::vector<journal::Entry> earlier;bool undoingEarlier=false,saveFailed=false,undoHistoryFailed=false,undoRestored=false,undoRestart=false;
  std::shared_ptr<fixmere_repair_undo::Run> earlierRun;
  std::wstring validationFailure;
  int repairPhase=-1,repairPermille=0; // System File Repair progress: phase 0 DISM, 1 SFC; -1 not started
  fixes::display::Revert revert;int preset=-1;
  std::map<unsigned,fixes::Check> health;bool checking=false,checked=false;
- HWND banner=nullptr,detail=nullptr,overview=nullptr,overviewTitle=nullptr,recommend=nullptr;size_t nProblem=0,nWarn=0,nOk=0;bool holdText=false;std::wstring bannerText;int bannerTone=0; // nProblem/nWarn/nOk: Check this PC totals; holdText: the right panel shows review or run text, not the selected fix
+ HWND banner=nullptr,detail=nullptr,overview=nullptr,overviewTitle=nullptr,recommend=nullptr;size_t nProblem=0,nWarn=0,nOk=0;bool holdText=false;std::wstring bannerText;int bannerTone=0,statusWidth=0;bool statusMoved=false; // nProblem/nWarn/nOk: Check this PC totals; holdText: the right panel shows review or run text, not the selected fix
  // one status banner under the header, count first // Check this PC: read once when the window opens
 } app;
 std::atomic<bool> cancelRun{false},cancelChecks{false};std::atomic<int> counters{0};std::mutex lostLock,sessionLock; // counters: unhide counts and review builds still running; sessionLock: the worker adds to app.session while a run is open
 int rowOf(unsigned id){for(size_t i=0;i<app.rows.size();++i)if(app.rows[i]->id==id)return int(i);return -1;}
 std::wstring windowText(HWND c){wchar_t b[256]{};GetWindowTextW(c,b,256);return b;}
-void setStatus(const std::wstring&m){SetWindowTextW(app.status,(opts.preview?previewStatus+(m.empty()?std::wstring():L" - "+m):m).c_str());}
+void layout();
+// Text lines the message needs at a width in DIPs.
+int statusLines(int width){const auto text=windowText(app.status);if(text.empty())return 1;RECT r{0,0,ui::d(width),0};HDC dc=GetDC(app.status);auto old=SelectObject(dc,ui::body);TEXTMETRICW m{};GetTextMetricsW(dc,&m);DrawTextW(dc,text.c_str(),-1,&r,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);ReleaseDC(app.status,dc);
+ return r.right>ui::d(width)?99:std::max(1,int((r.bottom+m.tmHeight/2)/m.tmHeight));}
+// result: work ended or failed, so a screen reader says it.
+void setStatus(const std::wstring&m,bool result=false){const auto text=opts.preview?previewStatus+(m.empty()?std::wstring():L" - "+m):m;SetWindowTextW(app.status,text.c_str());if(result)ui::announce(app.status,text.c_str());else ui::named(app.status,text.c_str());
+ if(app.statusWidth&&(app.statusMoved||statusLines(app.statusWidth)>1))layout();} // a message that wraps gets more room, the next short one gives it back
 std::vector<const Fix*> checked(){std::vector<const Fix*> v;for(auto*f:app.all)if(app.ticked.count(f->id))v.push_back(f);return v;} // includes rows Find hides
 bool on3287(){return app.ticked.count(3287)!=0;}
 bool ownChoice=false; /* this account opens one of File Association Fix's types its own way; read again by sync() */
@@ -77,14 +86,15 @@ bool canRun(){return !app.running&&!opts.preview&&app.reviewed&&!app.plan.empty(
 int currentMonitor(){const int s=int(SendMessageW(app.monitor,CB_GETCURSEL,0,0));return s>=0&&size_t(s)<app.monitors.size()?s:-1;}
 void layout();
 HWND displayMore=nullptr;bool displayOpen=false; // Screen resolution is rare, so its card opens on request
+void markPreset(int i,bool on){const HWND c=app.presets[i];if(on)SetPropW(c,L"FixmereSelected",(HANDLE)1);else RemovePropW(c,L"FixmereSelected");SetPropW(c,L"FixmereChoice",(HANDLE)INT_PTR(on?2:1));ui::radioState(c);InvalidateRect(c,nullptr,FALSE);} // as ui::choose, but the current size and the one Home pointed at can both be marked
 void syncDisplay(){const bool active=app.revert.active();std::vector<DEVMODEW> modes;DEVMODEW now{};bool haveNow=false;if(const int s=currentMonitor();s>=0){modes=fixes::display::listModes(app.monitors[size_t(s)].device);haveNow=FIX_SYS_DISPLAY_ENUM(app.monitors[size_t(s)].device,ENUM_CURRENT_SETTINGS,now);}
- for(int i=0;i<4;++i){const auto m=fixes::display::preset(2961+unsigned(i));const bool cur=(haveNow&&now.dmPelsWidth==m.width&&now.dmPelsHeight==m.height)||i==app.preset; /* the chosen one is the current size, or the one Home pointed at */if(cur)SetPropW(app.presets[i],L"FixmereSelected",(HANDLE)1);else RemovePropW(app.presets[i],L"FixmereSelected");InvalidateRect(app.presets[i],nullptr,FALSE);ShowWindow(app.presets[i],active?SW_HIDE:SW_SHOWNA);}
+ for(int i=0;i<4;++i){const auto m=fixes::display::preset(2961+unsigned(i));const bool cur=(haveNow&&now.dmPelsWidth==m.width&&now.dmPelsHeight==m.height)||i==app.preset; /* the chosen one is the current size, or the one Home pointed at */markPreset(i,cur);ShowWindow(app.presets[i],active?SW_HIDE:SW_SHOWNA);}
  for(int i=0;i<4;++i)EnableWindow(app.presets[i],!opts.preview&&!active&&!app.running&&fixes::display::supported(fixes::display::preset(2961+unsigned(i)),modes));
  EnableWindow(app.monitor,!active&&!app.running);ShowWindow(app.monitor,active?SW_HIDE:SW_SHOWNA);for(HWND c:{app.keep,app.revertBtn,app.countdown})ShowWindow(c,active?SW_SHOWNA:SW_HIDE);
  if(active||app.preset>=0)displayOpen=true; // a change waiting for Keep, or one Home pointed at, is always in view
  if(!displayOpen){for(HWND c:app.presets)ShowWindow(c,SW_HIDE);ShowWindow(app.monitor,SW_HIDE);}
  ShowWindow(app.displayTitle,displayOpen?SW_SHOWNA:SW_HIDE);layout();} // while a change is pending the countdown text takes the dropdown's place
-void setBanner(int tone,const std::wstring&text){app.bannerTone=tone;app.bannerText=text;if(app.banner){SetWindowTextW(app.banner,text.c_str());InvalidateRect(app.banner,nullptr,FALSE);}} // the text is for screen readers
+void setBanner(int tone,const std::wstring&text){const bool said=text==app.bannerText;app.bannerTone=tone;app.bannerText=text;if(app.banner){SetWindowTextW(app.banner,text.c_str());if(!said){if(tone)ui::announce(app.banner,text.c_str());else ui::named(app.banner,text.c_str());}InvalidateRect(app.banner,nullptr,FALSE);}} // the text is for screen readers, which say a result (tone 0 is none)
 std::vector<unsigned> problemIds(){std::vector<unsigned> v;for(auto*f:app.all){auto it=app.health.find(f->id);if(it!=app.health.end()&&it->second.health==fixes::Health::Problem)v.push_back(f->id);}return v;}
 const Fix* selectedFix(){const int r=ListView_GetNextItem(app.list,-1,LVNI_SELECTED);return r>=0&&size_t(r)<app.rows.size()?app.rows[size_t(r)]:nullptr;}
 // The right panel shows the selected fix until a review or a run owns it; a tick change gives it back.
@@ -250,9 +260,11 @@ void sync(){const bool idle=!app.running;
   
   SetWindowTextW(app.review,n?(L"Review "+std::to_wstring(n)+(n==1?L" fix":L" fixes")).c_str():L"Review changes");
   if(n)SetPropW(app.review,L"FixmerePrimary",(HANDLE)1);else RemovePropW(app.review,L"FixmerePrimary");InvalidateRect(app.review,nullptr,FALSE);}syncUndo();EnableWindow(app.history,idle);EnableWindow(app.list,idle);
- for(HWND c:{app.option,app.option2})EnableWindow(c,idle&&on3287());}
-// The Undo cell of 3287 follows the chosen options: only option 2 (remove the rogue .com files) makes it permanent.
-void refreshUndoCell(){const int r=rowOf(3287);if(r>=0)ListView_SetItemText(app.list,r,2,const_cast<wchar_t*>(fixes::undoable(*app.rows[size_t(r)],optionsChosen())?L"Undo":L"No undo"));const int own=rowOf(3289);if(own>=0)ListView_SetItemText(app.list,own,2,const_cast<wchar_t*>((optionsChosen()&4)?L"No undo":L"Undo"));}
+ for(HWND c:{app.option,app.option2})EnableWindow(c,idle&&on3287());
+ if(ui::lostFocus(app.window))PostMessageW(app.window,msgRefocus,0,0);} // the list had the keyboard and is disabled now, or everything was
+// Undo follows the chosen options: 3287 is permanent with option 2 (remove the rogue .com files), 3289 with clearing this account's own setting.
+bool undoNow(const Fix& f){return f.id==3289?!(optionsChosen()&4):fixes::undoable(f,f.id==3287?optionsChosen():~0u);}
+void refreshUndoCell(){const int r=rowOf(3287);if(r>=0)ListView_SetItemText(app.list,r,2,const_cast<wchar_t*>(undoNow(*app.rows[size_t(r)])?L"Undo":L"No undo"));const int own=rowOf(3289);if(own>=0)ListView_SetItemText(app.list,own,2,const_cast<wchar_t*>(undoNow(*app.rows[size_t(own)])?L"Undo":L"No undo"));}
 // Option 1 of 3287: how many files it would unhide. Counted on a worker thread on first selection (and after a run), never at window start.
 void invalidateCount(){++app.countSeq;app.counted=app.counting=false;}
 DWORD WINAPI counter(void*p){std::unique_ptr<std::pair<HWND,WPARAM>> job(static_cast<std::pair<HWND,WPARAM>*>(p));size_t n=0;
@@ -284,7 +296,7 @@ bool selectFix(std::wstring t){while(!t.empty()&&!t.back())t.pop_back();
  if(app.running||t.size()<7||t.size()>12||t.compare(0,6,L"--fix ")!=0||t.find_first_not_of(L"0123456789",6)!=std::wstring::npos)return false;
  const unsigned id=wcstoul(t.c_str()+6,nullptr,10);if(!listed(id)&&!(id>=2961&&id<=2964))return false;
  preselect(id);if(listed(id)){selectionChanged();ensureCount();}return true;}
-void selectPreset(int i){app.preset=i;for(int k=0;k<4;++k){if(k==i)SetPropW(app.presets[k],L"FixmereSelected",(HANDLE)1);else RemovePropW(app.presets[k],L"FixmereSelected");InvalidateRect(app.presets[k],nullptr,FALSE);}
+void selectPreset(int i){app.preset=i;for(int k=0;k<4;++k)markPreset(k,k==i);
  // Home only points at a size: say how to try it, or that this display cannot show it (its button stays disabled).
  if(const int s=currentMonitor();s>=0){const auto m=fixes::display::preset(2961+unsigned(i));const auto size=std::to_wstring(m.width)+L" x "+std::to_wstring(m.height);
   setStatus(fixes::display::supported(m,fixes::display::listModes(app.monitors[size_t(s)].device))?L"Choose "+size+L" to try it for "+std::to_wstring(fixes::display::Revert::timeoutMs/1000)+L" seconds.":L"This display does not offer "+size+L".");}}
@@ -313,7 +325,7 @@ const wchar_t* symptom(const Fix& f){switch(f.id){
  case 3289:return L"Programs won't open.";case 3287:return L"Files or folders are hidden.";case 3391:return L"Windows services won't start.";
  case 3393:return L"Network services won't start.";case 9001:return L"Websites or Windows Update show certificate errors.";case 9002:return L"Windows Update fails.";
  case 9003:return L"Windows Update still fails after the Windows Update Fix.";case 9006:return L"A drive or device is missing.";case 9008:return L"Some websites won't open.";
- case 9012:return L"Printing is stuck.";case 9014:case 9015:return L"There is no internet connection.";
+ case 9012:return L"The printer does not print, or printing is stuck.";case 9014:case 9015:return L"There is no internet connection.";
  case 9016:return L"There is no internet connection, and resetting TCP/IP or Winsock alone did not help.";case 9017:return L"Programs won't install.";
  case 9021:return L"A problem comes back after Shut down, but Restart fixes it.";case fixes::kSafeModeFix:return L"Windows starts in Safe Mode every time.";
  case fixes::kCheckDiskFix:return L"Files on the Windows drive are damaged, or Windows reports file system errors.";case 9024:return L"Task Manager, Registry Editor or the Command Prompt says it was disabled by your administrator.";
@@ -334,13 +346,13 @@ const wchar_t* symptom(const Fix& f){switch(f.id){
  return L"";}
 void fillList(){sortAll();wchar_t q[257]{};GetWindowTextW(app.find,q,257);std::wstring needle=lowered(q);needle.erase(0,needle.find_first_not_of(L" \t"));needle.erase(needle.find_last_not_of(L" \t")+1);
  const unsigned keepId=selectedFix()?selectedFix()->id:0;app.loading=true;bool closed[CategoryCount]{};for(int c=0;c<CategoryCount;++c)closed[c]=grouped::collapsed(app.list,c);SendMessageW(app.list,WM_SETREDRAW,FALSE,0);ListView_DeleteAllItems(app.list);ListView_RemoveAllGroups(app.list);app.rows.clear();size_t hidden=0;size_t inCategory[CategoryCount]{},flagged[CategoryCount]{};
- for(auto*pf:app.all){auto&f=*pf;if(!needle.empty()&&lowered(f.name).find(needle)==std::wstring::npos&&lowered(symptom(f)).find(needle)==std::wstring::npos&&lowered(f.summary).find(needle)==std::wstring::npos){hidden+=app.ticked.count(f.id);continue;}
+ for(auto*pf:app.all){auto&f=*pf;if(!needle.empty()&&lowered(f.name).find(needle)==std::wstring::npos&&lowered(symptom(f)).find(needle)==std::wstring::npos&&lowered(f.summary).find(needle)==std::wstring::npos&&lowered(categoryName(category(f.id))).find(needle)==std::wstring::npos){hidden+=app.ticked.count(f.id);continue;}
   const int cat=category(f.id);if(toneOf(f.id)>=2)++flagged[cat];if(!inCategory[cat]++)grouped::add(app.list,cat,categoryName(cat),closed[cat],cat);
   LVITEMW it{};it.mask=LVIF_TEXT|LVIF_GROUPID;it.iGroupId=cat;it.iItem=int(app.rows.size());it.pszText=const_cast<wchar_t*>(f.name);const int at=ListView_InsertItem(app.list,&it);app.rows.push_back(&f);
   ListView_SetItemText(app.list,at,1,const_cast<wchar_t*>(statusText(f.id)));ListView_SetItemText(app.list,at,2,const_cast<wchar_t*>(fixes::undoable(f)?L"Undo":L"No undo"));
   if(app.ticked.count(f.id))ListView_SetCheckState(app.list,at,TRUE);}
  for(int c=0;c<CategoryCount;++c)if(inCategory[c]){LVGROUP g{};g.cbSize=sizeof(g);g.mask=LVGF_HEADER;std::wstring h=grouped::header(categoryName(c),inCategory[c],flagged[c]);g.pszHeader=h.data();ListView_SetGroupInfo(app.list,c,&g);}
- app.loading=false;SendMessageW(app.list,WM_SETREDRAW,TRUE,0);if(keepId){const int r=rowOf(keepId);if(r>=0)ListView_SetItemState(app.list,r,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);} /* the selected fix stays selected across a refresh */InvalidateRect(app.list,nullptr,TRUE);refreshUndoCell();refreshPane();
+ app.loading=false;SendMessageW(app.list,WM_SETREDRAW,TRUE,0);if(keepId){const int r=rowOf(keepId);if(r>=0){ListView_SetItemState(app.list,r,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);ListView_EnsureVisible(app.list,r,FALSE);}} /* the selected fix stays selected and in view across a refresh */InvalidateRect(app.list,nullptr,TRUE);refreshUndoCell();refreshPane();
  std::wstring n=app.rows.empty()?L"No fix matches. Clear Find to see the full list.":std::to_wstring(app.rows.size())+(app.rows.size()==1?L" fix shown.":L" fixes shown.");
  if(hidden)n+=L" "+std::to_wstring(hidden)+(hidden==1?L" ticked fix is hidden by Find and still counts in Review.":L" ticked fixes are hidden by Find and still count in Review.");SetWindowTextW(app.note,n.c_str());}
 std::wstring monitorLabel(const std::wstring&device,size_t index,size_t total){DEVMODEW cur{};std::wstring label=L"Display "+std::to_wstring(total>1?index+1:1);if(FIX_SYS_DISPLAY_ENUM(device,ENUM_CURRENT_SETTINGS,cur))label+=L"  -  "+std::to_wstring(cur.dmPelsWidth)+L" x "+std::to_wstring(cur.dmPelsHeight);return label;}
@@ -404,6 +416,7 @@ LRESULT CALLBACK ghostProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT paint
  case WM_SIZE:{RECT r;GetClientRect(w,&r);const int m=ui::d(20),bh=ui::d(36),bw=ui::d(150),top=m+ui::d(52);
   MoveWindow(g.text,m,m,r.right-2*m,ui::d(44),TRUE);MoveWindow(g.list,m,top,r.right-2*m,std::max<int>(ui::d(60),r.bottom-top-bh-2*m),TRUE);
   MoveWindow(g.cancel,r.right-m-bw,r.bottom-m-bh,bw,bh,TRUE);MoveWindow(g.ok,r.right-m-2*bw-ui::d(10),r.bottom-m-bh,bw,bh,TRUE);return 0;}
+ case WM_GETMINMAXINFO:reinterpret_cast<MINMAXINFO*>(lp)->ptMinTrackSize=ui::minimumTrack(w,420,320);return 0;
  case WM_CTLCOLORSTATIC:return ui::color(reinterpret_cast<HDC>(wp),reinterpret_cast<HWND>(lp));
  case WM_DRAWITEM:if(ui::drawButton(lp))return TRUE;break;
  case WM_NOTIFY:{if(LRESULT drawn=0;ui::customDraw(lp,drawn))return drawn;break;}
@@ -483,6 +496,7 @@ void postOutcome(fixes::Outcome*o){const bool posted=
  if(!posted){{std::lock_guard<std::mutex> g(lostLock);app.lost.push_back(*o);}delete o;}}
 DWORD WINAPI worker(void*){
  if(app.undoTotal){
+  while(counters>0)Sleep(5); // a check or a review still reading: it would keep the state from before this Undo
   size_t completed=0,failed=0;
   for(size_t i=app.undoingEarlier?app.earlier.size():app.session.size();i-->0;){
    auto& entry=app.undoingEarlier?app.earlier[i]:app.session[i].change;
@@ -490,7 +504,11 @@ DWORD WINAPI worker(void*){
    if(!app.undoingEarlier&&!sessionCanUndo(app.session[i],job_findings::detail::nowMs()))continue;
    const auto run=app.undoingEarlier?app.earlierRun:app.session[i].run;
    if(run)run->undoSaveFailed=false;
+   if(run&&(app.undone.empty()||app.undone.back().run!=run)){
+    app.undone.push_back({run,{},{}});for(auto& c:run->changes)if(c->state==fixmere_repair_undo::State::Undone)app.undone.back().already.insert(c.get());
+   }
    failed=journal::undo(entry);
+   if(failed&&run)app.undone.back().failed=entry.what;
    if(!failed&&run)for(const auto& fix:run->fixes)if(fix.ran&&fix.id==fixes::kCrashDumpFix)app.undoRestart=true;
    app.undoRestored=app.undoRestored||!failed;
    app.undoHistoryFailed=run&&run->undoSaveFailed;
@@ -522,7 +540,7 @@ DWORD WINAPI worker(void*){
  app.saveFailed=app.saveFailed||saver.failed; // read by finishRun after this thread ends
  PostMessageW(app.window,msgDone,0,0);return 0;}
 void startOperation(){
- app.running=true;cancelRun=false;app.repairPhase=-1;app.validationFailure.clear();app.undoHistoryFailed=app.undoRestored=app.undoRestart=false;
+ app.running=true;stay_awake::set(true);cancelRun=false;app.repairPhase=-1;app.validationFailure.clear();app.undoHistoryFailed=app.undoRestored=app.undoRestart=false;app.undone.clear();
  ShowWindow(app.text,SW_HIDE);refreshPane();ShowWindow(app.card,SW_SHOWNA);showCard();
  setStatus(app.undoTotal?L"Undoing changes. Please wait.":
   std::any_of(app.plan.begin(),app.plan.end(),[](const Fix& f){return fixes::scanned(f.id);})?
@@ -530,13 +548,15 @@ void startOperation(){
  sync();syncDisplay();
  app.thread=CreateThread(nullptr,0,worker,nullptr,0,nullptr);
  if(!app.thread){
-  app.running=false;app.undoTotal=0;ShowWindow(app.card,SW_HIDE);refreshPane();
+  app.running=false;stay_awake::set(false);app.undoTotal=0;ShowWindow(app.card,SW_HIDE);refreshPane();
   setStatus(L"Fixmere Repair could not start. Try again.");sync();syncDisplay();
  }
 }
 void newRun();
-void askRun(){if(!canRun())return;const size_t n=app.plan.size();const std::wstring head=L"Apply "+std::to_wstring(n)+(n==1?L" fix?":L" fixes?");
+void askRun(){if(!canRun())return;const size_t n=app.plan.size();const std::wstring head=n==1?L"Apply "+std::wstring(app.plan.front().name)+L"?":L"Apply "+std::to_wstring(n)+L" fixes?";
+ std::wstring forGood;for(const auto&f:app.plan)if(f.id!=fixes::kSystemFileRepair&&!fixes::undoable(f))forGood+=(forGood.empty()?L"":L", ")+std::wstring(f.name);
  const std::wstring content=std::wstring(L"Nothing changes until you choose Apply. Open the details to see every change.")+
+  (forGood.empty()?std::wstring():n==1?std::wstring(std::any_of(app.plan.front().steps.begin(),app.plan.front().steps.end(),[](const auto&s){return !fixes::permanent(s);})?L" Not everything in this fix can be undone.":L" This cannot be undone."):L" Cannot be undone: "+forGood+L".")+
   (job_findings::detail::winPE()?L" In Fixmere PE, Undo works only until Windows restarts; the job log in History lists every change.":L"")+
   (std::any_of(app.plan.begin(),app.plan.end(),[](const Fix&f){return fixes::perAccount(f);})?(fixes::otherAccount().empty()?std::wstring():L" "+fixes::otherAccount()):std::wstring())+
   (std::any_of(app.plan.begin(),app.plan.end(),[](const Fix&f){return f.policy;})&&(fixes::domainUnknown()||FIX_SYS_DOMAIN())?
@@ -562,10 +582,16 @@ void recheckSettings(){if(!app.checked)return;size_t problems=0,warnings=0,incom
  app.nProblem=problems;app.nWarn=warnings;fillList();
  setBanner(problems?3:(warnings||incomplete)?2:1,problems?std::to_wstring(problems)+(problems==1?L" problem found on this PC.":L" problems found on this PC."):warnings?L"No problems found. "+std::to_wstring(warnings)+(warnings==1?L" item is":L" items are")+L" worth a look (marked below).":std::wstring(incomplete?L"Some checks could not be completed.":L"No problems found on this PC."));
  updateOverview();}
-void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.thread,5000);CloseHandle(app.thread);app.thread=nullptr;}app.running=false;
+void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.thread,5000);CloseHandle(app.thread);app.thread=nullptr;}app.running=false;stay_awake::set(false);
  if(app.undoTotal){
+  for(auto& u:app.undone){
+   const auto& fx=u.run->fixes;
+   fixes::recordUndo(*u.run,u.already,u.failed,app.undoRestart&&std::any_of(fx.begin(),fx.end(),[](const auto& f){return f.ran&&f.id==fixes::kCrashDumpFix;}));
+  }
+  app.undone.clear();
   const bool earlier=app.undoingEarlier;app.undoingEarlier=false;app.earlier.clear();app.earlierRun.reset();
-  app.undoTotal=0;ShowWindow(app.card,SW_HIDE);recheckSettings();refreshPane();recount();sync();syncDisplay();
+  app.undoTotal=0;ShowWindow(app.card,SW_HIDE);if(!undoFailures)app.holdText=false; /* "done" above is no longer true */
+  recheckSettings();refreshPane();recount();sync();syncDisplay();
   if(app.undoRestart){
    app.health.erase(fixes::kCrashDumpFix);fillList();
    setBanner(2,L"Crash dump settings changed. Restart Windows and check again.");
@@ -574,17 +600,17 @@ void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.threa
   if(app.undoHistoryFailed){
    setStatus(app.undoRestored?
     L"Changes were put back, but History could not be updated. Undo stopped. Check the job log before continuing.":
-    L"Undo stopped because History could not be updated. Check the affected settings before continuing.");
+    L"Undo stopped because History could not be updated. Check the affected settings before continuing.",true);
   }else setStatus(undoFailures==0?(app.undoRestart?L"Changes were put back. Restart Windows to finish.":L"Everything that could be undone has been put back."):
    undoFailures==1?L"One change could not be put back."+retry:
-   std::to_wstring(undoFailures)+L" changes could not be put back."+retry);
+   std::to_wstring(undoFailures)+L" changes could not be put back."+retry,true);
   if(app.checked&&!app.undoRestart)startCheck(true);
   progress_card::flashIfAway(app.window);
   return;
  }
  if(!app.validationFailure.empty()){
   app.reviewed=false;app.plan.clear();ShowWindow(app.card,SW_HIDE);refreshPane();sync();syncDisplay();
-  setStatus(app.validationFailure);return;
+  setStatus(app.validationFailure,true);return;
  }
  {std::lock_guard<std::mutex> g(lostLock);if(!app.lost.empty()){ // put outcomes whose message never arrived back in plan order
    for(auto&o:app.lost)app.outcomes.push_back(o);app.lost.clear();
@@ -609,7 +635,7 @@ void finishRun(size_t undoFailures){if(app.thread){WaitForSingleObject(app.threa
  app.plan.clear();app.reviewed=false;app.holdText=true;ShowWindow(app.card,SW_HIDE);ShowWindow(app.detail,SW_HIDE);ShowWindow(app.text,SW_SHOWNA);overviewShown=false;SetWindowTextW(app.text,t.c_str());recount();sync();syncDisplay();
  const bool undo=undoPending();
  setStatus((failed?(undo?L"A fix stopped. Undo all puts back the changes that can be reversed.":L"A fix stopped. None of its changes can be undone."):undo?(kept?L"Done. Undo all puts back what can be undone.":L"Done. Undo all puts these changes back."):L"Done.")+
-  std::wstring(undo&&app.saveFailed&&!app.undoStore.sessionOnly()?L" Undo could not be saved for later, so it works only while Fixmere Repair is open.":L""));
+  std::wstring(undo&&app.saveFailed&&!app.undoStore.sessionOnly()?L" Undo could not be saved for later, so it works only while Fixmere Repair is open.":L""),true);
  if(app.checked&&!app.closeAfterRun&&std::none_of(app.outcomes.begin(),app.outcomes.end(),[](const fixes::Outcome&o){return o.id==fixes::kCrashDumpFix;}))startCheck(true); // dump settings show "restart to finish" until the next check
  if(!app.closeAfterRun)progress_card::flashIfAway(app.window);
  if(offerMedia)offerWindowsMedia();}
@@ -621,7 +647,7 @@ void undoAll(){if(opts.preview||app.running)return;
 }
 // ---- Saved runs: History, earlier Undo and the job log ----
 // The run Apply starts: the fixes in plan order, each with what Check this PC said about it.
-void newRun(){app.jobId=job_findings::currentJob();auto r=std::make_shared<fixmere_repair_undo::Run>();r->id=job_findings::detail::newId();r->createdMs=job_findings::detail::nowMs();r->pe=job_findings::detail::winPE()||fixes::offline::state().on;r->from=opts.from;
+void newRun(){app.jobId=job_findings::currentJob();auto r=std::make_shared<fixmere_repair_undo::Run>();r->id=job_findings::detail::newId();r->createdMs=job_findings::detail::nowMs();r->startedTick=GetTickCount64();r->pe=job_findings::detail::winPE()||fixes::offline::state().on;r->from=opts.from;r->job=app.jobId;
  if(r->pe)r->hiveIdentity=fixes::repair::target.offline&&!fixes::offline::state().on&&
   app.plan.size()==1&&app.plan.front().id==fixes::kSystemFileRepair?
   fixes::offline::installationIdentity(fixes::repair::target.windows):fixes::offline::currentIdentity();
@@ -704,7 +730,8 @@ void historyPage(HWND w,HistoryDialog& d){
   const wchar_t* status=run.damaged?L"Record damaged":interrupted?L"Check job log":
    repair.empty()?L"No repair ran":incomplete?L"Incomplete":L"Completed";
   if(repair.empty())repair=L"—";
-  const wchar_t* undo=historyCanUndo(run)?L"Available":L"Unavailable";
+  const bool undone=!run.changes.empty()&&std::all_of(run.changes.begin(),run.changes.end(),[](const auto& change){return change&&change->state==fixmere_repair_undo::State::Undone;});
+  const wchar_t* undo=undone?L"Undone":historyCanUndo(run)?L"Available":L"Unavailable";
   LVITEMW item{};item.mask=LVIF_TEXT;item.iItem=int(i-d.first);item.pszText=const_cast<wchar_t*>(date.c_str());
   if(ListView_InsertItem(d.list,&item)>=0){
    ListView_SetItemText(d.list,item.iItem,1,repair.data());
@@ -765,7 +792,7 @@ INT_PTR CALLBACK historyProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
   ui::button(w,L"Newer runs",kNewerRuns);ui::button(w,L"Older runs",kOlderRuns);
   ui::button(w,L"Undo this run",kUndoEarlier);ui::button(w,L"Copy job log",kCopyLog);ui::button(w,L"Save job log...",kSaveLog);
   const auto close=ui::button(w,L"Close",IDCANCEL,true);
-  historyPage(w,d);ui::initialSize(w,790,510);historyLayout(w,d);
+  historyPage(w,d);ui::initialSize(w,790,510);historyLayout(w,d);ListView_EnsureVisible(d.list,0,FALSE); // filled while the list was tiny, so it had scrolled
   SendMessageW(w,DM_SETDEFID,IDCANCEL,0);SetFocus(close);
 #ifdef WINDOWS_FIXES_TEST
   if(driveHistory)driveHistory(w);else EndDialog(w,IDCANCEL);
@@ -850,12 +877,13 @@ void layout(){if(!app.status)return;RECT r{};GetClientRect(app.window,&r);const 
  const HWND actions[]{app.undo,app.history,displayMore};
  int actionWidths[3]{},statusX=24+mainW+16;
  for(int i=0;i<3;++i){actionWidths[i]=std::max(110,ui::fitButton(actions[i]));statusX+=actionWidths[i]+8;}
- const bool previewBelow=W-24-statusX<240||(opts.preview&&ui::d(W-24-statusX)<ui::textPx(app.status,ui::body,previewStatus));
+ app.statusWidth=std::max(40,W-24-statusX);const int besideLines=statusLines(app.statusWidth);
+ const bool previewBelow=W-24-statusX<240||besideLines>2||(opts.preview&&ui::d(W-24-statusX)<ui::textPx(app.status,ui::body,previewStatus));
+ const int belowH=previewBelow?22*std::min(3,statusLines(W-48)):0;app.statusMoved=besideLines>1;
  const int top=140,gap=16,displayH=56,clear=on3289(),opt=on3287()||clear,optionsH=!opt?0:16+(on3287()?60:0)+(clear?30:0);
- const int rowH=std::max(opt?140:previewBelow?180:200,H-top-gap-(opt?optionsH+gap:0)-(displayOpen?displayH+gap:0)-36-32-(previewBelow?26:0));
+ const int rowH=std::max(displayOpen?130:opt?140:previewBelow?180:200,H-top-gap-(opt?optionsH+gap:0)-(displayOpen?displayH+gap:0)-36-32-(previewBelow?belowH+4:0));
  const int columns=W-48-gap,listWidth=std::clamp(columns*(W<1100?70:63)/100,W<1100?500:468,820);
- const bool overviewVisible=(GetWindowLongPtrW(app.overview,GWL_STYLE)&WS_VISIBLE)!=0;
- const int lw=(overviewVisible||app.ticked.count(fixes::kCrashDumpFix))?std::min(listWidth,std::max(1,columns-(overviewVisible?246:236))):listWidth;
+ const int lw=std::min(listWidth,std::max(1,columns-246)); /* the details need room for their words in a small window too */
  const int rx=24+lw+gap,rw=columns-lw,tw=rw-24,oy=top+rowH+gap,yd=oy+(opt?optionsH+gap:0),y0=displayOpen?yd:yd-displayH-gap;
  optionsShown=opt;for(HWND c:{app.option,app.option2})ShowWindow(c,on3287()?SW_SHOWNA:SW_HIDE);ShowWindow(app.option3,clear?SW_SHOWNA:SW_HIDE);
  ui::card(app.window,24,top,lw,rowH);ui::card(app.window,rx,top,rw,rowH);if(opt)ui::card(app.window,24,oy,W-48,optionsH);if(displayOpen)ui::card(app.window,24,y0,W-48,displayH);
@@ -872,8 +900,9 @@ void layout(){if(!app.status)return;RECT r{};GetClientRect(app.window,&r);const 
  int pf=0;for(HWND p:app.presets)pf=std::max(pf,ui::fitButton(p)); // the resolution buttons are as wide as their text needs; the dropdown gives way first
  const int mw=std::max(100,std::min(W<1000?200:240,W-192-4*pf)),bw=std::max({96,ui::fitButton(app.keep),ui::fitButton(app.revertBtn)}),bx=W-24-16-2*bw-8,px=112+mw+16;ui::place(app.displayTitle,40,y0+16,70,24);ui::place(app.monitor,112,y0+12,mw,220);SendMessageW(app.monitor,CB_SETITEMHEIGHT,WPARAM(-1),ui::d(24));
  const int cx=app.revert.active()?112:px;ui::place(app.countdown,cx,y0+14,std::max(80,bx-cx-8),28);ui::place(app.keep,bx,y0+10,bw,36);ui::place(app.revertBtn,bx+bw+8,y0+10,bw,36);const int pw=std::max(84,std::min(std::max(pf,std::min(110,(W-px-64)/4)),(W-40-px-24)/4));for(int i=0;i<4;++i)ui::place(app.presets[i],px+i*(pw+8),y0+10,pw,36); // the presets never pass the card's right edge (narrow windows)
- if(previewBelow)ui::place(app.status,24,ry+40,W-48,22);
- else ui::place(app.status,statusX,ry+8,std::max(40,W-24-statusX),28);
+ if(previewBelow)ui::place(app.status,24,ry+40,W-48,belowH);
+ else if(besideLines>1)ui::place(app.status,statusX,ry-3,app.statusWidth,42);
+ else ui::place(app.status,statusX,ry+8,app.statusWidth,28);
  ui::laidOut(app.window);}
 void recommendFixes(){if(app.running||!app.checked)return;const auto ids=problemIds();if(ids.empty())return;
  if(!windowText(app.find).empty()){app.loading=true;SetWindowTextW(app.find,L"");app.loading=false;}
@@ -905,7 +934,7 @@ void drawDetail(HDC dc,RECT r){const Fix* f=selectedFix();const COLORREF back=ui
  if(*symptom(*f))block(0xE897,ui::highContrast?strongColor:ui::accent,L"Use it when",symptom(*f));
  block(0xE946,ui::highContrast?strongColor:ui::accent,L"What it does",f->summary);
  block(ui::toneGlyph(shown),s2,L"What was found",found);
- block(0xE7A7,ui::highContrast?strongColor:ui::accent,L"Undo",fixes::undoable(*f,f->id==3287?optionsChosen():~0u)?L"Undo all in this window puts it back.":L"This change cannot be undone.");
+ block(0xE7A7,ui::highContrast?strongColor:ui::accent,L"Undo",undoNow(*f)?L"Undo all in this window puts it back.":L"This change cannot be undone.");
  if(f->restartNeeded)block(0xE777,ui::highContrast?strongColor:ui::accent,L"Restart",L"Windows needs a restart afterwards.");
 }
 LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT painted=0;ui::paintSurface(w,msg,painted))return painted;
@@ -942,7 +971,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   const POINT at{static_cast<short>(LOWORD(lp)),static_cast<short>(HIWORD(lp))};
   return ui::forwardWheel(IsWindowVisible(app.overview)&&PtInRect(&pane,at)?app.overview:app.list,msg,wp,lp);
  }
- case WM_GETMINMAXINFO:{auto m=reinterpret_cast<MINMAXINFO*>(lp);RECT work{};SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);m->ptMinTrackSize={std::min<LONG>(ui::d(720),work.right-work.left),std::min<LONG>(ui::d(640),work.bottom-work.top)};return 0;}
+ case WM_GETMINMAXINFO:{auto m=reinterpret_cast<MINMAXINFO*>(lp);RECT work{};SystemParametersInfoW(SPI_GETWORKAREA,0,&work,0);m->ptMinTrackSize={std::min<LONG>(ui::d(830),work.right-work.left),std::min<LONG>(ui::d(640),work.bottom-work.top)};return 0;}
  case WM_DPICHANGED:ui::changeDpi(w,wp,lp);groupIcons();layout();refreshHistoryTheme();return 0;
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(wp,lp))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);layout();refreshHistoryTheme();return 0;
  case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:return ui::color(reinterpret_cast<HDC>(wp),reinterpret_cast<HWND>(lp));
@@ -954,7 +983,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
   if(id==idMonitor&&HIWORD(wp)==CBN_SELCHANGE){syncDisplay();return 0;}
   if(id==idFind){if(HIWORD(wp)==EN_CHANGE&&!app.loading)fillList();return 0;}
   if(HIWORD(wp)!=BN_CLICKED)return 0;
-  if(id==idDisplayMore){displayOpen=!displayOpen||app.revert.active();if(!displayOpen)app.preset=-1;syncDisplay();InvalidateRect(app.window,nullptr,TRUE);}else if(id==idOption||id==idOption2||id==idOption3)selectionChanged();else if(id==idReview&&!app.running)showReview();else if(id==idRun)askRun();else if(id==idUndo)undoAll();else if(id==idHistory)showHistory();else if(id==idRecommend)recommendFixes();
+  if(id==idDisplayMore){displayOpen=!displayOpen||app.revert.active();if(!displayOpen)app.preset=-1;syncDisplay();if(displayOpen&&!app.revert.active()&&std::none_of(std::begin(app.presets),std::end(app.presets),[](HWND b){return IsWindowEnabled(b);}))setStatus(L"This display offers none of these sizes.");InvalidateRect(app.window,nullptr,TRUE);}else if(id==idOption||id==idOption2||id==idOption3)selectionChanged();else if(id==idReview&&!app.running)showReview();else if(id==idRun)askRun();else if(id==idUndo)undoAll();else if(id==idHistory)showHistory();else if(id==idRecommend)recommendFixes();
   else if(id>=idPreset&&id<idPreset+4)applyPreset(id-idPreset);else if(id==idKeep)keepDisplay();else if(id==idRevertBtn&&!opts.preview&&app.revert.active())giveBack(L"The display went back to its previous setting.");return 0;}
  case WM_TIMER:if(wp==timerCountdown)tickCountdown(GetTickCount64());else if(wp==timerUndoExpiry)syncUndo();return 0;
  case msgFix:{std::unique_ptr<fixes::Outcome> o(reinterpret_cast<fixes::Outcome*>(lp));app.outcomes.push_back(*o);showCard();return 0;}
@@ -981,6 +1010,8 @@ LRESULT CALLBACK windowProc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pain
  case msgUndoProgress:if(app.undoTotal){app.undoDone=size_t(wp);showCard();}return 0;
  case msgRepair:if(app.running){app.repairPhase=int(wp);app.repairPermille=int(lp);showCard();}return 0;
  case msgValidated:if(app.running&&!app.closeAfterRun)setStatus(L"Applying the fixes. Please wait.");return 0;
+ case msgRefocus:ui::refocus(app.list);return 0;
+ case WM_QUERYENDSESSION:return ui::endSession(w,app.running,L"Fixmere Repair is still changing Windows. Stopping now can leave a repair half done.");
  case msgDone:finishRun(size_t(lp));if(app.closeAfterRun)DestroyWindow(w);return 0;
  case WM_CLOSE:
   if(app.undoTotal){setStatus(L"Undoing changes. Close Fixmere Repair when Undo finishes.");return 0;}
@@ -1083,11 +1114,11 @@ static void tabOrderAndLayout(){fresh();HWND w=open();
  for(HWND c=GetWindow(w,GW_CHILD);c;c=GetWindow(c,GW_HWNDNEXT))if(std::find(expect.begin(),expect.end(),c)!=expect.end())seq.push_back(c);
  CHECK(seq==expect);
  for(UINT dpi:{96u,120u}){ui::changeDpi(w,MAKELONG(dpi,dpi),0);SendMessageW(w,WM_SIZE,0,0); // text widths do not scale evenly with DPI: check each
- for(int width:{0,720,1000,1400}){ // 0 = the real minimum the window allows (its minimum includes the frame, so the client is narrower than 720 DIP)
+ for(int width:{0,830,1000,1400}){ // 0 = the real minimum the window allows (its minimum includes the frame, so the client is narrower than 830 DIP)
   if(width){RECT r{0,0,ui::d(width),ui::d(640)};AdjustWindowRect(&r,(DWORD)GetWindowLongPtrW(w,GWL_STYLE),FALSE);SetWindowPos(w,nullptr,0,0,r.right-r.left,r.bottom-r.top,SWP_NOZORDER|SWP_NOMOVE|SWP_NOACTIVATE);}
   else{MINMAXINFO mm{};SendMessageW(w,WM_GETMINMAXINFO,0,reinterpret_cast<LPARAM>(&mm));SetWindowPos(w,nullptr,0,0,mm.ptMinTrackSize.x,ui::d(640)+80,SWP_NOZORDER|SWP_NOMOVE|SWP_NOACTIVATE);}
   pump();
-  RECT c{};GetClientRect(w,&c);if(width)CHECK(c.right==ui::d(width));else CHECK(c.right<ui::d(720)&&c.right>ui::d(640));int bad=0,n=0;
+  RECT c{};GetClientRect(w,&c);if(width)CHECK(c.right==ui::d(width));else CHECK(c.right<ui::d(830)&&c.right>ui::d(750));int bad=0,n=0;
   for(HWND k=GetWindow(w,GW_CHILD);k;k=GetWindow(k,GW_HWNDNEXT)){RECT b{};GetWindowRect(k,&b);MapWindowPoints(nullptr,w,reinterpret_cast<POINT*>(&b),2);++n;if(b.left<0||b.top<0||b.right>c.right||b.bottom>c.bottom||b.right<=b.left||b.bottom<=b.top)++bad;}
   if(bad)std::printf("%d of %d controls outside the client at %d DIP, %u dpi\n",bad,n,width,dpi);CHECK(bad==0);
   {RECT f{},l{},nt{};GetWindowRect(app.find,&f);GetWindowRect(app.list,&l);GetWindowRect(app.note,&nt);CHECK((GetWindowLongPtrW(app.find,GWL_STYLE)&WS_VISIBLE)&&(GetWindowLongPtrW(app.note,GWL_STYLE)&WS_VISIBLE)&&f.right-f.left>=ui::d(120)&&f.bottom<=l.top&&l.bottom<=nt.top);} // the Find box and the hidden-rows note sit around the list without overlapping it
@@ -1101,7 +1132,7 @@ static void tabOrderAndLayout(){fresh();HWND w=open();
   {HDC dc=GetDC(w);const HWND bs[]={app.review,app.run,app.undo};RECT rr[3]{};for(int i=0;i<3;++i){wchar_t t[64]{};GetWindowTextW(bs[i],t,64);HGDIOBJ old=SelectObject(dc,(HFONT)SendMessageW(bs[i],WM_GETFONT,0,0));SIZE s{};GetTextExtentPoint32W(dc,t,int(wcslen(t)),&s);SelectObject(dc,old);
     GetWindowRect(bs[i],&rr[i]);if(s.cx+ui::d(24)>rr[i].right-rr[i].left){std::printf("button \"%ls\" is %ld px in %ld at %d DIP, %u dpi\n",t,s.cx,rr[i].right-rr[i].left,width,dpi);CHECK(false);}}ReleaseDC(w,dc);
    RECT x{};CHECK(!IntersectRect(&x,&rr[0],&rr[2])&&!IntersectRect(&x,&rr[1],&rr[2])&&((GetWindowLongPtrW(app.review,GWL_STYLE)&WS_VISIBLE)!=0)!=((GetWindowLongPtrW(app.run,GWL_STYLE)&WS_VISIBLE)!=0));} // every right-panel button fits its text and none overlap
-  if(width<=720){ // text must fit at the narrowest size: the subtitle and every list cell
+  if(width<=830){ // text must fit at the narrowest size: the subtitle and every list cell
    wchar_t t[512]{};GetWindowTextW(app.sub,t,512);HDC dc=GetDC(app.sub);HGDIOBJ old=SelectObject(dc,(HFONT)SendMessageW(app.sub,WM_GETFONT,0,0));SIZE sz{};GetTextExtentPoint32W(dc,t,int(wcslen(t)),&sz);SelectObject(dc,old);ReleaseDC(app.sub,dc);
    RECT sr{};GetClientRect(app.sub,&sr);if(sz.cx>sr.right)std::printf("subtitle is %ld px wide in %ld\n",sz.cx,sr.right);CHECK(sz.cx<=sr.right);
    int stateW=ui::d(16);if(HIMAGELIST il=ListView_GetImageList(app.list,LVSIL_STATE)){int cx=0,cy=0;if(ImageList_GetIconSize(il,&cx,&cy)&&cx>0)stateW=cx;} // column 0 also holds the checkbox
@@ -1112,7 +1143,7 @@ static void tabOrderAndLayout(){fresh();HWND w=open();
 static void gates(){fresh();HWND w=open();
  CHECK(!IsWindowEnabled(app.run)&&IsWindowEnabled(app.review));
  ListView_SetCheckState(app.list,rowOf(3393),TRUE);CHECK(!IsWindowEnabled(app.run));
- reviewNow();CHECK(IsWindowEnabled(app.run)&&has(textOf(app.text),L"Restore network services")&&has(textOf(app.text),L"Can be undone: yes")&&textOf(app.text).rfind(L"Applies to Windows account: ",0)==0);
+ reviewNow();CHECK(IsWindowEnabled(app.run)&&has(textOf(app.text),L"Restore network services")&&has(textOf(app.text),L"Can be undone: yes")&&textOf(app.text).rfind(L"Applies to this PC",0)==0);
  ListView_SetCheckState(app.list,rowOf(3289),TRUE);CHECK(!IsWindowEnabled(app.run));
  reviewNow();CHECK(IsWindowEnabled(app.run));
  answer=IDCANCEL;fixes::fake::calls()=0;click(idRun);CHECK(questions==1&&lastInstruction==L"Apply 2 fixes?"&&has(lastExpanded,L"File Association Fix")&&has(lastExpanded,L"Restore network services"));
@@ -1207,7 +1238,7 @@ static void ownAssociationOption(){fresh();const std::wstring choice=L"HKCU\\Sof
  fixes::fake::keys()[choice][L"ProgId"]=fixes::szVal(L"AutoCADScriptFile");w=open();ListView_SetCheckState(app.list,rowOf(3289),TRUE);CHECK(shown()&&IsWindowEnabled(app.option3)&&has(textOf(app.option3),L".scr"));
  reviewNow();CHECK(!has(textOf(app.text),L"UserChoice"));answer=201;click(idRun);until([]{return !app.running;}); // left alone until asked, and the result says so
  CHECK(fixes::fake::keys().count(choice)==1&&has(textOf(app.text),L"own setting for .scr files was not changed"));
- SendMessageW(app.option3,BM_SETCHECK,BST_CHECKED,0);click(idOption3);CHECK(cell()==L"No undo"&&!IsWindowEnabled(app.run));
+ SendMessageW(app.option3,BM_SETCHECK,BST_CHECKED,0);click(idOption3);CHECK(cell()==L"No undo"&&!undoNow(*app.rows[size_t(rowOf(3289))])&&!IsWindowEnabled(app.run));
  app.checked=true;reviewNow();CHECK(has(textOf(app.text),L"UserChoice (cannot be undone)"));click(idRun);until([]{return !app.running&&!app.checking;});
  CHECK(fixes::fake::keys().count(choice)==0&&!has(textOf(app.text),L"was not changed")&&has(textOf(app.text),L"File Association Fix: done"));
  CHECK(has(textOf(app.status),L"what can be undone")&&app.health[3289].health!=fixes::Health::Warning&&!shown()&&!overviewShown&&cell()==L"Undo"); // checked again by itself: the warning is gone, the result text stays
@@ -1257,6 +1288,12 @@ static void copyDataPreselectsFix(){
  SetWindowPos(w,nullptr,0,0,ui::d(720),ui::d(640),SWP_NOMOVE|SWP_NOZORDER);
  RECT pane{},statusRect{};GetClientRect(app.detail,&pane);GetClientRect(app.status,&statusRect);
  CHECK(pane.right>=ui::d(210)&&statusRect.right>=ui::d(300));
+ // A message that does not fit beside the buttons is shown whole, at every width; a short one goes back to its place.
+ for(int wide:{720,860,930,1000,1100,1400})for(const wchar_t*message:{L"Done.",L"A fix stopped. None of its changes can be undone.",L"A fix stopped. Undo all puts back the changes that can be reversed.",L"Part of this run's record could not be read, so it cannot be undone here. Its job log lists what it changed."}){
+  SetWindowPos(w,nullptr,0,0,ui::d(wide),ui::d(640),SWP_NOMOVE|SWP_NOZORDER);setStatus(message);
+  RECT box{},need{},bar{};GetClientRect(app.status,&box);need.right=box.right;HDC dc=GetDC(app.status);auto old=SelectObject(dc,ui::body);DrawTextW(dc,message,-1,&need,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);SelectObject(dc,old);ReleaseDC(app.status,dc);
+  GetClientRect(w,&bar);MapWindowPoints(app.status,w,reinterpret_cast<POINT*>(&box),2);CHECK(need.right<=box.right-box.left&&need.bottom<=box.bottom-box.top&&box.bottom<=bar.bottom);}
+ SetWindowPos(w,nullptr,0,0,ui::d(720),ui::d(640),SWP_NOMOVE|SWP_NOZORDER);setStatus(L"");
  CHECK(ListView_GetColumnWidth(app.list,0)>=ListView_GetStringWidth(app.list,L"Crash Dump Setup")+ui::d(28));
  ListView_SetCheckState(app.list,rowOf(9040),TRUE);reviewNow();
  CHECK(app.plan.size()==1&&app.plan.front().id==9046&&has(app.reviewText,L"Review it separately")&&has(app.reviewText,L"Small memory dump"));
@@ -1505,6 +1542,18 @@ static void findingsStayWithStartingJob(){fresh();job_findings::Store store;stor
    }else CHECK(f.related.empty());
   }
   CHECK(linked==1);
+  static std::vector<std::wstring> logged;logged.clear();
+  fixes::logLine=[](std::initializer_list<std::wstring> f){logged.push_back(bench_log::line(f));};
+  answer=kUndoAll;click(idUndo);CHECK(until([]{return !app.running;}));
+  const auto after=store.load(jobA).findings;CHECK(after.size()==3&&store.load(jobB).findings.empty()); // both "done" lines stay
+  size_t undoneLines=0;for(auto& f:after)if(f.outcome==L"undone"){++undoneLines;CHECK(f.severity==L"info"&&has(f.summary,L"Undo: ")&&has(f.summary,L"Restore network services")&&has(f.summary,L"File Association Fix")&&has(f.summary,L" put back."));}
+  CHECK(undoneLines==1&&logged.size()==1&&has(logged[0],L"Undo")&&has(logged[0],L"Restore network services")&&has(logged[0],L"put back"));
+  // Applied again, and now something refuses the Undo: that is reported too.
+  ResetEvent(testGate);CHECK(job_findings::setCurrentJob(jobA));fixes::fake::services()[L"Dhcp"]=3;reviewNow();answer=kApply;click(idRun);SetEvent(testGate);CHECK(until([]{return !app.running;}));
+  CHECK(job_findings::setCurrentJob(jobB));fixes::fake::failAt()=fixes::fake::calls()+1;
+  answer=kUndoAll;click(idUndo);CHECK(until([]{return !app.running;}));
+  size_t failures=0;for(auto& f:store.load(jobA).findings)if(f.outcome==L"undo failed"){++failures;CHECK(f.severity==L"problem"&&has(f.summary,L"Undo: could not put back: "));}
+  CHECK(failures==1&&has(logged.back(),L"failed: ")&&store.load(jobB).findings.empty());
   closeNow(w);CloseHandle(testGate);testGate=nullptr;
  }else closeNow(w);
  const auto settings=fixmere_local::settingsFile();
@@ -1609,6 +1658,42 @@ static void validationRunsOffUiThread(){
  SetEvent(release);CHECK(until([]{return !app.running;}));
  CloseHandle(release);CloseHandle(entry);closeNow(w);
 }
+// Undo while Check this PC still reads: the check must not come back with the state from before the Undo.
+static void undoDuringCheck(){
+ fresh();namespace fk=fixes::fake;HWND w=open();
+ fk::services()[L"Dhcp"]=3;ListView_SetCheckState(app.list,rowOf(3393),TRUE);reviewNow();answer=kApply;click(idRun);CHECK(until([]{return !app.running;})&&fk::services()[L"Dhcp"]==2);
+ auto release=CreateEventW(nullptr,TRUE,FALSE,nullptr),entered=CreateEventW(nullptr,TRUE,FALSE,nullptr);std::atomic<bool> first{true};
+ fk::outputs().push_back({L"/enum {current}",{{},0,[&]{if(first.exchange(false)){SetEvent(entered);WaitForSingleObject(release,2000);}}}});
+ startCheck();CHECK(WaitForSingleObject(entered,2000)==WAIT_OBJECT_0);
+ answer=kUndoAll;click(idUndo);Sleep(80);
+ CHECK(app.running&&fk::services()[L"Dhcp"]==2); // nothing is put back while the check reads
+ CHECK(SendMessageW(w,WM_QUERYENDSESSION,0,0)==FALSE);
+ SetEvent(release);CHECK(until([]{return !app.running&&!app.checking&&counters==0;})&&fk::services()[L"Dhcp"]==3);
+ CHECK(SendMessageW(w,WM_QUERYENDSESSION,0,0)==TRUE);
+ CHECK(app.health[3393].health==fixes::checkFix(*fixes::findFix(3393)).health);
+ CloseHandle(entered);CloseHandle(release);closeNow(w);
+}
+// A run reports its end to screen readers, and the keyboard is not left on the list while that is disabled.
+static std::vector<HWND> spoken;
+static void CALLBACK onLive(HWINEVENTHOOK,DWORD,HWND w,LONG,LONG,DWORD,DWORD){spoken.push_back(w);}
+static void screenReaderAndKeyboard(){
+ fresh();namespace fk=fixes::fake;HWND w=open();spoken.clear();
+ const auto hook=SetWinEventHook(0x8019,0x8019,nullptr,onLive,GetCurrentProcessId(),0,WINEVENT_OUTOFCONTEXT);CHECK(hook!=nullptr);
+ fk::services()[L"Dhcp"]=3;ListView_SetCheckState(app.list,rowOf(3393),TRUE);reviewNow();
+ answer=kApply;click(idRun);CHECK(until([]{return !app.running;}));pump();
+ CHECK(std::count(spoken.begin(),spoken.end(),app.status)==1&&!spoken.empty());
+ startCheck();CHECK(until([]{return !app.checking;})&&until([]{return std::count(spoken.begin(),spoken.end(),app.banner)==1;}));
+ const auto choice=[](int i){return INT_PTR(GetPropW(app.presets[i],L"FixmereChoice"));};
+ selectPreset(1);CHECK(choice(1)==2&&choice(0)==1&&choice(2)==1);
+ UnhookWinEvent(hook);
+ ShowWindow(w,SW_SHOWNOACTIVATE);SetActiveWindow(w);{ // active in this thread is enough, the foreground is not needed
+  auto gate=CreateEventW(nullptr,TRUE,FALSE,nullptr);testGate=gate;fk::services()[L"Dhcp"]=3;reviewNow();
+  fk::displayModes().clear();syncDisplay(); /* the preset buttons are off already, so none of them passes the focus on */SetFocus(app.list);CHECK(GetFocus()==app.list);
+  answer=kApply;click(idRun);pump();CHECK(app.running&&GetFocus()&&GetFocus()!=app.list&&IsWindowEnabled(GetFocus()));
+  SetEvent(gate);CHECK(until([]{return !app.running;}));testGate=nullptr;CloseHandle(gate);
+ }
+ closeNow(w);
+}
 static void closesAfterRegistryReader(){
  fresh();namespace fk=fixes::fake;
  CHECK(fixes::offline::open(L"D:\\Windows")==0);
@@ -1627,7 +1712,7 @@ static void closesAfterRegistryReader(){
 }
 
 int main(){ui::awareness();INITCOMMONCONTROLSEX icc{sizeof(icc),ICC_LISTVIEW_CLASSES|ICC_PROGRESS_CLASS|ICC_STANDARD_CLASSES};InitCommonControlsEx(&icc);CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
- cleanupRefusesRedirectedParent();overviewExposesWholeExplanation();historyReachesOlderRuns();validationRunsOffUiThread();closesAfterRegistryReader();
- tabOrderAndLayout();checkThisPc();historyUndoesEarlierRun();historySkipsUnavailableControlSet();historyRespectsUndoLimit();historyLeavesOwnRunToUndoAll();findingsStayWithStartingJob();systemFileRepairOffersMedia();scannedFixReviewThenApply();ghostDevicesOnlyTicked();gates();runUndoAndBackup();undoProgressAndFailure();preselect();optionalClearing();closeDuringRun();closeDuringCountdown();closeWithUndoPending();ownAssociationOption();optionBoxesAndUndoColumn();lostOutcomeStillReported();reviewListBuiltOffUiThread();copyDataPreselectsFix();copyDataValidatesPayload();applyAfterPlanClearedDoesNothing();stopAndCloseWarnsWhenUndoPending();groupColumnAndFind();filterScanOffUiThread();titleWrap();preview();
+ cleanupRefusesRedirectedParent();overviewExposesWholeExplanation();historyReachesOlderRuns();validationRunsOffUiThread();closesAfterRegistryReader();undoDuringCheck();
+ tabOrderAndLayout();checkThisPc();historyUndoesEarlierRun();historySkipsUnavailableControlSet();historyRespectsUndoLimit();historyLeavesOwnRunToUndoAll();findingsStayWithStartingJob();systemFileRepairOffersMedia();scannedFixReviewThenApply();ghostDevicesOnlyTicked();gates();runUndoAndBackup();undoProgressAndFailure();preselect();optionalClearing();closeDuringRun();closeDuringCountdown();closeWithUndoPending();ownAssociationOption();optionBoxesAndUndoColumn();lostOutcomeStillReported();reviewListBuiltOffUiThread();copyDataPreselectsFix();copyDataValidatesPayload();applyAfterPlanClearedDoesNothing();stopAndCloseWarnsWhenUndoPending();groupColumnAndFind();filterScanOffUiThread();titleWrap();preview();screenReaderAndKeyboard();
  ui::cleanup();std::printf(failures?"FAIL: %d windows_fixes ui checks failed\n":"PASS: windows_fixes ui lifecycle (hidden window, fake core)\n",failures);return failures?1:0;}
 #endif

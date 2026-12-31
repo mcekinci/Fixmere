@@ -25,7 +25,7 @@ cl /nologo /std:c++17 /utf-8 /EHsc /MT /W4 /WX /Fo"%OUT%\fixmere_latency_ui-test
 if errorlevel 1 exit /b 1
 "%OUT%\fixmere_latency_ui-tests.exe"
 if not "%errorlevel%"=="0" exit /b 1
-cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\fixmere_latency.obj" src\fixmere_latency.cpp "%OUT%\fixmere_latency.res" /link /DELAYLOAD:wlanapi.dll delayimp.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereLatency.exe"
+cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /Fo"%OUT%\fixmere_latency.obj" src\fixmere_latency.cpp "%OUT%\fixmere_latency.res" /link /dependentloadflag:0x800 /DELAYLOAD:wlanapi.dll delayimp.lib /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='requireAdministrator' uiAccess='false'" /out:"%OUT%\FixmereLatency.exe"
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++17 /utf-8 /O1 /MT /EHsc /W4 /WX /DFIXMERE_LATENCY_FORCE_PREVIEW /Fo"%OUT%\fixmere_latency-preview.obj" src\fixmere_latency.cpp "%OUT%\fixmere_latency.res" /link /subsystem:windows /dynamicbase /nxcompat /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%OUT%\FixmereLatency-preview.exe"
 if errorlevel 1 exit /b 1

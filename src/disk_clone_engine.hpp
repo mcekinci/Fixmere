@@ -23,7 +23,7 @@ inline bool readable(Endpoint&d,uint64_t off,unsigned char*scratch,size_t n){try
 // Result sentences for chunks that were not written: bytes the destination already held, and free space (with the SSD trim hint).
 inline std::wstring skippedNote(const Outcome&o){std::wstring m;
  if(o.unchanged)m+=L" "+std::to_wstring(o.unchanged/1000000)+L" MB already matched and was not rewritten; it was still read back and checked.";
- if(o.freeSkipped)m+=L" Unused copy ranges were not written ("+std::to_wstring(o.freeSkipped/1000000)+L" MB). For an SSD, Windows can trim free file-system space at its next drive optimisation. To request a trim now, run defrag X: /L in Windows (X is the destination's drive letter).";
+ if(o.freeSkipped)m+=L" Free space was not written ("+std::to_wstring(o.freeSkipped/1000000)+L" MB). For an SSD, Windows can trim free file-system space at its next drive optimisation. To request a trim now, run defrag X: /L in Windows (X is the destination's drive letter).";
  return m;}
 inline uint32_t u32(const unsigned char*p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 inline uint64_t u64(const unsigned char*p){return u32(p)|(uint64_t(u32(p+4))<<32);}
@@ -301,7 +301,11 @@ template<class Hash,class Progress> Outcome clone(Endpoint&s,Endpoint&d,const St
   // the hash of exactly what was written (relocated metadata included). A live source is read again as well.
   if(!live)for(uint64_t off=0;off<total;){auto n=static_cast<size_t>(std::min<uint64_t>(chunk,total-off));periodic(n);if(isFree(off)){off+=n;progress(off,work,2);continue;}need(d.read(off,target.data(),n)==n,"Destination read-back failed or was short.");readBack.add(target.data(),static_cast<unsigned long>(n));off+=n;progress(off,work,2);}
   if(!live)need(readBack.finish()==written.finish(),"Destination read-back differs from what was written.");
-  if(live)for(uint64_t off=0;off<total;){auto n=static_cast<size_t>(std::min<uint64_t>(chunk,total-off));periodic(n);if(unusedIn(off,n)&&!s.hashFree)std::fill_n(buffer.begin(),n,static_cast<unsigned char>(0));else{need(s.read(off,buffer.data(),n)==n,"Source verification read failed.");feed(again,off,buffer.data(),n);}if(isFree(off)){off+=n;progress(off,work,2);continue;}overlay(buffer.data(),off,n,patches);need(d.read(off,target.data(),n)==n,"Destination read-back failed or was short.");need(memcmp(buffer.data(),target.data(),n)==0,"Destination full read-back differs from the reviewed source/metadata plan.");off+=n;progress(off,work,2);}
+  if(live)for(uint64_t off=0;off<total;){auto n=static_cast<size_t>(std::min<uint64_t>(chunk,total-off));periodic(n);
+   std::future<size_t> reading; // the destination is read beside the source; joined before the buffers are used again
+   if(!isFree(off))reading=std::async(std::launch::async,[&,off,n]{return d.read(off,target.data(),n);});
+   if(unusedIn(off,n)&&!s.hashFree)std::fill_n(buffer.begin(),n,static_cast<unsigned char>(0));else{need(s.read(off,buffer.data(),n)==n,"Source verification read failed.");feed(again,off,buffer.data(),n);}
+   if(isFree(off)){off+=n;progress(off,work,2);continue;}overlay(buffer.data(),off,n,patches);need(reading.get()==n,"Destination read-back failed or was short.");need(memcmp(buffer.data(),target.data(),n)==0,"Destination full read-back differs from the reviewed source/metadata plan.");off+=n;progress(off,work,2);}
   erased=0;for(auto&r:wipe)for(uint64_t off=r.first;off<r.second;){auto n=static_cast<size_t>(std::min<uint64_t>(chunk,r.second-off));periodic(n);std::fill(buffer.begin(),buffer.begin()+n,static_cast<unsigned char>(0));overlay(buffer.data(),off,n,patches);need(d.read(off,target.data(),n)==n&&memcmp(buffer.data(),target.data(),n)==0,"The erased area did not read back as zeros.");off+=n;erased+=n;progress(total+erased,work,2);}
   for(auto&patch:patches){recheck();auto read=readExact(d,patch.offset,patch.data.size());need(read==patch.data,"Relocated GPT metadata read-back differs.");}
   auto digest=original.finish();if(live)need(digest==again.finish(),"Source changed during cloning (SHA-256 mismatch).");recheck();

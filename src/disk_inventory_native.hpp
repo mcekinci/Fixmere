@@ -17,7 +17,7 @@ template<class Open> inline HANDLE openInventoryReadOnly(const std::wstring&path
 // Review pins identity; destination volumes become exclusive only after all locks succeed at Start.
 template<class Open> inline HANDLE openTargetForReview(const std::wstring& path,Open open){return open(path.c_str(),GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,FILE_FLAG_WRITE_THROUGH,nullptr);}
 inline void requireOpen(const Handle& h,const char* role){if(!h.valid()){const DWORD error=GetLastError();const auto message=std::string("Cannot open ")+role+" (Windows error "+std::to_string(error)+"). Close programs using it; administrative access may be required.";throw image::Failure(message.c_str(),error);}}
-inline std::wstring wide(const std::string&s){return std::wstring(s.begin(),s.end());}
+inline std::wstring wide(const std::string&s){return live::widen(s);}
 inline std::wstring capacityLabel(uint64_t bytes){std::wostringstream out;if(bytes>=999950000000ull)out<<std::fixed<<std::setprecision(1)<<double(bytes)/1e12<<L" TB";else out<<std::fixed<<std::setprecision(1)<<double(bytes)/1e9<<L" GB";return out.str();}
 inline bool ctl(HANDLE h,DWORD code,void*in,DWORD inSize,void*out,DWORD size,DWORD&got){return DeviceIoControl(h,code,in,inSize,out,size,&got,nullptr)!=FALSE;}
 inline bool windowsDisk(DWORD number){
@@ -38,6 +38,14 @@ inline bool noMediaError(DWORD error){return error==ERROR_NOT_READY||error==ERRO
 inline bool wholeDisk(const STORAGE_DEVICE_NUMBER& n){return n.DeviceType==FILE_DEVICE_DISK&&n.DeviceNumber!=MAXDWORD&&(n.PartitionNumber==0||n.PartitionNumber==MAXDWORD);}
 inline bool claimDisk(const STORAGE_DEVICE_NUMBER& n,std::set<DWORD>& seen){return wholeDisk(n)&&seen.insert(n.DeviceNumber).second;}
 inline std::wstring diskPath(DWORD number){return L"\\\\.\\PhysicalDrive"+std::to_wstring(number);}
+// Many USB sticks and card readers do not say how their sectors are aligned. The geometry then gives the sector size.
+template<class Ask> inline bool sectorSizes(HANDLE h,Ask ask,uint32_t& logical,uint32_t& real){
+ DWORD got=0;STORAGE_PROPERTY_QUERY query{};query.PropertyId=StorageAccessAlignmentProperty;query.QueryType=PropertyStandardQuery;STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR alignment{};
+ if(ask(h,IOCTL_STORAGE_QUERY_PROPERTY,&query,DWORD(sizeof(query)),&alignment,DWORD(sizeof(alignment)),got)&&got>=sizeof(alignment)&&alignment.BytesPerLogicalSector){logical=alignment.BytesPerLogicalSector;real=alignment.BytesPerPhysicalSector;return true;}
+ std::vector<BYTE> bytes(65536);got=0;
+ if(!ask(h,IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,nullptr,DWORD(0),bytes.data(),DWORD(bytes.size()),got)||got<FIELD_OFFSET(DISK_GEOMETRY_EX,Data))return false;
+ logical=real=reinterpret_cast<DISK_GEOMETRY_EX*>(bytes.data())->Geometry.BytesPerSector;return logical!=0;
+}
 inline Disk inspect(HANDLE h,const std::wstring&path,bool layoutInfo=true,bool metadataOnly=false){
  Disk d;d.path=path;d.rawReadable=!metadataOnly;DWORD got=0;STORAGE_DEVICE_NUMBER number{};
  diskclone::need(ctl(h,IOCTL_STORAGE_GET_DEVICE_NUMBER,nullptr,0,&number,sizeof(number),got)&&got>=sizeof(number)&&number.DeviceType==FILE_DEVICE_DISK,"Cannot identify the physical disk number.");diskclone::need(wholeDisk(number),"The selected endpoint is not a whole physical disk.");DWORD expectedNumber=0;if(image::physicalPath(path,&expectedNumber))diskclone::need(expectedNumber==number.DeviceNumber,"Physical disk path and reported device number disagree. Refresh the disk list.");d.state.number=number.DeviceNumber;
@@ -46,9 +54,8 @@ inline Disk inspect(HANDLE h,const std::wstring&path,bool layoutInfo=true,bool m
  try{d.state.running=windowsDisk(number.DeviceNumber);}catch(const std::exception&e){if(!metadataOnly)throw;d.osKnown=false;d.state.running=true;d.issue=L"Windows system disk identification unavailable: "+wide(e.what())+L" Imaging remains blocked.";}
  if(metadataOnly){std::vector<BYTE> geometry(65536);diskclone::need(ctl(h,IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,nullptr,0,geometry.data(),DWORD(geometry.size()),got)&&got>=FIELD_OFFSET(DISK_GEOMETRY_EX,Data),"Cannot inspect geometry/capacity metadata.");auto g=reinterpret_cast<DISK_GEOMETRY_EX*>(geometry.data());diskclone::need(g->DiskSize.QuadPart>0,"Invalid disk capacity metadata.");d.state.bytes=g->DiskSize.QuadPart;}
  else {GET_LENGTH_INFORMATION length{};diskclone::need(ctl(h,IOCTL_DISK_GET_LENGTH_INFO,nullptr,0,&length,sizeof(length),got)&&got>=sizeof(length)&&length.Length.QuadPart>0,"Cannot inspect disk capacity.");d.state.bytes=length.Length.QuadPart;}
- STORAGE_PROPERTY_QUERY query{};query.PropertyId=StorageAccessAlignmentProperty;query.QueryType=PropertyStandardQuery;STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR alignment{};
- diskclone::need(ctl(h,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),&alignment,sizeof(alignment),got)&&got>=sizeof(alignment),"Disk sector alignment is unavailable.");d.state.logical=alignment.BytesPerLogicalSector;d.state.physical=alignment.BytesPerPhysicalSector;
- query.PropertyId=StorageDeviceProperty;std::vector<BYTE> descriptor(65536);diskclone::need(ctl(h,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),descriptor.data(),DWORD(descriptor.size()),got)&&got>=sizeof(STORAGE_DEVICE_DESCRIPTOR),"Hardware descriptor is unavailable.");
+ uint32_t logical=0,real=0;diskclone::need(sectorSizes(h,ctl,logical,real),"Disk sector size is unavailable.");d.state.logical=logical;d.state.physical=real;
+ STORAGE_PROPERTY_QUERY query{};query.QueryType=PropertyStandardQuery;query.PropertyId=StorageDeviceProperty;std::vector<BYTE> descriptor(65536);diskclone::need(ctl(h,IOCTL_STORAGE_QUERY_PROPERTY,&query,sizeof(query),descriptor.data(),DWORD(descriptor.size()),got)&&got>=sizeof(STORAGE_DEVICE_DESCRIPTOR),"Hardware descriptor is unavailable.");
  auto desc=reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(descriptor.data());auto field=[&](DWORD off){std::string s;if(off&&off<got){for(DWORD i=off;i<got&&descriptor[i];++i){if(descriptor[i]<32||descriptor[i]>=127)continue;s+=char(descriptor[i]);}}while(!s.empty()&&s.back()==' ')s.pop_back();return s;};
  auto model=field(desc->VendorIdOffset)+" "+field(desc->ProductIdOffset),serial=field(desc->SerialNumberOffset);
  std::string shownModel,shownSerial=serial; // display only: the identity below keeps the raw strings
@@ -105,6 +112,7 @@ inline std::vector<Disk> inventory(){
  for(auto&d:list)if(ext->NumberOfDiskExtents==1&&ext->Extents[0].DiskNumber==d.state.number)for(auto&part:d.parts)if(part.start==uint64_t(ext->Extents[0].StartingOffset.QuadPart)){if(named){part.label=label;part.fs=fsName;}if(space)part.used=total.QuadPart-free.QuadPart;for(auto p=paths;*p;p+=wcslen(p)+1)if(wcslen(p)==3&&p[1]==L':'){part.letter=std::wstring(p,2);break;}}
  for(auto&d:list)for(DWORD i=0;i<ext->NumberOfDiskExtents;++i)if(ext->Extents[i].DiskNumber==d.state.number){for(auto p=paths;*p;p+=wcslen(p)+1){if(!d.mounts.empty())d.mounts+=L", ";d.mounts+=p;}break;}}while(FindNextVolumeW(search,volume,32768));FindVolumeClose(search);}
  for(auto&d:list)d.health=drive_health::read(d.path,d.bus); // read-only; needs administrator
+ std::stable_sort(list.begin(),list.end(),[](const Disk&a,const Disk&b){return a.state.number<b.state.number;}); // Windows names them in no useful order; unknown numbers come last
  return list;
 }
 struct Reviewed;
@@ -147,7 +155,7 @@ inline const Part* lastPartition(const std::vector<Part>& parts){
 }
 inline std::wstring unsupportedGrowFilesystem(const std::wstring& filesystem){
  if(filesystem.empty()||filesystem==L"NTFS")return {};
- return L"The last partition is "+filesystem+L". Grow extends NTFS only.";
+ return L"The last partition is "+filesystem+L". Grow extends NTFS only. It keeps its size.";
 }
 inline std::wstring imageFilesystem(const ImageRead& read,uint64_t start){
  unsigned char boot[512]{};
@@ -188,7 +196,7 @@ inline std::vector<Part> layoutParts(const ImageRead&read,uint32_t logical,uint6
  else for(unsigned i=0;i<4;++i){auto e=m.data()+446+16*i;if(!e[4])continue;PARTITION_INFORMATION_EX p{};p.PartitionStyle=PARTITION_STYLE_MBR;p.Mbr.PartitionType=e[4];uint64_t first=diskclone::u32(e+8),count=diskclone::u32(e+12);if(!count||(first+count)*logical>bytes)continue;Part part{first*logical,count*logical,partKind(p)};part.number=i+1;part.active=e[0]==0x80;part.imageIdentity.assign(reinterpret_cast<const char*>(e),16);part.imageIdentity.append(reinterpret_cast<const char*>(m.data()+440),4);parts.push_back(std::move(part));}
  return parts;}
 // Clone and restore reports: partitions that do not start on a 1 MiB boundary slow SSDs down (Windows aligns to 1 MiB).
-inline std::wstring alignmentNote(const std::vector<Part>&parts){if(parts.empty())return L"";std::wstring off;for(size_t i=0;i<parts.size();++i)if(parts[i].start%(1ull<<20))off+=(off.empty()?L"":L", ")+std::to_wstring(i+1);
+inline std::wstring alignmentNote(const std::vector<Part>&parts){if(parts.empty())return L"";std::wstring off;for(size_t i=0;i<parts.size();++i)if(parts[i].start%(1ull<<20)&&parts[i].kind!=L"MSR")off+=(off.empty()?L"":L", ")+std::to_wstring(i+1);
  return off.empty()?L" Alignment: all "+std::to_wstring(parts.size())+L" partitions start on 1 MB boundaries.":L" Alignment: partition "+off+L" does not start on a 1 MB boundary; on an SSD that can slow it down.";}
 // Restore some partitions in place: each chosen image partition must sit at exactly the same start and size on the
 // destination, whose partition table is then left as it is. Returns the byte ranges to copy, in disk order.

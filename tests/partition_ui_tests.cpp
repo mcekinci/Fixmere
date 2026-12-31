@@ -27,7 +27,7 @@ static void pump(){MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){Transla
 static void settle(Page& p){for(int i=0;i<500&&p.reading();++i){pump();Sleep(5);}pump();assert(!p.reading());}
 static HWND find(Page& p,int id){const HWND w=GetDlgItem(p.view(),id);return w?w:GetDlgItem(p.window(),id);}
 static bool seen(Page& p,int id){const HWND w=find(p,id);return w&&(GetWindowLongPtrW(w,GWL_STYLE)&WS_VISIBLE);}
-static void press(Page& p,int id){const HWND w=find(p,id);assert(w&&seen(p,id));SendMessageW(GetParent(w),WM_COMMAND,MAKEWPARAM(id,BN_CLICKED),LPARAM(w));pump();}
+static void press(Page& p,int id){const HWND w=find(p,id);assert(w&&seen(p,id));SendMessageW(GetParent(w),WM_COMMAND,MAKEWPARAM(id,BN_CLICKED),LPARAM(w));pump();if(id==Apply&&!p.working())settle(p);}
 static void type(Page& p,int id,const wchar_t* s){SetWindowTextW(find(p,id),s);pump();}
 static std::wstring read(Page& p,int id){wchar_t s[512]{};GetWindowTextW(find(p,id),s,512);return s;}
 static void key(Page& p,WPARAM k){SendMessageW(find(p,Map),WM_KEYDOWN,k,0);pump();}
@@ -42,7 +42,7 @@ int wmain(int count,wchar_t** args){
  current=disks();partition_ui::Hooks hooks;hooks.read=[]{return current;};hooks.letters=[]{return DWORD((1u<<2)|(1u<<4)|(1u<<5));};hooks.reclaimable=[](const Drive&,std::uint64_t){++asked;return 50000*MiB;};
  std::vector<Step> applied;std::wstring appliedTo;static std::atomic<bool> go{false};std::wstring asking,button,told;bool yes=true;Outcome answer;
  hooks.apply=[&](const Drive& d,const std::vector<Step>& s,std::function<bool(std::size_t)> before){applied=s;appliedTo=d.model;before(1);while(!go)Sleep(2);auto o=answer;if(o.ok())o.done=s.size();return o;};
- hooks.confirm=[&](HWND,const std::wstring& title,const std::wstring& text,const std::wstring&,const wchar_t* ok){asking=title+text;button=ok;return yes;};hooks.tell=[&](HWND,const std::wstring& title,const std::wstring& text,bool){told=title+text;};int around=0;hooks.working=[&](bool on){around+=on?1:10;};
+ std::function<void()> meanwhile;hooks.confirm=[&](HWND,const std::wstring& title,const std::wstring& text,const std::wstring&,const wchar_t* ok){asking=title+text;button=ok;if(meanwhile)std::exchange(meanwhile,nullptr)();return yes;};hooks.tell=[&](HWND,const std::wstring& title,const std::wstring& text,bool){told=title+text;};int around=0;hooks.working=[&](bool on){around+=on?1:10;};
  const auto finish=[&](Page& page){go=true;for(int i=0;i<500&&page.working();++i){pump();Sleep(5);}assert(!page.working());go=false;settle(page);};
  Page p;assert(p.create(w,hooks));const auto size=[&](int x,int y){SetWindowPos(w,nullptr,-6000,-6000,ui::d(x),ui::d(y),SWP_NOZORDER|SWP_NOACTIVATE);SetWindowPos(p.window(),nullptr,0,0,ui::d(x),ui::d(y),SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);pump();};ShowWindow(w,SW_SHOWNOACTIVATE);size(844,860);settle(p);
  const std::wstring folder=count>1?std::wstring(args[1])+L"\\":L"";const auto save=[&](const wchar_t* name){if(!folder.empty())picture(p.window(),folder+name);};
@@ -68,7 +68,15 @@ int wmain(int count,wchar_t** args){
  press(p,Tile+2);type(p,NameEdit,L"Second");press(p,FormAdd);assert(p.planOf().size()==1&&p.planOf()[0].what==Do::Label);p.refresh();settle(p);assert(p.planOf().size()==1&&read(p,MapTitle)==L"Disk 1 after your changes");
  current[1].layout=L"2";p.refresh();settle(p);assert(p.planOf().empty()&&read(p,PlanNote).find(L"changed")!=std::wstring::npos);
  current.erase(current.begin()+1);p.refresh();settle(p);assert(read(p,MapTitle)==L"Disk 0 now");current.clear();p.refresh();settle(p);assert(read(p,MapTitle)==L"Disk");current=disks();current[1].now.blocked=L"This is a dynamic disk. Fixmere does not change those.";p.refresh();settle(p);press(p,DiskCard+1);for(int i=0;i<6;++i)press(p,Tile+i);assert(p.planOf().empty());save(L"6-blocked.png");
+ // The review shows what is on the disk now. When the reviewed disk goes away meanwhile, its plan never runs on the disk that takes its place.
+ current=disks();current.push_back(made(3,L"Example second stick",L"USB",29,Style::Mbr,{block(Kind::Data,1,20000,L"NTFS",L"Data",L'H',0)}));current.erase(current.begin());p.refresh();settle(p);
+ press(p,DiskCard);key(p,VK_END);key(p,VK_LEFT);assert(read(p,PartTitle).rfind(L"Photos (F:)",0)==0);press(p,Tile+4);press(p,DiskCard+2);press(p,Tile+4);assert(p.planOf().size()==1&&p.planOf()[0].what==Do::Delete);
+ current[2].now.parts[0].used=300*MiB;yes=false;asking.clear();press(p,Apply);assert(asking.find(L"300 MB used")!=std::wstring::npos);yes=true;
+ applied.clear();told.clear();meanwhile=[&]{current.pop_back();p.refresh();settle(p);};press(p,Apply);for(int i=0;i<50;++i){pump();Sleep(2);}assert(applied.empty()&&!p.working()&&told.find(L"Nothing was changed")!=std::wstring::npos&&read(p,MapTitle).rfind(L"Disk 1",0)==0&&p.planOf().size()==1);
  // Small windows, as at 200% scaling: everything can be reached by scrolling and nothing is outside the page.
  current=disks();p.refresh();settle(p);size(716,440);press(p,DiskCard+1);save(L"7-small.png");for(const int id:{int(Tile),Tile+5,int(RowAdd)}){if(!seen(p,id))continue;const HWND b=find(p,id);SendMessageW(p.view(),WM_COMMAND,MAKEWPARAM(id,BN_SETFOCUS),LPARAM(b));pump();RECT r=ui::inParent(b),v{};GetClientRect(p.view(),&v);assert(r.top>=0&&r.bottom<=v.bottom&&r.right<=v.right);}save(L"8-small-scrolled.png");size(560,700);save(L"9-narrow.png");
- DestroyWindow(w);std::cout<<"PASS Partitions page: map, arrows, blocked actions, forms, plan per disk, removed steps, re-reading, review, progress, failure, small windows\n";return 0;
+ // Windows may not shut down during a plan. Closing while the disks are read waits for the answer without blocking the window.
+ ShowWindow(p.window(),SW_HIDE);current=disks();go=false;Page& own=partitions;assert(own.create(w,hooks));SetWindowPos(own.window(),nullptr,0,0,ui::d(844),ui::d(700),SWP_NOZORDER|SWP_NOACTIVATE|SWP_SHOWWINDOW);SetWindowPos(w,nullptr,-6000,-6000,ui::d(844),ui::d(700),SWP_NOZORDER|SWP_NOACTIVATE);settle(own);
+ press(own,DiskCard+2);press(own,RowAdd);assert(window(w,WM_QUERYENDSESSION,0,0));press(own,Apply);assert(own.working()&&!window(w,WM_QUERYENDSESSION,0,0));finish(own);assert(window(w,WM_QUERYENDSESSION,0,0)&&!own.closeLater());
+ own.refresh();assert(own.closeLater()&&IsWindow(w));for(int i=0;i<500&&IsWindow(w);++i){pump();Sleep(5);}assert(!IsWindow(w));std::cout<<"PASS Partitions page: map, arrows, blocked actions, forms, plan per disk, removed steps, re-reading, review, progress, failure, small windows\n";return 0;
 }

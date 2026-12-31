@@ -4,7 +4,6 @@
 // The cache is kept on disk between runs (load before a scan, save after it), so even the first scan after starting
 // reads only new or changed images.
 #include "wimg_format.hpp"
-#include <cwctype>
 #include <functional>
 #include <map>
 #include <string>
@@ -53,5 +52,5 @@ inline bool summary(const std::wstring&path,uint64_t size,uint64_t written,wimg:
  else entries.emplace(path,Entry{size,written,out});
  return true;}
 // Case-insensitive search over what the image list shows: file name, comment, source and capture date.
-inline bool matches(const std::wstring&haystack,const std::wstring&needle){if(needle.empty())return true;auto lower=[](std::wstring s){for(auto&c:s)c=wchar_t(towlower(c));return s;};return lower(haystack).find(lower(needle))!=std::wstring::npos;}
+inline bool matches(const std::wstring&haystack,const std::wstring&needle){if(needle.empty())return true;auto lower=[](std::wstring s){CharLowerBuffW(s.data(),DWORD(s.size()));return s;}; /* towlower knows only A to Z here */ return lower(haystack).find(lower(needle))!=std::wstring::npos;}
 }

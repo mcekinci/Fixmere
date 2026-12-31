@@ -170,19 +170,23 @@ int wmain(int argc,wchar_t** argv){
  CHECK(setup(root/"fake-setup.exe",installed,[](const fs::path& file,std::wstring args){
   return read(file)=="setup"&&args==L"--quiet --root \""+(file.parent_path()/"live").native()+L"\"";
  }));
+ const auto manager=live/"File Manager.exe";
+ CHECK(install_plan::writeNew(manager.native(),"old files"));
  for(bool packed:{true,false}){
+  const auto managerBefore=read(manager);
   auto target=detect(packed?L"suite":L"plain",packed?Mode::Packed:Mode::Plain,exe,true);
   CHECK(target.mode==(packed?Mode::Packed:Mode::Plain));
   auto stage=root/(packed?"packed":"plain");
   CHECK(extract(root/"Fixmere-Suite-9.zip",stage,target.mode));
   CHECK(fs::exists(stage/"Apps/file.txt")==!packed);
   auto before=read(exe);
+  if(packed){fs::create_directory(root/"alone");Transaction alone;CHECK(alone.stage(stage,root/"alone",target.mode)&&alone.changes.size()==1);}
   Transaction tx;
   CHECK(tx.stage(stage,live,target.mode));
   bool attempted=false;
   CHECK(!tx.apply(target,[&](auto&){attempted=true;return false;}));
   CHECK(attempted);
-  CHECK(tx.rollback()&&read(exe)==before&&read(live/"notes.txt")=="user"&&!fs::exists(live/"Apps/file.txt"));
+  CHECK(tx.rollback()&&read(exe)==before&&read(manager)==managerBefore&&read(live/"notes.txt")=="user"&&!fs::exists(live/"Apps/file.txt"));
   Transaction ok;
   CHECK(ok.stage(stage,live,target.mode));
   bool launched=false;
@@ -191,15 +195,14 @@ int wmain(int argc,wchar_t** argv){
    for(auto& item:ok.changes)std::wcerr<<item.live<<L" saved "<<item.saved<<L" put "<<item.put<<L"\n";
    return 1;
   }
-  CHECK(!fs::exists(live/"Fixmere.old.exe")&&read(exe)=="new"&&read(live/"notes.txt")=="user");
+  CHECK(!fs::exists(live/"Fixmere.old.exe")&&read(exe)=="new"&&read(manager)=="suite files"&&!fs::exists(live/"File Manager.exe.fixmere-old")&&read(live/"notes.txt")=="user");
   CHECK(fs::exists(live/"Apps/file.txt")==!packed);
  }
  {
   auto stage=root/"files";
   CHECK(extract(root/"Fixmere-File-Manager-9.zip",stage,Mode::Files));
   CHECK(!fs::exists(stage/"Fixmere.exe"));
-  auto files=live/"File Manager.exe";
-  CHECK(install_plan::writeNew(files.native(),"old files"));
+  const auto& files=manager;
   auto target=detect(L"filemanager",Mode::Files,files,true);
   Transaction tx;
   CHECK(tx.stage(stage,live,Mode::Files));

@@ -24,15 +24,17 @@ struct State {
  std::atomic<unsigned> position[MaxLanes]{}; // memory: 0..1000 writing, 1000..2000 checking
  std::atomic<unsigned char> map[MapCells]{}; // storage: the disks share the map equally
  std::atomic<int> cpu{-1},gpu{-1},drive{-1}; // degrees C, -1 when not read
+ std::atomic<bool> driveNvme{false}; // which limits the drive temperature has
+ std::atomic<int> watts{-1}; // processor package, -1 when not read; only the test itself writes it, two readers write the temperatures
  std::atomic<signed char> heat[MaxLanes]{}; // per logical processor, C; 0 when not read
 
  void begin(Kind what,size_t count,ULONGLONG milliseconds=0){
   kind=Kind::None;count=(std::min)(count,MaxLanes);
   for(size_t i=0;i<MaxLanes;++i){ticks[i]=0;lane[i]=Waiting;position[i]=0;heat[i]=0;}
   for(auto& cell:map)cell=Untouched;
-  checks=0;bytes=0;phase=nullptr;mhz=0;lanes=count;budget=milliseconds;began=GetTickCount64();kind=what;}
- void end(){kind=Kind::None;lanes=0;budget=0;phase=nullptr;mhz=0;} // temperatures stay: the reader runs between tests too
- void temperatures(int processor,int graphics,int disks){cpu=processor;gpu=graphics;drive=disks;}
+  checks=0;bytes=0;phase=nullptr;mhz=0;watts=-1;lanes=count;budget=milliseconds;began=GetTickCount64();kind=what;}
+ void end(){kind=Kind::None;lanes=0;budget=0;phase=nullptr;mhz=0;watts=-1;} // temperatures stay: the reader runs between tests too
+ void temperatures(int processor,int graphics,int disks,bool nvme=false){cpu=processor;gpu=graphics;driveNvme=nvme;drive=disks;}
  void coreTemperatures(const std::vector<int>& values){
   for(size_t i=0;i<values.size()&&i<MaxLanes;++i)heat[i]=static_cast<signed char>((std::clamp)(values[i],0,127));
  }

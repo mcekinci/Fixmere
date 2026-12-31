@@ -340,6 +340,8 @@ int main(int argc,char**argv){
  auto entries=parseBcd(good);check(entries.size()==3&&entries[0].defaultId==L"{3a1c0000-0000-0000-0000-000000000001}"&&entries[1].osdevice==L"partition=z:"&&entries[2].description==L"Old Windows","bcdedit /v output is parsed");
  auto ok=judgeBcd(L"S:\\EFI\\Microsoft\\Boot\\BCD",good,L"Z:");check(ok.level==Warn&&ok.detail.find(L"by default")!=std::wstring::npos&&ok.detail.find(L"1 entry points")!=std::wstring::npos,"default boot entry found; the entry for a missing Windows is reported");
  const auto clean=manager+loader(L"{3a1c0000-0000-0000-0000-000000000001}",L"Z:",L"Windows 11");
+ auto german=clean;for(size_t p;(p=german.find(L"identifier"))!=german.npos;)german.replace(p,10,L"Bezeichner");
+ check(german!=clean&&judgeBcd(L"S:\\BCD",german,L"Z:").level==Good&&bcdStartsWindows(german,L"Z:\\Windows"),"bcdedit output of a German Windows is read like the English one");
  {auto single=clean;for(size_t at;(at=single.find(L"partition=Z:"))!=std::wstring::npos;)single.replace(at,12,L"boot");
   check(judgeBcd(L"Z:\\Boot\\BCD",single,L"Z:").level==Good&&judgeBcd(L"S:\\Boot\\BCD",single,L"Z:").level==Bad,
    "osdevice boot is this Windows only when the store is on the Windows drive (one-partition BIOS install)");}
@@ -420,6 +422,7 @@ int main(int argc,char**argv){
   check(all,"the session report lists every check with its result");check(report.find(L"bcdboot.exe D:\\Windows /s S: -> exit code 0")!=std::wstring::npos&&report.find(L"sfc.exe /scannow -> exit code 1")!=std::wstring::npos,"the session report lists every command with its exit code");
   check(report.find(L"backup: R:\\x.boot-before\\BCD  (of S:\\EFI\\Microsoft\\Boot\\BCD)")!=std::wstring::npos&&report.find(L"[cannot be undone] Repair protected system files")!=std::wstring::npos&&report.find(L"[undone] Repair UEFI boot files")!=std::wstring::npos,"the session report names backups and undo results");
   {int bad=0;for(auto&c:checks)bad+=c.level==offline_windows::Bad;check(report.find(L"\r\n\r\nFound: "+std::to_wstring(bad)+(bad==1?L" problem,":L" problems,"))!=std::wstring::npos&&report.find(L"Done: 2 changes, 1 undone\r\nNext: start this Windows")!=std::wstring::npos,"the report opens with a three-line summary");}
+  {journal::Entry e;e.what=L"CHKDSK";e.changed=false;const auto s=recovery_report::summary({},{e});check(s.find(L"Done: nothing changed")!=std::wstring::npos&&s.find(L"confirm it boots")==std::wstring::npos,"a disk check that repaired nothing is not reported as a change");}
   check(recovery_report::summary({},{})==L"Found: no checks run\r\nDone: nothing changed\r\nNext: no repair was made\r\n","an empty session says nothing was changed");
   {const auto saved=(base/L"session.txt").wstring();check(recovery_report::save(saved,L"one")&&recovery_report::save(saved,L"two")&&bytes(base/L"session.txt")=="two"&&GetFileAttributesW((saved+L".tmp").c_str())==INVALID_FILE_ATTRIBUTES&&!recovery_report::save((base/L"missing"/L"x.txt").wstring(),L"x"),"the session report is replaced in one step");}
   check(offline_windows::sizeText(0)==L"0 KB"&&offline_windows::sizeText(1000)==L"1 KB"&&offline_windows::sizeText(64000)==L"64 KB"&&offline_windows::sizeText(1000000)==L"1 MB"&&offline_windows::sizeText(3000000000ull)==L"3.0 GB","sizes below 1 MB show in KB");

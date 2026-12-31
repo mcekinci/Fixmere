@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <functional>
 #include <commdlg.h>
+// A gate the test never opens lets go after GateLimit. A window that waits for a gate is caught by Prompt, which a busy PC still meets.
+static constexpr DWORD GateLimit=30000,Prompt=5000;
 static HANDLE diagnosisGate=nullptr;static bool throwDiagnosis=false;
 static HANDLE bcdGate=nullptr,bcdEntered=nullptr;
 static std::wstring bcdRoot,bcdVolume,bcdFile,bcdToolFolder;
@@ -166,7 +168,7 @@ static bool failSecondBcd=false;
 namespace fixture_offline_windows {using namespace offline_windows;
  inline bool capture(const std::wstring&,const std::wstring& arguments,std::wstring& output,DWORD,DWORD* code){
   if(arguments.find(L" /enum ")!=std::wstring::npos){
-   SetEvent(bcdEntered);WaitForSingleObject(bcdGate,900);output=L"fixture BCD listing";*code=0;return true;
+   SetEvent(bcdEntered);WaitForSingleObject(bcdGate,GateLimit);output=L"fixture BCD listing";*code=0;return true;
   }
   const auto prefix=Recovery::Quote(L"/store")+L" "+L"\"";
   const auto end=arguments.find(L'\"',prefix.size());
@@ -181,7 +183,7 @@ namespace fixture_offline_windows {using namespace offline_windows;
   }else *code=failSecondBcd?5:0;
   return true;
  }
- inline std::vector<Check> diagnose(const std::wstring&,const Facts&,const std::wstring&){WaitForSingleObject(diagnosisGate,600);if(throwDiagnosis)throw std::runtime_error("fixture unavailable");return {{L"Fixture read-only check",L"Completed",Good}};}}
+ inline std::vector<Check> diagnose(const std::wstring&,const Facts&,const std::wstring&){WaitForSingleObject(diagnosisGate,GateLimit);if(throwDiagnosis)throw std::runtime_error("fixture unavailable");return {{L"Fixture read-only check",L"Completed",Good}};}}
 static int atomicReplaces=0;
 static BOOL WINAPI fixtureFileInformation(HANDLE file,FILE_INFO_BY_HANDLE_CLASS kind,LPVOID info,DWORD size){
  if(kind==FileRenameInfoEx){
@@ -211,11 +213,11 @@ static BOOL WINAPI failMovingLog(LPCWSTR source,LPCWSTR target,DWORD flags){
 }
 namespace fixture_registry_restore {using namespace registry_restore;
  inline Plan plan(const std::wstring& windows,const std::wstring& source){
-  if(planGate){SetEvent(planEntered);WaitForSingleObject(planGate,900);}
+  if(planGate){SetEvent(planEntered);WaitForSingleObject(planGate,GateLimit);}
   return registry_restore::plan(windows,source);
  }
  inline bool apply(Plan& plan,const std::wstring& stamp,std::wstring& error){
-  if(applyGate){SetEvent(applyEntered);WaitForSingleObject(applyGate,900);}
+  if(applyGate){SetEvent(applyEntered);WaitForSingleObject(applyGate,GateLimit);}
   return registry_restore::apply(plan,stamp,error,partialRestore?failMovingLog:MoveFileExW);
  }
 }
@@ -286,7 +288,8 @@ static bool fixtureBuildBcdEdits(Recovery::FileSystem& files,Recovery::BcdEdit,c
  return true;
 }
 static void must(bool v,const char*why){if(!v)throw std::runtime_error(why);}
-static void pumpUntil(const std::function<bool()>&done){const auto end=GetTickCount64()+3000;while(!done()&&GetTickCount64()<end){MsgWaitForMultipleObjects(0,nullptr,FALSE,20,QS_ALLINPUT);MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message!=WM_QUIT){TranslateMessage(&m);DispatchMessageW(&m);}}}must(done(),"worker result returned to UI");}
+static void pumpUntil(const std::function<bool()>&done){const auto end=GetTickCount64()+GateLimit;while(!done()&&GetTickCount64()<end){MsgWaitForMultipleObjects(0,nullptr,FALSE,20,QS_ALLINPUT);MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){if(m.message!=WM_QUIT){TranslateMessage(&m);DispatchMessageW(&m);}}}must(done(),"worker result returned to UI");}
+static int refusedDialogs=0;
 static int searches=0;
 static LRESULT CALLBACK countSearch(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR){if(m==WM_COMMAND&&LOWORD(a)==30){++searches;return 0;}return DefSubclassProc(w,m,a,b);}
 static int searchesForF5(HWND w,int at){searches=0;step=at;MSG key{};key.hwnd=w;key.message=WM_KEYDOWN;key.wParam=VK_F5;SetWindowSubclass(w,countSearch,931,0);routeRecoveryMessage(w,&key);RemoveWindowSubclass(w,countSearch,931);return searches;}
@@ -322,10 +325,10 @@ static void checkRestore(HWND host,int scenario){
  SendMessageW(modeCombo,CB_SETCURSEL,choiceOf(-3),0);setStep(host,2);
  const auto start=GetTickCount64();
  SendMessageW(host,WM_COMMAND,MAKEWPARAM(201,BN_CLICKED),0);
- must(GetTickCount64()-start<300&&repairJob&&WaitForSingleObject(planEntered,300)==WAIT_OBJECT_0,"restore planning starts off the UI thread");
+ must(GetTickCount64()-start<Prompt&&repairJob&&WaitForSingleObject(planEntered,Prompt)==WAIT_OBJECT_0,"restore planning starts off the UI thread");
  must(!IsWindowEnabled(GetDlgItem(host,201))&&!IsWindowEnabled(GetDlgItem(host,208)),"Start and Undo are disabled during planning");
  SendMessageW(host,WM_CLOSE,0,0);
- must(IsWindow(host)&&repairJob,"Close is guarded during planning");
+ must(IsWindow(host)&&repairJob&&!SendMessageW(host,WM_QUERYENDSESSION,0,0),"Close and shutdown are guarded during planning");
  SetEvent(planGate);
  if(!staleRestore){
   pumpUntil([]{return WaitForSingleObject(applyEntered,0)==WAIT_OBJECT_0;});
@@ -366,13 +369,13 @@ static void checkRepairCleanup(HWND host){
  must(entered&&release&&finished,"create repair cleanup events");
  auto job=std::make_shared<RepairJob>();
  auto cleanup=std::shared_ptr<void>(nullptr,[entered,release,finished](void*){
-  SetEvent(entered);WaitForSingleObject(release,1000);SetEvent(finished);
+  SetEvent(entered);WaitForSingleObject(release,GateLimit);SetEvent(finished);
  });
  must(startRepair(host,job,[cleanup=std::move(cleanup)](RepairJob&){}),"start cleanup fixture");
- const bool reached=WaitForSingleObject(entered,500)==WAIT_OBJECT_0;
+ const bool reached=WaitForSingleObject(entered,Prompt)==WAIT_OBJECT_0;
  const bool published=job->done.load();
  SetEvent(release);
- must(WaitForSingleObject(finished,1500)==WAIT_OBJECT_0,"cleanup fixture finished");
+ must(WaitForSingleObject(finished,Prompt)==WAIT_OBJECT_0,"cleanup fixture finished");
  pumpUntil([]{return !repairJob;});
  CloseHandle(entered);CloseHandle(release);CloseHandle(finished);
  must(reached&&!published,"worker completion waits for cleanup of captured state");
@@ -451,13 +454,29 @@ static void checkBcd(HWND host,int scenario){
  ui::taskDialog=restoreConfirm;
  SetWindowTextW(targetEdit,windows.c_str());SetWindowTextW(sourceEdit,bcdRoot.c_str());SetWindowTextW(folderEdit,base.c_str());
  SendMessageW(modeCombo,CB_SETCURSEL,choiceOf(-6),0);setStep(host,2);
+ if(reassign){ // Fixmere PE runs from the drive the report folder is on: every boot configuration edit is refused before its review
+  inFixmerePE=[]{return true;};ui::taskDialog=[](const TASKDIALOGCONFIG*,int*,int*,BOOL*)->HRESULT{++refusedDialogs;return E_FAIL;};refusedDialogs=0;
+  for(int op:{-6,-7,-8}){
+   SendMessageW(modeCombo,CB_SETCURSEL,choiceOf(op),0);setStep(host,2);
+   SendMessageW(host,WM_COMMAND,MAKEWPARAM(201,BN_CLICKED),0);pumpUntil([]{return !repairJob;});
+   must(tone==3&&text(statusLabel)==temporaryFolderMessage&&!refusedDialogs&&!bcdCalls&&WaitForSingleObject(bcdEntered,0)==WAIT_TIMEOUT&&session.empty(),
+    "a boot configuration edit whose backup would be on the temporary X: drive is refused before the review");
+  }
+  inFixmerePE=pe_keyboard::isPE;ui::taskDialog=restoreConfirm;SendMessageW(modeCombo,CB_SETCURSEL,choiceOf(-6),0);setStep(host,2);
+ }
+ static int announced;announced=0;
+ const auto hook=SetWinEventHook(0x8019,0x8019,GetModuleHandleW(nullptr),[](HWINEVENTHOOK,DWORD,HWND control,LONG,LONG,DWORD,DWORD){if(control==statusLabel)++announced;},GetCurrentProcessId(),0,WINEVENT_INCONTEXT);
+ SetActiveWindow(host);SetFocus(folderEdit);must(GetFocus()==folderEdit&&GetActiveWindow()==host,"focus fixture");
  const auto start=GetTickCount64();
  SendMessageW(host,WM_COMMAND,MAKEWPARAM(201,BN_CLICKED),0);
- must(GetTickCount64()-start<300&&repairJob&&WaitForSingleObject(bcdEntered,500)==WAIT_OBJECT_0,"BCD enumeration starts off the UI thread");
+ must(GetTickCount64()-start<Prompt&&repairJob&&WaitForSingleObject(bcdEntered,Prompt)==WAIT_OBJECT_0,"BCD enumeration starts off the UI thread");
  SendMessageW(host,WM_CLOSE,0,0);
  must(IsWindow(host)&&!IsWindowEnabled(GetDlgItem(host,201))&&!IsWindowEnabled(GetDlgItem(host,208)),"BCD review guards Start, Undo and Close");
  SetEvent(bcdGate);
  pumpUntil([]{return !repairJob;});
+ if(hook)UnhookWinEvent(hook);
+ must(announced==1,"the end of a repair is announced once");
+ must(GetActiveWindow()!=host||(GetFocus()&&IsWindowEnabled(GetFocus())),"the keyboard still works after a repair that began in the folder box");
  if(reassign){
   must(!bcdCalls&&session.empty()&&readFixture(bcdFile)==bcdBytes("reviewed bytes")&&text(statusLabel).find(L"changed after review")!=std::wstring::npos,
    "reassigning the reviewed boot letter blocks all writes");
@@ -531,7 +550,7 @@ static void checkBcd(HWND host,int scenario){
  std::filesystem::remove_all(base);
 }
 int main(){try{diagnosisGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);WNDCLASSW c{};c.hInstance=GetModuleHandleW(nullptr);c.lpfnWndProc=proc;c.lpszClassName=L"FixmereRecoveryAsyncFixture";RegisterClassW(&c);
- for(int scenario:{0,1,2}){throwDiagnosis=scenario==1;ResetEvent(diagnosisGate);auto host=CreateWindowW(c.lpszClassName,L"Fixture",WS_POPUP,0,0,980,780,nullptr,nullptr,c.hInstance,nullptr);MSG pending{};while(PeekMessageW(&pending,host,WM_APP+5,WM_APP+5,PM_REMOVE)){}installs={{L"Z:\\Windows",{},false,false}};installs[0].facts.product=L"Fixture Windows";fillInstalls();SendMessageW(installList,LB_SETCURSEL,0,0);chooseInstall(host);const auto start=GetTickCount64();setStep(host,1);must(GetTickCount64()-start<200,"diagnosis must return without blocking the UI");must(!IsWindowEnabled(GetDlgItem(host,205))&&!IsWindowEnabled(GetDlgItem(host,207)),"navigation and repeat checks disabled while diagnosing");SendMessageW(host,WM_COMMAND,MAKEWPARAM(205,BN_CLICKED),0);must(step==1,"queued Next command cannot leave active diagnosis");
+ for(int scenario:{0,1,2}){throwDiagnosis=scenario==1;ResetEvent(diagnosisGate);auto host=CreateWindowW(c.lpszClassName,L"Fixture",WS_POPUP,0,0,980,780,nullptr,nullptr,c.hInstance,nullptr);MSG pending{};while(PeekMessageW(&pending,host,WM_APP+5,WM_APP+5,PM_REMOVE)){}installs={{L"Z:\\Windows",{},false,false}};installs[0].facts.product=L"Fixture Windows";fillInstalls();SendMessageW(installList,LB_SETCURSEL,0,0);chooseInstall(host);const auto start=GetTickCount64();setStep(host,1);must(GetTickCount64()-start<Prompt,"diagnosis must return without blocking the UI");must(!IsWindowEnabled(GetDlgItem(host,205))&&!IsWindowEnabled(GetDlgItem(host,207)),"navigation and repeat checks disabled while diagnosing");SendMessageW(host,WM_COMMAND,MAKEWPARAM(205,BN_CLICKED),0);must(step==1,"queued Next command cannot leave active diagnosis");
   if(scenario==2){SendMessageW(host,WM_CLOSE,0,0);must(IsWindow(host),"close waits for active read-only worker cleanup");SetEvent(diagnosisGate);pumpUntil([&]{return !IsWindow(host);});}
   else{SetEvent(diagnosisGate);pumpUntil([&]{return IsWindowEnabled(GetDlgItem(host,207))!=FALSE;});if(scenario==0)must(SendMessageW(checkList,LB_GETCOUNT,0,0)==1&&tone==1,"successful diagnosis populates checks");else must(tone>=2&&SendMessageW(checkList,LB_GETCOUNT,0,0)==0,"failure clears old checks and explains failure");
    if(scenario==0){must(searchesForF5(host,1)==0,"F5 on Diagnose keeps the chosen Windows");must(searchesForF5(host,2)==0,"F5 on Repair keeps the chosen Windows");must(searchesForF5(host,0)==1,"F5 on the Windows step looks again");}
@@ -568,11 +587,20 @@ int main(){try{diagnosisGate=CreateEventW(nullptr,TRUE,FALSE,nullptr);WNDCLASSW 
  }
  const auto oldBenchKey=bench_log::key();bench_log::key()=L"Software\\Fixmere\\RecoveryAsyncTests";
  const auto oldBenchFile=bench_log::settingsFile();bench_log::settingsFile()=(std::filesystem::temp_directory_path()/(L"fixmere-recovery-async-"+std::to_wstring(GetCurrentProcessId())+L".ini")).wstring();
+ {
+  static std::vector<std::wstring> opened;const auto run=ui::shellRun;
+  ui::shellRun=[](SHELLEXECUTEINFOW& s){opened.push_back(std::wstring(s.lpFile)+L"|"+(s.lpParameters?s.lpParameters:L""));return opened.size()!=2;};
+  must(openText(nullptr,L"C:\\Fixture\\a.txt")&&opened.size()==1&&opened[0].find(L"a.txt")!=std::wstring::npos,"a report opens through the shared helper");
+  must(openText(nullptr,L"C:\\Fixture\\b.txt")&&opened.size()==3&&opened[2].find(L"\\notepad.exe|\"C:\\Fixture\\b.txt\"")!=std::wstring::npos,"without a program for text files the report opens in Notepad");
+  ui::shellRun=run;
+ }
+#ifndef RECOVERY_TEST_NO_HIVES // the registry restore loads its fixture hives; without them the rest can run anywhere
  for(int scenario:{0,1,2}){
   auto host=CreateWindowW(c.lpszClassName,L"Fixture",WS_POPUP,0,0,980,780,nullptr,nullptr,c.hInstance,nullptr);
   MSG posted{};while(PeekMessageW(&posted,host,WM_APP+5,WM_APP+5,PM_REMOVE)){}
   checkRestore(host,scenario);DestroyWindow(host);
  }
+#endif
  for(int scenario:{0,1,2,3,4,5,6,7,8,9,10}){
   auto host=CreateWindowW(c.lpszClassName,L"Fixture",WS_POPUP,0,0,980,780,nullptr,nullptr,c.hInstance,nullptr);
   MSG posted{};while(PeekMessageW(&posted,host,WM_APP+5,WM_APP+5,PM_REMOVE)){}

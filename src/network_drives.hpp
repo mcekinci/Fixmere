@@ -11,13 +11,13 @@
 namespace network_drives {
 inline constexpr wchar_t className[]=L"Fixmere.NetworkDrives";
 enum Control { Map=100, Browse, Refresh, Disconnect, Mappings };
-struct Mapping {std::wstring letter,share;bool disconnected;};
+struct Mapping {std::wstring letter,share;bool disconnected;bool explorer=false;}; // explorer: connected in File Explorer, not in Fixmere
 struct Reply {DWORD error=0;std::vector<Mapping> mappings;};
 inline constexpr DWORD explorerDisconnectIncomplete=0x20000002;
 inline constexpr DWORD explorerMissing=0x20000001; // application-defined: mapped here, not in File Explorer
 struct State {
  HWND title=nullptr,status=nullptr,driveLabel=nullptr,drive=nullptr,shareLabel=nullptr,share=nullptr,
-      remember=nullptr,credentials=nullptr,map=nullptr,browse=nullptr,list=nullptr,refresh=nullptr,disconnect=nullptr,listLabel=nullptr,empty=nullptr;
+      remember=nullptr,credentials=nullptr,map=nullptr,browse=nullptr,list=nullptr,refresh=nullptr,disconnect=nullptr,listLabel=nullptr,empty=nullptr,focus=nullptr; // focus: what had it when the operation started
  std::vector<Mapping> mappings;
  std::future<Reply> pending;
  const wchar_t* action=L"Refresh";
@@ -91,6 +91,10 @@ inline std::vector<Mapping> list(){
  }
  return result;
 }
+inline std::wstring label(const Mapping& mapping){
+ return mapping.letter+L"  "+(mapping.share.empty()?L"Share unavailable":mapping.share)+
+   (mapping.explorer?L"  (connected in File Explorer)":mapping.disconnected?L"  (saved, disconnected)":L"");
+}
 template<class Find,class Cancel> inline DWORD disconnect(const Mapping& expected,Find find,Cancel cancel){
  for(const auto& current:find()){
   if(current.letter==expected.letter&&!current.share.empty()&&!_wcsicmp(current.share.c_str(),expected.share.c_str())
@@ -111,6 +115,10 @@ template<class Change> inline bool asDesktopUser(Change change){
  struct Revert {~Revert(){RevertToSelf();}} revert;
  return change();
 }
+// A drive the desktop user connected in File Explorer is missing in Fixmere's own session: say so instead of "disconnected".
+template<class Look> inline void markExplorer(std::vector<Mapping>& mappings,Look look){
+ for(auto& mapping:mappings)if(std::wstring share;mapping.disconnected&&look(mapping.letter,share)==NO_ERROR&&!_wcsicmp(share.c_str(),mapping.share.c_str()))mapping.explorer=true;
+}
 inline bool mirror(const std::wstring& letter,std::wstring share){
  return asDesktopUser([&]{
   NETRESOURCEW resource{};std::wstring local=letter,current;
@@ -119,6 +127,12 @@ inline bool mirror(const std::wstring& letter,std::wstring share){
   const DWORD error=WNetAddConnection3W(nullptr,&resource,nullptr,nullptr,CONNECT_TEMPORARY);
   return error==NO_ERROR||(error==ERROR_ALREADY_ASSIGNED&&lookup(letter,current)==NO_ERROR&&!_wcsicmp(current.c_str(),share.c_str()));
  });
+}
+// Windows' own dialog connects the drive it reports (1 is A:) in Fixmere's session only.
+template<class Look,class Mirror> inline DWORD mirrorBrowsed(DWORD device,Look look,Mirror repeat){
+ if(!device||device>26)return NO_ERROR;
+ const std::wstring letter{wchar_t(L'A'+device-1),L':'};std::wstring share;
+ return look(letter,share)==NO_ERROR&&repeat(letter,share)?NO_ERROR:explorerMissing;
 }
 inline bool unmirror(const Mapping& mapping){
  return asDesktopUser([&]{
@@ -139,7 +153,9 @@ inline DWORD disconnectBoth(const Mapping& expected,Find find,Cancel cancel,Unmi
 }
 inline std::wstring message(DWORD error,const wchar_t* action){
  switch(error){
- case NO_ERROR:return L"Mappings apply to this Windows session.";
+ case NO_ERROR:if(!wcscmp(action,L"Connect")||!wcscmp(action,L"Browse"))return L"The drive is connected.";
+  if(!wcscmp(action,L"Disconnect"))return L"The drive is disconnected.";
+  return L"Mappings apply to this Windows session.";
  case explorerDisconnectIncomplete:return L"Fixmere removed its mapping. If File Explorer still shows the drive, close open files and disconnect it there.";
  case explorerMissing:return L"Mapped for Fixmere. File Explorer could not use the share with the signed-in account: open the share in Explorer once to sign in.";
  case ERROR_CANCELLED:return L"Operation canceled.";
@@ -165,10 +181,10 @@ template<class Work> inline void begin(HWND window,State& state,const wchar_t* a
  if(!SetTimer(window,1,100,nullptr)){SetWindowTextW(state.status,L"Could not start the operation. Try again.");return;}
  try{
   state.pending=std::async(std::launch::async,[work=std::move(work)]{
-   Reply reply;reply.error=work();reply.mappings=list();return reply;
+   Reply reply;reply.error=work();reply.mappings=list();asDesktopUser([&]{markExplorer(reply.mappings,lookup);return true;});return reply;
   });
  }catch(...){KillTimer(window,1);SetWindowTextW(state.status,L"Could not start the operation. Try again.");return;}
- state.action=action;SetWindowTextW(state.status,L"Waiting for Windows networking...");
+ state.action=action;state.focus=GetFocus();SetWindowTextW(state.status,L"Waiting for Windows networking...");
  enable(state);
 }
 inline void finish(HWND window,State& state){
@@ -179,13 +195,13 @@ inline void finish(HWND window,State& state){
   state.mappings=std::move(reply.mappings);
   SendMessageW(state.list,LB_RESETCONTENT,0,0);
   for(const auto& mapping:state.mappings){
-   const auto label=mapping.letter+L"  "+(mapping.share.empty()?L"Share unavailable":mapping.share)+
-     (mapping.disconnected?L"  (saved, disconnected)":L"");
-   SendMessageW(state.list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(label.c_str()));
+   SendMessageW(state.list,LB_ADDSTRING,0,reinterpret_cast<LPARAM>(label(mapping).c_str()));
   }
   SetWindowTextW(state.status,message(reply.error,state.action).c_str());ShowWindow(state.empty,state.mappings.empty()?SW_SHOWNA:SW_HIDE);ShowWindow(state.list,state.mappings.empty()?SW_HIDE:SW_SHOWNA);
  }catch(...){SetWindowTextW(state.status,L"Windows networking did not return a complete result. Refresh to check the current mappings.");}
- enable(state);
+ enable(state);ui::announce(state.status);
+ // Everything was disabled, so the focus was nowhere: back to the control that had it.
+ if(ui::lostFocus(window)){if(IsWindowEnabled(state.focus)&&IsWindowVisible(state.focus))SetFocus(state.focus);else ui::refocus(state.map);}
 }
 inline LRESULT CALLBACK proc(HWND window,UINT message,WPARAM value,LPARAM data){
  auto state=reinterpret_cast<State*>(GetWindowLongPtrW(window,GWLP_USERDATA));
@@ -285,7 +301,7 @@ inline LRESULT CALLBACK proc(HWND window,UINT message,WPARAM value,LPARAM data){
    begin(window,*state,L"Browse",[window]{
     NETRESOURCEW resource{};resource.dwType=RESOURCETYPE_DISK;
     CONNECTDLGSTRUCTW dialog{};dialog.cbStructure=sizeof(dialog);dialog.hwndOwner=window;dialog.lpConnRes=&resource;
-    const DWORD result=WNetConnectionDialog1W(&dialog);return result==DWORD(-1)?DWORD(ERROR_CANCELLED):result;
+    const DWORD result=WNetConnectionDialog1W(&dialog);return result==DWORD(-1)?DWORD(ERROR_CANCELLED):result?result:mirrorBrowsed(dialog.dwDevNum,lookup,mirror);
    });return 0;}
   case Disconnect:{
    const auto selected=SendMessageW(state->list,LB_GETCURSEL,0,0);
@@ -293,7 +309,7 @@ inline LRESULT CALLBACK proc(HWND window,UINT message,WPARAM value,LPARAM data){
    const auto mapping=state->mappings[size_t(selected)];
    if(mapping.share.empty())return 0;
    const auto instruction=mapping.disconnected?L"Remove the saved mapping for "+mapping.letter+L"?":L"Disconnect "+mapping.letter+L"?";
-   const auto content=mapping.disconnected?L"Windows forgets "+mapping.letter+L" → "+mapping.share+L". Files on the share are not touched.":
+   const auto content=mapping.explorer?L"Windows forgets "+mapping.letter+L" → "+mapping.share+L", and File Explorer disconnects it. Files on the share are not touched.":mapping.disconnected?L"Windows forgets "+mapping.letter+L" → "+mapping.share+L". Files on the share are not touched.":
      L"Fixmere disconnects "+mapping.letter+L" from "+mapping.share+L" and removes its saved mapping. Files on the share are not touched.";
    if(ui::ask(window,L"Network drives",instruction.c_str(),content.c_str(),L"",{IDYES,mapping.disconnected?L"Remove mapping":L"Disconnect"},L"Cancel")==IDYES){
     begin(window,*state,L"Disconnect",[mapping]{return disconnectBoth(mapping,list,WNetCancelConnection2W,unmirror);});

@@ -473,12 +473,12 @@ inline bool flushVolume(const fs::path& root){
  auto v=openUsbVolume(root,GENERIC_READ|GENERIC_WRITE);
  return v&&FlushFileBuffers(v.value);}
 // Reads past the file cache (FILE_FLAG_NO_BUFFERING), so the check sees what is on the stick even while Explorer holds it open.
-inline std::string uncachedSha256(const fs::path& p){
+inline std::string uncachedSha256(const fs::path& p,const std::atomic<bool>* cancel=nullptr,const std::function<void(DWORD)>& bytes={}){
  secure_launch::Handle h(CreateFileW(p.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_FLAG_NO_BUFFERING|FILE_FLAG_SEQUENTIAL_SCAN,nullptr));if(!h)return {};
  constexpr DWORD chunk=1<<20;std::unique_ptr<BYTE,decltype(&_aligned_free)> buffer(static_cast<BYTE*>(_aligned_malloc(chunk,4096)),&_aligned_free);if(!buffer)return {};
  BCRYPT_ALG_HANDLE algorithm{};BCRYPT_HASH_HANDLE hash{};BYTE digest[32];
  bool ok=BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0&&BCryptCreateHash(algorithm,&hash,nullptr,0,nullptr,0,0)>=0;
- for(DWORD got=chunk;ok&&got==chunk;)ok=ReadFile(h.value,buffer.get(),chunk,&got,nullptr)&&BCryptHashData(hash,buffer.get(),got,0)>=0;
+ for(DWORD got=chunk;ok&&got==chunk;){ok=!(cancel&&*cancel)&&ReadFile(h.value,buffer.get(),chunk,&got,nullptr)&&BCryptHashData(hash,buffer.get(),got,0)>=0;if(ok&&bytes)bytes(got);}
  ok=ok&&BCryptFinishHash(hash,digest,sizeof(digest),0)>=0;if(hash)BCryptDestroyHash(hash);if(algorithm)BCryptCloseAlgorithmProvider(algorithm,0);
  if(!ok)return {};std::string out;for(BYTE b:digest){out+="0123456789abcdef"[b>>4];out+="0123456789abcdef"[b&15];}return out;}
 inline UsbPlatform realUsb(std::vector<fs::path> keep){UsbPlatform p;p.busy=[keep]{auto b=busyDisks(keep);for(DWORD n:disksOf(windowsFolder()))b.push_back(n);return b;};p.flush=flushVolume;return p;}
@@ -529,26 +529,37 @@ inline Outcome writeUsb(const fs::path& work,const Stick& chosen,const fs::path&
    if(!target.ownsVolume(root))throw Stop{L"The new volume is no longer on the confirmed stick."};
    checkMedium();
   };
-  // A volume GUID path contains no spaces. Keep its trailing backslash without command-line quotes.
+  // format.com refuses a volume GUID path that ends with a backslash ("Invalid drive specification").
+  auto formatted=root.wstring();while(!formatted.empty()&&formatted.back()==L'\\')formatted.pop_back();
   // Windows FAT32 format supplies the volume boot record that loads BOOTMGR.
-  const auto command=quoted(windowsFolder()/L"System32"/L"format.com")+L" "+root.wstring()+L" /FS:FAT32 /Q /V:FIXMEREPE /Y";
+  const auto command=quoted(windowsFolder()/L"System32"/L"format.com")+L" "+formatted+L" /FS:FAT32 /Q /V:FIXMEREPE /Y";
   std::string out;
   checkVolume();
   const DWORD code=p.run(command,out);
   appendLog(log,narrow(command)+"\r\n"+out+"exit code "+std::to_string(code));
   if(code)throw Stop{L"Windows could not format the selected volume (exit code "+std::to_wstring(code)+L")."};
 
-  report(Write,L"Copying files to the stick");ULONGLONG done=0;
+  report(Write,L"Copying files to the stick");ULONGLONG done=0;int shown=-1;
+  // Almost all bytes are in boot.wim, so progress and Cancel work inside a file too.
+  const std::function<void(ULONGLONG)> progress=[&](ULONGLONG inFile){if(!permille||!total)return;const int p=int((done+inFile)*1000/total);if(p!=shown)permille(shown=p);};
+  struct Copying {const std::function<void(ULONGLONG)>& progress;const std::atomic<bool>& cancel;} copying{progress,cancel};
+  const LPPROGRESS_ROUTINE copied=[](LARGE_INTEGER,LARGE_INTEGER now,LARGE_INTEGER,LARGE_INTEGER,DWORD,DWORD,HANDLE,HANDLE,LPVOID data)->DWORD{
+   auto& c=*static_cast<Copying*>(data);c.progress(ULONGLONG(now.QuadPart));return c.cancel?PROGRESS_CANCEL:PROGRESS_CONTINUE;};
   checkVolume();
   for(auto& f:files){
    checkVolume();
    const auto to=root/f.relative;std::error_code ec;fs::create_directories(to.parent_path(),ec);
-   if(!CopyFileW((media/f.relative).c_str(),to.c_str(),FALSE))throw Stop{L"Copying "+f.relative.wstring()+L" to the stick failed (Windows error "+std::to_wstring(GetLastError())+L")."};
-   done+=f.bytes;if(permille&&total)permille(int(done*1000/total));}
+   if(!CopyFileExW((media/f.relative).c_str(),to.c_str(),copied,&copying,nullptr,0)){const DWORD error=GetLastError();
+    if(cancel)throw Stop{L"The build was cancelled.",true};
+    throw Stop{L"Copying "+f.relative.wstring()+L" to the stick failed (Windows error "+std::to_wstring(error)+L")."};}
+   done+=f.bytes;progress(0);}
   report(Verify,L"Reading the stick back");checkVolume();
   if(p.flush&&!p.flush(root))throw Stop{L"Windows could not finish writing to the stick (error "+std::to_wstring(GetLastError())+L"). Try another stick or USB port."};
+  done=0;shown=-1;
   for(auto& f:files){if(cancel)throw Stop{L"The build was cancelled.",true};
-   if(const auto want=fileSha256(media/f.relative);want.empty()||uncachedSha256(root/f.relative)!=want)throw Stop{L"The stick does not read back correctly ("+f.relative.wstring()+L"). Try another stick."};}
+   const auto want=uncachedSha256(media/f.relative,&cancel),got=want.empty()?want:uncachedSha256(root/f.relative,&cancel,[&](DWORD n){done+=n;progress(0);});
+   if(cancel)throw Stop{L"The build was cancelled.",true};
+   if(want.empty()||got!=want)throw Stop{L"The stick does not read back correctly ("+f.relative.wstring()+L"). Try another stick."};}
   checkVolume();
   o.ok=true;
  }catch(const Stop& s){o.error=s.message;o.cancelled=s.cancelled;}

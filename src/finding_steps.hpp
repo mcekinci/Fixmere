@@ -9,12 +9,18 @@ namespace finding_steps {
 using win_events::Event;
 using win_events::Finding;
 
-struct Step {const wchar_t* what;const wchar_t* why;};
+struct Step {std::wstring what;const wchar_t* why;};
 
 struct Facts {
  bool writeLoss=false,removed=false,usb=false,badBlocks=false,resets=false,surprise=false,corruption=false;
  bool blue=false,shutdown=false,update=false,diskSpace=false,componentStore=false,program=false,systemModule=false,related=false;
+ std::wstring damaged; // the letter of the volume with damaged file-system records, when Windows wrote it down
 };
+// The drive of the Windows that is running ("C:"); Fixmere PE empties it, because Windows Recovery can check any drive there.
+inline std::wstring& runningDrive(){
+ static std::wstring drive=[]{wchar_t folder[MAX_PATH]{};const auto n=GetSystemWindowsDirectoryW(folder,MAX_PATH);return n>1&&n<MAX_PATH&&folder[1]==L':'?std::wstring{wchar_t(towupper(folder[0])),L':'}:std::wstring();}();
+ return drive;
+}
 
 inline Facts facts(const Finding& f,const std::vector<Event>& all){
  using win_events::has;using win_events::is;
@@ -28,11 +34,14 @@ inline Facts facts(const Finding& f,const std::vector<Event>& all){
   if(m>=all.size())continue;
   const auto& e=all[m];
   const bool disk=is(e.provider,L"disk")||has(e.provider,L"stornvme")||has(e.provider,L"storahci")||has(e.provider,L"storport");
-  if(win_events::delayedWrite(e)||win_events::flushFailed(e))x.writeLoss=true;
+  if(win_events::lostWrite(e))x.writeLoss=true;
   if(disk&&(e.id==7||e.id==51))x.badBlocks=true;
   if(disk&&(e.id==11||e.id==129||e.id==153))x.resets=true;
   if(disk&&e.id==157)x.surprise=true;
-  if(has(e.provider,L"Ntfs")&&(e.id==55||e.id==98))x.corruption=true;
+  if(win_events::fileSystemDamage(e)){
+   x.corruption=true;
+   if(const auto label=win_events::storageTarget(e).label;label.size()==2&&label[1]==L':')x.damaged=label;
+  }
   if(win_events::failedUpdate(e)){
    x.update=true;
    const auto code=win_events::lower(e.updateCode.empty()?win_events::updateFailure(e.message).code:e.updateCode);
@@ -84,7 +93,12 @@ inline std::vector<Step> steps(const Facts& x){
  }
  if(x.corruption){
   s.push_back({L"Back up readable files from this volume.",L"A repair can move damaged files to a recovery folder."});
-  s.push_back({L"Run a disk check on this volume from Windows Recovery (chkdsk /f).",L"NTFS found damaged file-system records that it repairs offline."});
+  const auto& windows=runningDrive();
+  s.push_back({windows.empty()?std::wstring(L"Run a disk check on this volume from Windows Recovery (chkdsk /f)."):
+               x.damaged==windows?std::wstring(L"Run \"Check Disk on Next Start\" in Fixmere Repair, then restart."):
+               !x.damaged.empty()?L"Close the programs that use "+x.damaged+L", then run chkdsk "+x.damaged+L" /f in an administrator Command Prompt.":
+               std::wstring(L"Check the disk. For the Windows drive, run \"Check Disk on Next Start\" in Fixmere Repair. For another drive, run chkdsk with its letter and /f in an administrator Command Prompt."),
+               L"NTFS found damaged file-system records that it repairs offline."});
   s.push_back({L"If it comes back, check Drive Health.",L"Repeated corruption points to the drive or its connection."});
   return s;
  }
@@ -112,6 +126,23 @@ inline std::vector<Step> steps(const Facts& x){
   return s;
  }
  return s;
+}
+
+// The tool the button opens: the one the steps name. Windows Recovery only works on a Windows that is not running.
+inline win_events::Action tool(win_events::Action action,const Event* e){
+ if(action!=win_events::Action::Recovery||runningDrive().empty())return action;
+ return e&&win_events::storageTarget(*e).label==runningDrive()?win_events::Action::Fix:win_events::Action::None;
+}
+// The repair to open Fixmere Repair at; 0 for none. The numbers are Repair's own (windows_fixes_core.hpp), checked in the test.
+inline unsigned repair(const Event& e,const Finding* f,const std::vector<Event>& all){
+ if(win_events::fileSystemDamage(e))return 9023; // Check Disk on Next Start
+ if(win_events::failedUpdate(e)){
+  Finding one;one.members={0};
+  return (f?facts(*f,all):facts(one,{e})).componentStore?9020:9002; // System File Repair, Windows Update Fix
+ }
+ const auto* entry=win_events::knowledgeEntry(e);
+ if(entry&&entry->repair)return entry->repair;
+ return win_events::has(e.provider,L"DNS Client")?9015:win_events::has(e.provider,L"Service Control Manager")?3391:0;
 }
 
 // The text for "What to try", or empty to keep the knowledge base's advice.

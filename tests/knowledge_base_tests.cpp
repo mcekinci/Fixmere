@@ -3,7 +3,7 @@
 
 int main(){
  assert(knowledge::valid());
- for(auto code:{0x18B,0x1A,0x3B,0x50,0x7E,0x9F,0xA,0xD1,0xEF,0x133,0x139,0x154,0x1E,0x124,0x116,0x119,0x13A,0x15F,0x191,0x1C8}){
+ for(auto code:{0x18B,0x1A,0x3B,0x50,0x7E,0x9F,0xA,0xD1,0xEF,0x133,0x139,0x154,0x1E,0x124,0x116,0x119,0x13A,0x15F,0x191,0x1A8,0x1B8,0x1C8}){
   const auto* entry=knowledge::stopCode(code);
   assert(entry&&*entry->name&&*entry->plain&&entry->steps[0]&&*entry->steps[0]);
  }
@@ -23,6 +23,10 @@ int main(){
  assert(knowledge::event(L"Microsoft-Windows-GroupPolicy",1058,false,false));
  assert(knowledge::driver(L"storport.sys")->route==tool_links::Kind::Volume);
  assert(knowledge::driverFamily(L"Netwtw10.sys").name==knowledge::driverFamily(L"ndis.sys").name);
+ for(auto file:{L"mtkwl6ex.sys",L"rt68cx21x64.sys",L"rt640x64.sys",L"bcmwl63a.sys"})assert(knowledge::driverFamily(file).name==knowledge::driverFamily(L"ndis.sys").name);
+ assert(std::wstring_view(knowledge::driverFamily(L"other.sys").name)==L"driver"&&knowledge::driverFamily(L"ntoskrnl.exe").hidden);
+ // Fixmere Repair does DISM before SFC and has Check Disk: no stop code sends the technician to the typed commands.
+ for(const auto& code:knowledge::stops)for(const auto* step:code.steps)if(step){const std::wstring_view s=step;assert(s.find(L"scannow")==s.npos&&s.find(L"chkdsk")==s.npos);}
  assert(knowledge::ataSelfTest(8)&&!knowledge::ataSelfTest(9));
  assert(knowledge::nvmeSelfTest(15)&&!knowledge::nvmeSelfTest(10));
  assert(std::wstring_view(knowledge::healthField(knowledge::nvmeHealth,144).label)==L"Unsafe shutdowns");

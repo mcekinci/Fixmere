@@ -1,5 +1,6 @@
 #define NOMINMAX
 #include "archive_engine.hpp"
+#include "cloud_files.hpp"
 #include <bcrypt.h>
 #include <oleauto.h>
 #include <filesystem>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <stdexcept>
 #include <cstring>
 #include "../third_party/7zip-26.06/CPP/Common/MyInitGuid.h"
@@ -40,10 +42,10 @@ std::wstring absolute(const std::wstring& input) {
  if(p.find(L':',2)!=std::wstring::npos) fail(L"Alternate streams are not supported."); return L"\\\\?\\"+p;
 }
 bool within(const std::wstring& p,const std::wstring& base) { auto a=fold(p),b=fold(base); return a==b || (a.size()>b.size()&&a.compare(0,b.size(),b)==0&&a[b.size()]==L'\\'); }
-DWORD attrs(const std::wstring& p) { return GetFileAttributesW(p.c_str()); }
+DWORD attrs(const std::wstring& p) { return PathAttributes(p.c_str()); }
 Handle open(const std::wstring& p,DWORD access=GENERIC_READ,DWORD share=FILE_SHARE_READ,DWORD creation=OPEN_EXISTING) {
  Handle h(CreateFileW(p.c_str(),access,share,nullptr,creation,FILE_FLAG_OPEN_REPARSE_POINT|FILE_FLAG_BACKUP_SEMANTICS,nullptr));
- check(h.h!=INVALID_HANDLE_VALUE,L"Cannot open "+p); BY_HANDLE_FILE_INFORMATION i{};check(GetFileInformationByHandle(h.h,&i)!=0,L"Cannot inspect "+p);
+ check(h.h!=INVALID_HANDLE_VALUE,L"Cannot open "+p); BY_HANDLE_FILE_INFORMATION i{};check(OpenedInfo(h.h,&i)!=0,L"Cannot inspect "+p);
  if(i.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT)fail(L"Links and reparse points are not supported: "+p);return h;
 }
 constexpr wchar_t zoneStream[]=L":Zone.Identifier";
@@ -86,7 +88,6 @@ void writeZone(const std::wstring& path,const std::vector<char>& bytes) {
   check(WriteFile(stream.h,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr)!=0,
         L"Cannot write the downloaded-file mark to "+path);
   if(written!=bytes.size())fail(L"Could not write the complete downloaded-file mark to "+path);
-  check(FlushFileBuffers(stream.h)!=0,L"Cannot save the downloaded-file mark on "+path);
  }
  check(SetFileTime(file.h,nullptr,nullptr,&modified)!=0,L"Cannot restore staged file timestamp");
 }
@@ -201,7 +202,7 @@ void readEntries(IInArchive* a,std::vector<Entry>& entries,const Options& o,cons
 std::wstring openArchive(Module& m,const std::wstring& source,State& state,Com<IInArchive>& archive,Com<Input>& input) {
  input.p=new Input(source);Com<PasswordOpen> callback;callback.p=new PasswordOpen(state);
  for(auto& handler:m.handlers) {if(m.create(&handler.id,&IID_IInArchive,reinterpret_cast<void**>(archive.out()))!=S_OK)continue;UInt64 zero=0;input->Seek(0,0,nullptr);auto hr=archive->Open(input.p,&zero,callback.p);if(hr==S_OK)return handler.name;archive.p->Release();archive.p=nullptr;if(state.cancelled)throw Error{L"Cancelled.",true};}
- fail(L"Cannot open a supported archive (invalid data, unsupported format, or incorrect password).");
+ fail(L"This archive could not be opened. It may need a password, be damaged, or be of a kind Fixmere does not know. Nothing was changed.");
 }
 std::wstring streamFilename(const std::wstring& source,const std::wstring& handler){if(handler!=L"gzip"&&handler!=L"bzip2"&&handler!=L"xz")return L"";auto p=fs::path(source);auto name=p.stem().wstring();auto ext=fold(p.extension().wstring());if(ext==L".TGZ"||ext==L".TBZ"||ext==L".TBZ2"||ext==L".TXZ")name+=L".tar";return name;}Result errorResult(const Error& e,const std::wstring& out){Result r;r.status=e.partial?Status::Partial:(e.cancelled?Status::Cancelled:Status::Failed);r.message=e.text;r.output=out;return r;}
 } // namespace
@@ -220,7 +221,7 @@ Result List(const std::wstring& source,const Options& o,std::vector<Entry>& entr
 } // namespace archive_engine
 namespace archive_engine { namespace {
 struct Decode final:IArchiveExtractCallback,ICryptoGetTextPassword {
- REFCOUNT State& state;const std::vector<Entry>& entries;std::wstring staging;Output* current=nullptr;UInt32 index=0;uint64_t finished=0;bool bad=false;std::wstring detail;
+ REFCOUNT State& state;const std::vector<Entry>& entries;std::wstring staging;Output* current=nullptr;UInt32 index=0;uint64_t finished=0;bool bad=false,locked=false;std::wstring detail;
  Decode(State& s,const std::vector<Entry>& e,const std::wstring& p):state(s),entries(e),staging(p){}
  ~Decode(){if(current)current->Release();}
  QI_BEGIN QI_ONE(IArchiveExtractCallback) QI_ONE(ICryptoGetTextPassword) QI_ONE(IProgress) if(id==IID_IUnknown){*out=static_cast<IArchiveExtractCallback*>(this);AddRef();return S_OK;} QI_END
@@ -235,18 +236,18 @@ struct Decode final:IArchiveExtractCallback,ICryptoGetTextPassword {
   }catch(const Error& e){bad=true;detail=e.text;return E_FAIL;}catch(...){bad=true;return E_FAIL;}}
  HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) throw() override{return state.cancelled?E_ABORT:S_OK;}
  HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 result) throw() override {
-  if(result!=NArchive::NExtract::NOperationResult::kOK){bad=true;detail=L" operation result "+std::to_wstring(result);}
+  if(result!=NArchive::NExtract::NOperationResult::kOK){bad=true;locked=locked||result==NArchive::NExtract::NOperationResult::kWrongPassword;detail=L" operation result "+std::to_wstring(result);}
   if(current){LARGE_INTEGER n{};if(!GetFileSizeEx(current->file.h,&n)||(entries[index].sizeKnown&&(uint64_t)n.QuadPart!=entries[index].size))bad=true;
    auto& time=entries[index].modified;if(state.options.preserveModified&&(time.dwLowDateTime||time.dwHighDateTime)&&!SetFileTime(current->file.h,nullptr,nullptr,&time))bad=true;
-   if(!FlushFileBuffers(current->file.h))bad=true;current->Release();current=nullptr;
+   current->Release();current=nullptr;
   }++finished;return bad?E_FAIL:S_OK;
  }
 };
 struct Source {Entry entry;std::wstring path;Handle lock;BY_HANDLE_FILE_INFORMATION identity{};};
-void gather(const std::wstring& path,const std::wstring& name,std::vector<Source>& sources,const Options& o) {
+void gather(const std::wstring& path,const std::wstring& name,std::vector<Source>& sources,const Options& o,uint64_t& links) {
  if(sources.size()>=o.limits.maxEntries)fail(L"Source entry limit exceeded.");Source s;s.path=path;s.lock=open(path);check(GetFileInformationByHandle(s.lock.h,&s.identity)!=0,L"Cannot inspect source.");s.entry.path=name;s.entry.directory=(s.identity.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;s.entry.size=s.entry.directory?0:((uint64_t)s.identity.nFileSizeHigh<<32)|s.identity.nFileSizeLow;s.entry.modified=s.identity.ftLastWriteTime;sources.push_back(std::move(s));
  if(sources.back().entry.directory){WIN32_FIND_DATAW data{};HANDLE f=FindFirstFileW((fs::path(path)/L"*").c_str(),&data);if(f==INVALID_HANDLE_VALUE){if(GetLastError()==ERROR_FILE_NOT_FOUND)return;fail(L"Cannot enumerate source directory.");}
-  try{do{if(wcscmp(data.cFileName,L".")==0||wcscmp(data.cFileName,L"..")==0)continue;gather((fs::path(path)/data.cFileName).wstring(),(fs::path(name)/data.cFileName).wstring(),sources,o);}while(FindNextFileW(f,&data));if(GetLastError()!=ERROR_NO_MORE_FILES)fail(L"Source directory enumeration failed.");FindClose(f);}catch(...){FindClose(f);throw;}}
+  try{do{if(wcscmp(data.cFileName,L".")==0||wcscmp(data.cFileName,L"..")==0)continue;if(FoundAttributes((fs::path(path)/data.cFileName).c_str(),data)&FILE_ATTRIBUTE_REPARSE_POINT){++links;continue;}gather((fs::path(path)/data.cFileName).wstring(),(fs::path(name)/data.cFileName).wstring(),sources,o,links);}while(FindNextFileW(f,&data));if(GetLastError()!=ERROR_NO_MORE_FILES)fail(L"Source directory enumeration failed.");FindClose(f);}catch(...){FindClose(f);throw;}}
 }
 struct Encode final:IArchiveUpdateCallback,ICryptoGetTextPassword2 {
  REFCOUNT State& state;std::vector<Source>& sources;uint64_t finished=0;bool bad=false;
@@ -282,6 +283,24 @@ DWORD destinationAttrs(const std::wstring& path) {
 }
 struct PlannedDirectory {std::wstring path;FILETIME modified{};Handle lock;bool created=false;};
 // The sorted paths put parents before descendants. Existing folders stay locked from preflight.
+// Everything staged reaches the disk once, just before the first destination file changes: the whole volume in one call
+// (needs administrator rights), else file by file on a few threads. False when any file could not be saved.
+bool flushStaged(const std::wstring& stage,const std::vector<std::wstring>& paths,State& state) {
+ wchar_t root[MAX_PATH]{};
+ if(GetVolumePathNameW(stage.c_str(),root,MAX_PATH)){
+  if(auto n=wcslen(root);n&&root[n-1]==L'\\')root[n-1]=0;
+  Handle volume(CreateFileW(root,GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr));
+  if(volume.h!=INVALID_HANDLE_VALUE&&FlushFileBuffers(volume.h))return true;
+ }
+ std::atomic<size_t> next{0};std::atomic<bool> good{true};
+ const auto work=[&](bool reports){for(size_t i;good&&!state.cancelled&&(i=next++)<paths.size();){
+  if(reports&&state.progress(state.written)!=S_OK)return;
+  Handle file(CreateFileW(paths[i].c_str(),GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
+  if(file.h==INVALID_HANDLE_VALUE||!FlushFileBuffers(file.h))good=false;
+ }};
+ std::vector<std::thread> helpers;try{for(int i=0;i<7;++i)helpers.emplace_back(work,false);}catch(...){} // fewer threads are only slower
+ work(true);for(auto& helper:helpers)helper.join();return good;
+}
 using DirectoryPlan=std::map<std::wstring,PlannedDirectory>;
 PlannedDirectory& planDirectory(const std::wstring& target,const std::wstring& parent,DirectoryPlan& directories) {
  std::vector<fs::path> pending;
@@ -330,8 +349,8 @@ bool rollbackDirectories(DirectoryPlan& directories) {
 Result Compress(const std::vector<std::wstring>& inputs,const std::wstring& output,Format format,const Options& o) {
  std::wstring dest=output;try{
   dest=absolute(output);if(inputs.empty())fail(L"No source files selected.");if(o.level>9)fail(L"Compression level must be between 0 and 9.");if(o.encryptNames&&(format!=Format::SevenZip||o.password.empty()))fail(L"Encrypted names require 7z format and a password.");
-  auto parents=lockParents(fs::path(dest).parent_path().wstring(),false);Handle approvedOutput;if(attrs(dest)!=INVALID_FILE_ATTRIBUTES){if(!o.replaceOutput)fail(L"Output exists; replacement must be explicitly approved.");approvedOutput=open(dest);}
-  std::vector<std::vector<Handle>> sourceParentLocks;std::vector<Source> sources;for(auto& input:inputs){auto p=absolute(input);if(within(dest,p))fail(L"Archive output cannot be inside or alias a selected source.");sourceParentLocks.push_back(lockParents(fs::path(p).parent_path().wstring(),false));gather(p,fs::path(p).filename().wstring(),sources,o);}
+  auto parents=lockParents(fs::path(dest).parent_path().wstring(),false);Handle approvedOutput;if(attrs(dest)!=INVALID_FILE_ATTRIBUTES){if(!o.replaceOutput)fail(L"There is already a file with this name. Choose another name, or choose to replace it.");approvedOutput=open(dest);}
+  std::vector<std::vector<Handle>> sourceParentLocks;std::vector<Source> sources;uint64_t links=0;for(auto& input:inputs){auto p=absolute(input);if(within(dest,p))fail(L"Archive output cannot be inside or alias a selected source.");sourceParentLocks.push_back(lockParents(fs::path(p).parent_path().wstring(),false));gather(p,fs::path(p).filename().wstring(),sources,o,links);}
   std::vector<Entry> entries;for(auto& s:sources)entries.push_back(s.entry);std::wstring error;if(!ValidateEntries(entries,o.limits,error))fail(error);
   // File IDs also catch hard-linked output aliases.
   if(approvedOutput.h!=INVALID_HANDLE_VALUE){BY_HANDLE_FILE_INFORMATION info{};GetFileInformationByHandle(approvedOutput.h,&info);for(auto& s:sources)if(info.dwVolumeSerialNumber==s.identity.dwVolumeSerialNumber&&info.nFileIndexHigh==s.identity.nFileIndexHigh&&info.nFileIndexLow==s.identity.nFileIndexLow)fail(L"Output aliases a source file.");}
@@ -354,7 +373,7 @@ Result Compress(const std::vector<std::wstring>& inputs,const std::wstring& outp
     fail(L"Atomic archive replacement failed (Windows error "+std::to_wstring(code)+L").");
    }
   }else{if(attrs(dest)!=INVALID_FILE_ATTRIBUTES)fail(L"Output appeared during compression; operation was not committed.");auto created=open(temp,GENERIC_READ|DELETE,FILE_SHARE_READ);renameHandle(created.h,dest);}
-  Result r;r.status=Status::Complete;r.items=sources.size();r.output=dest;r.message=L"Archive created.";return r;
+  Result r;r.status=Status::Complete;r.items=sources.size();r.skipped=links;r.output=dest;r.message=links?L"Archive created. Links are left out: "+std::to_wstring(links)+L".":L"Archive created.";return r;
  }catch(const Error& e){return errorResult(e,dest);}catch(...){return errorResult(Error{L"Archive creation failed; output was not changed."},dest);}
 }
 Result Extract(const std::wstring& source,const std::wstring& destination,const Options& o) {
@@ -363,7 +382,7 @@ Result Extract(const std::wstring& source,const std::wstring& destination,const 
   Module m(o);State state(o);Com<IInArchive>a;Com<Input>in;auto handler=openArchive(m,sourcePath,state,a,in);std::vector<Entry> entries;readEntries(a.p,entries,o,streamFilename(sourcePath,handler));uint64_t total=0;for(auto& e:entries)total+=e.size;
   ULARGE_INTEGER free{};check(GetDiskFreeSpaceExW(parent.c_str(),&free,nullptr,nullptr)!=0,L"Cannot check free space.");if(total>free.QuadPart)fail(L"Insufficient free space for extraction.");
   Stage stage(parent);auto data=(fs::path(stage.path)/L"data").wstring();check(CreateDirectoryW(data.c_str(),nullptr)!=0,L"Cannot create staging data directory.");
-  Com<Decode> callback;callback.p=new Decode(state,entries,data);if(state.progress(0)!=S_OK)throw Error{L"Cancelled.",true};state.phase=Phase::Extracting;auto hr=a->Extract(nullptr,(UInt32)-1,0,callback.p);if(state.cancelled)throw Error{L"Cancelled; destination files were not changed.",true};if(hr!=S_OK||callback->bad||callback->finished!=entries.size())fail(L"Archive decode or checksum failed; destination files were not changed. HRESULT="+std::to_wstring(hr)+L" callbacks="+std::to_wstring(callback->finished)+L" entries="+std::to_wstring(entries.size())+L" bad="+std::to_wstring(callback->bad)+L" "+callback->detail);
+  Com<Decode> callback;callback.p=new Decode(state,entries,data);if(state.progress(0)!=S_OK)throw Error{L"Cancelled.",true};state.phase=Phase::Extracting;auto hr=a->Extract(nullptr,(UInt32)-1,0,callback.p);if(state.cancelled)throw Error{L"Cancelled; destination files were not changed.",true};if(hr!=S_OK||callback->bad||callback->finished!=entries.size()){if(callback->locked)fail(state.options.password.empty()?L"This archive has a password. Type it and try again. Nothing was changed.":L"The password is not right. Nothing was changed.");fail(L"The archive could not be read: it is damaged, or the password is wrong. Nothing was changed. HRESULT="+std::to_wstring(hr)+L" callbacks="+std::to_wstring(callback->finished)+L" entries="+std::to_wstring(entries.size())+L" bad="+std::to_wstring(callback->bad)+L" "+callback->detail);}
   a->Close();
   // Validate every destination and collision before committing the first file.
   struct Planned {std::wstring source,target;Handle existing;};
@@ -386,6 +405,9 @@ Result Extract(const std::wstring& source,const std::wstring& destination,const 
    auto parents=lockParents(fs::path(file.source).parent_path().wstring(),false);
    writeZone(file.source,zone);
   }
+  std::vector<std::wstring> staged;for(const auto& file:plan){staged.push_back(file.source);if(!zone.empty()&&!lostZone)staged.push_back(file.source+zoneStream);}
+  if(!staged.empty()&&!flushStaged(stage.path,staged,state))fail(L"The extracted files could not be saved to the disk; destination files were not changed.");
+  if(state.progress(state.written)!=S_OK)throw Error{L"Cancelled; destination files were not changed.",true};
   state.phase=Phase::Committing;std::vector<Change> changes;changes.reserve(plan.size());
   const auto checkCancel=[&]{if(state.progress(state.written)!=S_OK)throw Error{L"Cancelled; changes were rolled back.",true};};
   try{

@@ -28,6 +28,8 @@ int main(){
  reset();e.act=act;int reads=0;e.read=[&]{if(++reads==2)throw std::runtime_error("x");return pc;};o=run(usb,steps,e);assert(!o.ok()&&!o.done&&acts==1);
  // What counts as "as planned": Windows' own reserve and a few MB of rounding do, another letter or file system does not.
  reset();const auto good=replay(usb.now,steps).result;auto seen=good;seen.parts[0].length-=4*MiB;assert(matches(good,seen));seen.parts[0].length-=8*MiB;assert(!matches(good,seen));seen=good;seen.parts[0].letter=L'L';assert(!matches(good,seen));seen=good;seen.parts[0].fs=L"FAT32";assert(!matches(good,seen));Block msr;msr.kind=Kind::Msr;seen=good;seen.parts.push_back(msr);assert(matches(good,seen));
+ {Step clean;clean.what=Do::Clean;reset();pc[1].now.style=Style::Mbr;e=Engine{};e.read=[&]{return pc;};e.act=[&](const Drive&,const Step& s){pc[1].now=after(pc[1].now,s);if(s.what==Do::Clean)pc[1].now.style=Style::Mbr;pc[1].layout=std::to_wstring(++version);return std::wstring();};
+  o=run(usb,{clean,init,make},e);assert(o.ok()&&o.done==3&&pc[1].now.parts.size()==1);} /* a USB stick is never blank after a clean: Windows writes an empty MBR */
  const auto text=record(usb,steps);assert(text.find(L"3. Grow One (K:) by 1 GB")!=std::wstring::npos&&text.find(L"30 GB")==std::wstring::npos&&text.find(L"32212254720 bytes")!=std::wstring::npos);
  std::cout<<"PASS partition engine rules: right disk, fresh reading before each step, whole plan checked first, stop, failure, unplugged, result checked\n";return 0;
 }

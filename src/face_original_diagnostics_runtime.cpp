@@ -332,7 +332,7 @@ std::vector<Check> burnProfile(Run& run,unsigned minutes,bool thermal,const Prog
  }
 
  // Temperatures: the processor through PawnIO when it is there, graphics and drives without a driver.
- temps::Processor processor;bool heat=false;int gpu=-1,disk=-1;
+ temps::Processor processor;bool heat=false;int gpu=-1;temps::DriveHeat disk;
  std::vector<int> coreHeat;temps::PackagePower packagePower;
 #ifdef FIXMERE_FACE_ENGINE_TEST
  if(!testing::realSensors)processor.why=L"no sensors in this test";else
@@ -367,8 +367,8 @@ std::vector<Check> burnProfile(Run& run,unsigned minutes,bool thermal,const Prog
    if(testing::fakeWatts>0)sample.packageWatts=testing::fakeWatts;
    if(testing::cpuCelsius>0){sample.cpu=testing::cpuCelsius+(underLoad?20:0);sample.hot=underLoad&&testing::cpuHot;}
 #endif
-   sample.gpu=gpu;sample.drive=disk;
-   live.temperatures(sample.cpu,sample.gpu,sample.drive);
+   sample.gpu=gpu;sample.drive=disk.celsius;sample.driveNvme=disk.nvme;
+   live.temperatures(sample.cpu,sample.gpu,sample.drive,sample.driveNvme);live.watts=sample.packageWatts>0?int(sample.packageWatts+0.5):-1;
    samples.push_back(sample);live.mhz=unsigned(sample.mhz);
    if(tick-lastMark>=2000){lastMark=tick;mark.updated=burnin::wallClock();mark.minutes=unsigned(whole.ms()/60000);mark.mhz=unsigned(sample.mhz);recorded=record.write(mark)&&recorded;}
   }};
@@ -474,7 +474,7 @@ std::vector<Check> burnProfile(Run& run,unsigned minutes,bool thermal,const Prog
    temperature.detail+="\r\nCPU at thermal limit: "+number(summary.hotShare,1)+"% of measured load samples (warning at 1% or higher).";
    if(processor.limit>0)temperature.detail+="\r\nCPU temperature headroom: "+number(processor.limit-summary.cpuPeak,0)+" C (warning within 5 C of the CPU limit).";
   }
-  temperature.detail+=summary.drivePeak>0?"\r\nDrive temperature: warning at 70 C or higher.":"\r\nDrive temperature: unavailable.";
+  temperature.detail+=summary.drivePeak>0?"\r\nDrive temperature: warning at "+std::to_string(burnin::driveWarn(summary.driveNvme))+" C or higher.":std::string("\r\nDrive temperature: unavailable.");
   if(summary.gpuPeak<=0)temperature.detail+="\r\nGraphics temperature: unavailable.";
   checks.push_back(temperature);}
  else if(summary.cpuPeak>0||summary.gpuPeak>0||summary.drivePeak>0)checks.push_back(temperature); // Stability: only when something was read

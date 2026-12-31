@@ -16,6 +16,7 @@
 #include "home_updates.hpp"
 #include "report_privacy.hpp"
 #include "fixmere_local.hpp"
+#include "local_time.hpp"
 #pragma comment(lib,"bcrypt.lib")
 
 namespace job_findings {
@@ -389,8 +390,9 @@ public:
   std::vector<detail::Entry> files;std::vector<std::wstring> folders;
   if(!detail::entries(root_,files,folders,true))return;
   std::uint64_t total=0;
-  std::vector<detail::Entry> kept;
+  std::vector<detail::Entry> kept,labels; // job.json names its folder's findings, so it stays as long as one of them does
   for(auto& e:files){
+   if(e.path.size()>9&&!_wcsicmp(e.path.c_str()+e.path.size()-9,L"\\job.json")){total+=e.bytes;labels.push_back(std::move(e));continue;}
    const bool stale=e.timeMs+keepMs<now||(e.temporary&&e.timeMs+60ull*60*1000<now);
    if(stale)DeleteFileW(e.path.c_str());
    else{total+=e.bytes;kept.push_back(std::move(e));}
@@ -399,6 +401,10 @@ public:
   for(const auto& e:kept){
    if(total<=capBytes)break;
    if(DeleteFileW(e.path.c_str()))total-=e.bytes;
+  }
+  for(const auto& e:labels)if(e.timeMs+keepMs<now){
+   const auto folder=e.path.substr(0,e.path.rfind(L'\\')+1);
+   if(std::none_of(kept.begin(),kept.end(),[&](const auto& k){return !k.path.compare(0,folder.size(),folder)&&GetFileAttributesW(k.path.c_str())!=INVALID_FILE_ATTRIBUTES;}))DeleteFileW(e.path.c_str());
   }
   for(const auto& f:folders)RemoveDirectoryW(f.c_str()); // only empty ones go
  }
@@ -556,8 +562,8 @@ inline std::vector<Finding> top(std::vector<Finding> findings,size_t count){
 // "2026-12-11 14:02", local time.
 inline std::wstring when(std::uint64_t ms){
  const auto ticks=(ms+11644473600000ull)*10000;
- FILETIME utc{DWORD(ticks),DWORD(ticks>>32)},local{};SYSTEMTIME t{};
- if(!FileTimeToLocalFileTime(&utc,&local)||!FileTimeToSystemTime(&local,&t))return L"?";
+ const FILETIME utc{DWORD(ticks),DWORD(ticks>>32)};SYSTEMTIME t{};
+ if(!localTime(utc,t))return L"?";
  wchar_t b[32];swprintf_s(b,L"%04u-%02u-%02u %02u:%02u",t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute);
  return b;
 }

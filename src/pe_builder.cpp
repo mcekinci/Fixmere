@@ -13,6 +13,7 @@
 #include <optional>
 #include <thread>
 #include "native_ui.hpp"
+#include "stay_awake.hpp"
 #include "ui_radio.hpp"
 #include "hive_chooser.hpp"
 #include "pe_builder_usb.hpp"
@@ -214,7 +215,7 @@ LRESULT CALLBACK revealFocus(HWND w,UINT m,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR)
  return DefSubclassProc(w,m,a,b);
 }
 POINT minimumSize(HWND w){
- RECT pixels{0,0,ui::d(680),ui::d(360)};
+ RECT pixels{0,0,ui::d(760),ui::d(360)}; /* narrower cuts the tile texts */
  const auto style=DWORD(GetWindowLongPtrW(w,GWL_STYLE)),ex=DWORD(GetWindowLongPtrW(w,GWL_EXSTYLE));
  using Adjust=BOOL(WINAPI*)(LPRECT,DWORD,BOOL,DWORD,UINT);
  static const auto adjust=reinterpret_cast<Adjust>(GetProcAddress(GetModuleHandleW(L"user32.dll"),"AdjustWindowRectExForDpi"));
@@ -283,16 +284,18 @@ void start(){
  resultUsb=toUsb;resultStick=stick;
  state=Running;cancel=false;card={};card.title=L"Building Fixmere PE";card.detail=L"Starting";card.indeterminate=true;card.showPercent=false;
  for(auto name:{L"Prepare",L"Service image",toUsb?L"Write stick":L"Write ISO",toUsb?L"Check stick":L"Check ISO"})card.steps.push_back({name,L"",progress_card::Queued});
+ stay_awake::set(true); /* no sleep in the middle of a stick */
  layout();
  worker=std::thread([chosen=source,folder=output,d=checked(drivers)?driverFolders():std::vector<fs::path>{},p=checked(pawnio),usb=toUsb,stick,keep=keepPaths()]{
   const HRESULT com=CoInitializeEx(nullptr,COINIT_MULTITHREADED);auto* o=new peb::Outcome(runBuild(chosen,folder,d,p,usb,stick,keep));if(SUCCEEDED(com))CoUninitialize();
   if(usbConnection)usbConnection->close();
   if(!PostMessageW(window,msgDone,0,reinterpret_cast<LPARAM>(o)))delete o;});}
 void finish(peb::Outcome* o){
+ stay_awake::set(false);
  if(worker.joinable())worker.join();usbConnection.reset();result=std::move(*o);delete o;state=Finished;card.indeterminate=false;card.itemPermille=-1;
  for(auto& s:card.steps)if(s.state==progress_card::Running)s.state=result.ok?progress_card::Done:progress_card::Failed;
  card.tone=result.ok?progress_card::Good:result.cancelled?progress_card::Warn:progress_card::Bad;card.title=L"Steps";card.detail=result.ok?L"All four steps finished.":result.stickErased?L"The stick was erased and is incomplete.":L"Nothing was published.";card.permille=result.ok?1000:-1;card.showPercent=false;
- progress_card::flashIfAway(window);if(closeWhenDone&&!result.stickErased){DestroyWindow(window);return;}closeWhenDone=false;layout();} // an erased stick stays on screen: it will not boot
+ progress_card::flashIfAway(window);if(closeWhenDone&&!result.stickErased){DestroyWindow(window);return;}closeWhenDone=false;layout();ui::announce(bannerBox,bannerHeadline().c_str());} // an erased stick stays on screen: it will not boot
 void showPreviewState(const std::wstring& which){
  if(which==L"running")start();
  else if(which==L"done"||which==L"error"){start();if(worker.joinable())worker.join();MSG m;while(PeekMessageW(&m,window,msgStep,msgDone,PM_REMOVE))if(m.message==msgStep)delete reinterpret_cast<std::wstring*>(m.lParam);else if(m.message==msgDone)delete reinterpret_cast<peb::Outcome*>(m.lParam);
@@ -339,7 +342,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
   for(HWND* t:{&drivers,&pawnio}){*t=CreateWindowExW(0,L"BUTTON",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,bodyWindow,(HMENU)INT_PTR(t==&drivers?idDrivers:idPawnio),nullptr,nullptr);SendMessageW(*t,WM_SETFONT,(WPARAM)ui::body,FALSE);ui::toggle(*t);}
   SetWindowTextW(drivers,L"Network drivers");SetWindowTextW(pawnio,L"CPU temperatures (PawnIO, installed only inside Fixmere PE when it starts)");
   driverChip=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,bodyWindow,(HMENU)idDriverChip,nullptr,nullptr);
-  driverText=ui::text(bodyWindow,L"",idDriverText,ui::captionFont,SS_PATHELLIPSIS);ui::secondary(driverText);pick=ui::button(bodyWindow,L"Choose folder...",idPick);found=ui::button(bodyWindow,L"Use found pack",idFound);
+  driverText=ui::text(bodyWindow,L"",idDriverText,ui::captionFont,SS_PATHELLIPSIS);ui::secondary(driverText);pick=ui::button(bodyWindow,L"Choose folder...",idPick);found=ui::button(bodyWindow,L"Use found pack",idFound);SetWindowPos(pawnio,found,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE); /* Tab follows the page: the CPU box stands below these buttons */
   note=ui::canvasText(bodyWindow,L"Fixmere never ships Windows files. The image is built from your own Windows for your own use. Do not share or redistribute it.",idNote,ui::captionFont);ui::secondary(note);
   summary=ui::canvasText(w,L"",idSummary,ui::captionFont,SS_ENDELLIPSIS);ui::secondary(summary);
   cardBox=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,bodyWindow,(HMENU)idCard,nullptr,nullptr);bannerBox=CreateWindowW(L"STATIC",L"",WS_CHILD|SS_OWNERDRAW,0,0,1,1,bodyWindow,(HMENU)idBanner,nullptr,nullptr);
@@ -361,8 +364,8 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
  case WM_DPICHANGED:ui::changeDpi(w,a,b);layout();return 0;
  case WM_COMMAND:if(LOWORD(a)!=idStick&&HIWORD(a)!=BN_CLICKED)return 0; /* BS_NOTIFY buttons also report focus: a click must not start and then cancel a build */
   switch(LOWORD(a)){
-  case idRecovery:case idAdk:if(state==Setup){choice=LOWORD(a)==idRecovery?0:2;detectSource();refresh();}return 0;
-  case idMedia:if(std::wstring folder;state==Setup&&hive_chooser::pickFolder(w,L"Choose a Windows 10 or 11 x64 USB stick, mounted ISO or its folder",folder)){choice=1;detectMedia(folder);refresh();}return 0;
+  case idRecovery:case idAdk:if(state==Setup){choice=LOWORD(a)==idRecovery?0:2;detectSource();refresh();layout();}return 0;
+  case idMedia:if(std::wstring folder;state==Setup&&hive_chooser::pickFolder(w,L"Choose a Windows 10 or 11 x64 USB stick, mounted ISO or its folder",folder)){choice=1;detectMedia(folder);refresh();layout();}return 0;
   case idIso:case idUsb:if(state==Setup){toUsb=LOWORD(a)==idUsb;if(toUsb)refreshSticks();refresh();layout();}return 0;
   case idChange:if(toUsb){if(state==Setup){refreshSticks();refresh();}return 0;}if(std::wstring folder;state==Setup&&hive_chooser::pickFolder(w,L"Choose where to save the ISO",folder)){output=folder;refresh();}return 0;
   case idPick:if(std::wstring folder;state==Setup&&hive_chooser::pickFolder(w,L"Choose a folder with network drivers (a Fixmere Network pack or your own .inf drivers)",folder)&&usePicked(folder,true)){peb::rememberDrivers(picked);refresh();layout();}return 0;
@@ -370,7 +373,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
   case idDrivers:case idPawnio:refresh();return 0;
   case idStick:if(HIWORD(a)==CBN_SELCHANGE)refresh();return 0;
   case idBuild:if(state==Setup)start();else if(state==Running&&!cancel){cancel=true;layout();}return 0;
-  case idOpen:if(result.ok){const auto args=L"/select,\""+result.iso.wstring()+L"\"";ShellExecuteW(w,nullptr,L"explorer.exe",args.c_str(),nullptr,SW_SHOWNORMAL);}return 0;
+  case idOpen:if(result.ok)ui::showInFolder(w,result.iso.wstring());return 0;
   case idCopy:if(result.ok&&OpenClipboard(w)){EmptyClipboard();const auto text=peb::widen(result.sha256);if(HGLOBAL g=GlobalAlloc(GMEM_MOVEABLE,(text.size()+1)*sizeof(wchar_t))){if(void* p=GlobalLock(g)){memcpy(p,text.c_str(),(text.size()+1)*sizeof(wchar_t));GlobalUnlock(g);if(!SetClipboardData(CF_UNICODETEXT,g))GlobalFree(g);}else GlobalFree(g);}CloseClipboard();SetWindowTextW(copyButton,L"Copied");}return 0;
   case idAgain:state=Setup;result={};SetWindowTextW(copyButton,L"Copy SHA-256");detectSource();if(toUsb)refreshSticks();refresh();layout();return 0;
   case idClose:PostMessageW(w,WM_CLOSE,0,0);return 0;}
@@ -381,6 +384,7 @@ LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::
  case msgPermille:card.indeterminate=false;card.permille=int(a);card.showPercent=true;InvalidateRect(cardBox,nullptr,FALSE);return 0;
  case msgDone:finish(reinterpret_cast<peb::Outcome*>(b));return 0;
  case WM_TIMER:if(a==1&&state==Running&&card.indeterminate){card.sweep=(card.sweep+12)%1000;InvalidateRect(cardBox,nullptr,FALSE);}return 0;
+ case WM_QUERYENDSESSION:return ui::endSession(w,state==Running,L"Fixmere PE Builder is still building. Stopping now can leave the USB stick unusable.");
  case WM_CLOSE:if(state==Running){cancel=true;closeWhenDone=true;layout();ui::notify(w,L"Fixmere PE Builder",L"The build stops after the current step.",L"The window closes when the working copy is cleaned up. If the stick was already erased, the window stays open to say so.",TD_INFORMATION_ICON);return 0;}break;
  case WM_DEVICECHANGE:
   if(usbConnection)usbConnection->deviceChange(a,b);

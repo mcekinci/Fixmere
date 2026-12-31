@@ -69,7 +69,6 @@ Apps/startup-process/process-provider/provider_tests.cpp
 Apps/startup-process/process-ui/action_tests.cpp
 Apps/startup-process/process-ui/clipboard_tests.cpp
 Apps/startup-process/process-ui/connections_tests.cpp
-Apps/startup-process/process-ui/controller-before-completion.hpp
 Apps/startup-process/process-ui/controller.hpp
 Apps/startup-process/process-ui/controller_tests.cpp
 Apps/startup-process/process-ui/details_tests.cpp
@@ -207,7 +206,9 @@ FixmereFiles/src/archive_engine.cpp
 FixmereFiles/src/archive_engine.hpp
 FixmereFiles/src/archive_ui.hpp
 FixmereFiles/src/checksum_list.hpp
+FixmereFiles/src/cloud_files.hpp
 FixmereFiles/src/computer_location.hpp
+FixmereFiles/src/copy_everything.hpp
 FixmereFiles/src/core.cpp
 FixmereFiles/src/file_commands.cpp
 FixmereFiles/src/filesystem_root.hpp
@@ -223,6 +224,7 @@ FixmereFiles/src/os_display_name.hpp
 FixmereFiles/src/production_report.hpp
 FixmereFiles/src/progress_math.hpp
 FixmereFiles/src/raid_probe.cpp
+FixmereFiles/src/recycle.hpp
 FixmereFiles/src/rename_pattern.hpp
 FixmereFiles/src/selftest.cpp
 FixmereFiles/src/session_codec.hpp
@@ -230,6 +232,7 @@ FixmereFiles/src/settings.cpp
 FixmereFiles/src/settings.hpp
 FixmereFiles/src/shell_integration.cpp
 FixmereFiles/src/shell_integration.hpp
+FixmereFiles/src/speed_trace.hpp
 FixmereFiles/src/storage_model.hpp
 FixmereFiles/src/suite_model.hpp
 FixmereFiles/src/system_overview.cpp
@@ -240,6 +243,11 @@ FixmereFiles/src/toolkit.hpp
 FixmereFiles/src/tools.cpp
 FixmereFiles/src/tools.hpp
 FixmereFiles/src/transfer.cpp
+FixmereFiles/src/info_window.hpp
+FixmereFiles/src/transfer_conflict.hpp
+FixmereFiles/src/transfer_details.hpp
+FixmereFiles/src/transfer_history.hpp
+FixmereFiles/src/transfer_review.hpp
 FixmereFiles/src/ui_layout.hpp
 FixmereFiles/src/ui_theme.hpp
 FixmereFiles/src/view_layout.hpp
@@ -252,6 +260,7 @@ FixmereFiles/tests/computer_location_test.cpp
 FixmereFiles/tests/folder_compare_test.cpp
 FixmereFiles/tests/icon_pixels_test.cpp
 FixmereFiles/tests/inspection_filter_test.cpp
+FixmereFiles/tests/list_speed_test.cpp
 FixmereFiles/tests/name_patterns_test.cpp
 FixmereFiles/tests/navigation_model_test.cpp
 FixmereFiles/tests/production_report_test.cpp
@@ -288,6 +297,7 @@ build-disk-image-clone.cmd
 build-driver-diagnostic.cmd
 build-driver-tests.cmd
 build-file-manager.cmd
+build-fixmere_apps.cmd
 build-native-ui-tests.cmd
 build-network-rescue.cmd
 build-review-native.cmd
@@ -312,15 +322,23 @@ release-notes/0.9.9.4.txt
 release-notes/0.9.9.5.txt
 resources/app-icons.rc
 # Never export resources/update_signing_key.private
+resources/app-logos.png
 resources/build_version.hpp
 resources/update_public_key.hpp
 resources/update_public_key.inc
+src/error_text.hpp
+src/fixmere_apps.cpp
+src/fixmere_apps_core.hpp
+src/fixmere_apps_list.hpp
+src/stay_awake.hpp
 src/update_crypto.hpp
 src/update_install.hpp
 src/update_dialog.hpp
 tools/release/update_sign.cpp
 tools/release/build-update-sign.cmd
 tests/astra_other_home_tests.cpp
+tests/fixmere_apps_tests.cpp
+tests/stay_awake_tests.cpp
 tests/update_install_tests.cpp
 tests/test_update_release.py
 resources/driver-packages/Intel-WiFi-24.80.0.2.json
@@ -338,6 +356,9 @@ src/crash_dump_readiness.hpp
 resources/icons/analyzer.svg
 tests/astra_nice_home_tests.cpp
 tests/astra_nice_setup_tests.cpp
+resources/icons/apps.ico
+resources/icons/apps.png
+resources/icons/apps.svg
 resources/icons/cleaner.ico
 resources/icons/cleaner.png
 resources/icons/cleaner.svg
@@ -515,8 +536,6 @@ resources/kernel32-x86.def
 resources/licenses/DejaVu.txt
 resources/pawnio/COPYING-driver.txt
 resources/pawnio/COPYING-modules.txt
-resources/runtime/DISK-IMAGE-CLONE.md
-resources/runtime/WINDOWS-RECOVERY.md
 resources/runtime/Fixmere-Help.html
 resources/publisher_identity.hpp
 resources/root.manifest
@@ -589,6 +608,7 @@ src/pe_builder.cpp
 src/pe_builder_core.hpp
 src/pe_builder_iso.hpp
 src/pe_builder_service.hpp
+src/local_time.hpp
 src/pe_builder_usb.hpp
 src/pe_hub.cpp
 src/pe_keyboard.hpp
@@ -627,6 +647,7 @@ src/fixmere_latency_analysis.hpp
 src/fixmere_latency_core.hpp
 src/fixmere_latency_graph.hpp
 src/fixmere_latency_trace.hpp
+src/graph_line.hpp
 src/fixmere_home.cpp
 src/fixmere_job.cpp
 src/fixmere_local.hpp
@@ -750,6 +771,7 @@ tests/fixmere_latency_analysis_tests.cpp
 tests/fixmere_latency_core_tests.cpp
 tests/fixmere_latency_trace_check.cpp
 tests/fixmere_latency_ui_tests.cpp
+tests/graph_line_tests.cpp
 tests/fixmere_job_tests.cpp
 tests/fixmere_preferences_tests.cpp
 tests/fixmere_session_tests.cpp
@@ -778,6 +800,7 @@ tools/pe/build-hub.cmd
 tools/pe/build-pe-builder.cmd
 tools/pe/README.md
 tools/pe/repack-pe.py
+tools/make_app_list.py
 tools/pe_binary.py
 tools/prepare_network_driver_catalog.py
 tools/reconstruction/inspect_pe.py
@@ -835,6 +858,7 @@ release-notes/0.9.9.6.txt
 release-notes/0.9.9.7.txt
 release-notes/0.9.9.8.txt
 release-notes/0.9.9.9.txt
+release-notes/1.0.0.txt
 src/brand_migration.hpp
 src/partition_core.hpp
 src/partition_disk.hpp
@@ -848,3 +872,7 @@ tests/partition_engine_tests.cpp
 tests/partition_ui_tests.cpp
 tests/test_bridge.py
 winpe/Fixmere.script
+tests/shared_ui_tests.cpp
+tests/test_load_flags.py
+tools/release/check-load-flags.py
+tests/fixmere_uninstaller_ui_tests.cpp

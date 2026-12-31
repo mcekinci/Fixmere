@@ -24,6 +24,32 @@ static void reviewSafety() {
             nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
         check(bool(file), "create inert uninstaller stand-in");
     }
+    {
+        namespace live = fixmere_uninstaller_live;
+        Program row; row.name = L"Fixture"; row.source = Source::HKLM64; row.key = L"Fixture"; row.uninstall = L"\"" + command.executable + L"\"";
+        check(live::stillInstalled(row, {row}), "a cancelled uninstaller leaves the program installed");
+        check(!live::stillInstalled(row, {}), "a program that left the list is removed");
+        auto gone = row; gone.uninstall = L"\"" + (folder / L"gone.exe").wstring() + L"\"";
+        check(!live::stillInstalled(gone, {gone}), "an entry left behind without its uninstaller is a leftover");
+        check(live::uninstallerMissing(gone), "no uninstaller and no folder on a ready drive is a broken entry");
+        const DWORD drives = GetLogicalDrives();
+        for (wchar_t letter = L'Z'; letter > L'D'; --letter) if (!(drives & (1u << (letter - L'A')))) {
+            auto away = row; away.uninstall = std::wstring(1, letter) + L":\\App\\uninstall.exe"; away.location = std::wstring(1, letter) + L":\\App";
+            check(!live::uninstallerMissing(away), "a program on a disconnected drive is not a broken entry");
+            break;
+        }
+        Program once; once.source = Source::HKCU; once.uninstall = L"rundll32.exe dfshim.dll,ShArpMaintain App.application, Culture=neutral";
+        const auto run = live::command(once, false);
+        // A 32-bit build on 64-bit Windows is sent to SysWOW64, so the path check refuses every System32 program there; Fixmere starts its 64-bit build on such a PC.
+        const bool redirected = sizeof(void*) == 4 && live::os64();
+        check((redirected || live::available(run)) && run.executable == live::systemExe(L"rundll32.exe") && run.arguments.find(L"dfshim.dll,ShArpMaintain") != std::wstring::npos, "a ClickOnce program can be removed");
+        once.uninstall = L"rundll32.exe other.dll,Entry";
+        check(!live::available(live::command(once, false)), "other bare rundll32 commands stay refused");
+        check(live::xmlText(L"A &amp; B &lt;C&gt; &amp;lt;") == L"A & B <C> &lt;", "publisher names are decoded once");
+        const auto reg = (folder / L"keys.reg").wstring();
+        check(fixmere_uninstaller_journal::detail::exportRegistry(reg, {fixmere_uninstaller_journal::Kind::RegistryKey, L"HKCU\\Software\\Tool [x64]"}, {{}}), "square brackets in a key name are saved");
+        DeleteFileW(reg.c_str());
+    }
     // The directory chain may be inaccessible in a restricted test session.
     // Exercise the dialog warning and file sharing separately with an inert leaf.
     auto pin = std::make_shared<secure_launch::Pin>();
@@ -40,6 +66,142 @@ static void reviewSafety() {
         "reviewed uninstaller denies deletion");
     pin.reset();
     check(fs::remove(command.executable) && fs::remove(folder), "review pin releases the test file");
+}
+
+// Remove and restore on real data: only a key and a folder of this process, both gone at the end, also after a failed check.
+namespace journalTest {
+using namespace fixmere_uninstaller_journal;
+using namespace fixmere_uninstaller_journal::detail;
+static std::wstring key, folder;
+static Target file{fixmere_uninstaller_journal::Kind::File, L"", L"", 0, L""};
+static std::vector<std::wstring> fileRecord;
+
+static void cleanup() {
+    std::wstring why;
+    if (fileRecord.size() > 6 && !fileRecord[6].empty() && GetFileAttributesW(file.path.c_str()) == INVALID_FILE_ATTRIBUTES)
+        restoreFile(file, fileRecord[6], why); // a failed check must not leave the test file in the Recycle Bin
+    if (!key.empty()) RegDeleteTreeW(HKEY_CURRENT_USER, key.c_str());
+    std::error_code error;
+    if (!folder.empty()) std::filesystem::remove_all(folder, error);
+}
+
+static std::vector<std::wstring> recordFor(const Target& target) {
+    return {Version, L"pending", std::to_wstring(static_cast<unsigned>(target.kind)), target.path, target.value,
+            std::to_wstring(target.view), L"", L"test"};
+}
+
+static std::vector<std::wstring> contents(const std::wstring& path) {
+    Key opened;
+    std::vector<SavedKey> saved;
+    std::vector<std::wstring> packed;
+    size_t budget = 1 << 20;
+    if (openRegistryPath(HKEY_CURRENT_USER, path, KEY_READ, 0, nullptr, opened) && snapshot(opened.value, {}, 0, nullptr, saved, budget))
+        packRegistry(saved, packed);
+    return packed;
+}
+
+static void set(const std::wstring& path, const wchar_t* name, DWORD type, const void* data, DWORD size) {
+    HKEY opened = nullptr;
+    check(RegCreateKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &opened, nullptr) == ERROR_SUCCESS &&
+          RegSetValueExW(opened, name, 0, type, static_cast<const BYTE*>(data), size) == ERROR_SUCCESS, "write test registry value");
+    RegCloseKey(opened);
+}
+
+static void registry(const BYTE (&binary)[8]);
+static void files(const BYTE (&binary)[8]);
+
+static void run() {
+    if (!IsUserAnAdmin()) { std::puts("SKIP remove and restore: undo records need administrator rights"); return; }
+    wchar_t temp[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, temp);
+    const auto own = L"FixmereTest-" + std::to_wstring(GetCurrentProcessId());
+    folder = std::filesystem::path(temp).append(own).wstring();
+    check(CreateDirectoryW(folder.c_str(), nullptr) != FALSE, "create journal test folder");
+    std::atexit(cleanup);
+    key = L"Software\\" + own;
+    const BYTE binary[] = {0, 1, 0, 255, 128, 13, 10, 0};
+    // A sandboxed process (an app's own registry view) has no registry transactions: run this test from a normal terminal.
+    const Handle transaction(CreateTransaction(nullptr, nullptr, 0, 0, 0, 0, nullptr));
+    Key software;
+    if (RegOpenKeyTransactedW(HKEY_CURRENT_USER, L"Software", 0, KEY_QUERY_VALUE, &software.value, transaction.value, nullptr) == ERROR_RM_NOT_ACTIVE)
+        std::puts("SKIP registry remove and restore: this process has no registry transactions");
+    else registry(binary);
+    files(binary);
+}
+
+static void registry(const BYTE (&binary)[8]) {
+    std::wstring why;
+    const auto app = key + L"\\App";
+    const wchar_t list[] = L"one\0two \x0130\0";
+    set(app, L"", REG_SZ, L"", sizeof(wchar_t));
+    set(app, L"Data", REG_BINARY, binary, sizeof(binary));
+    set(app, L"Nothing", REG_BINARY, binary, 0);
+    set(app + L"\\Sub\\Deep", L"List", REG_MULTI_SZ, list, sizeof(list));
+    const auto before = contents(app);
+    check(!before.empty(), "read the test key");
+    const Target tree{fixmere_uninstaller_journal::Kind::RegistryKey, L"HKCU\\" + app, L"", 0, registryIdentity(L"HKCU\\" + app, 0)};
+    auto record = recordFor(tree);
+    check(!removeRegistry(tree, folder + L"\\missing\\1.undo", record, why) && contents(app) == before, "a key stays when its backup cannot be saved");
+    record = recordFor(tree);
+    check(removeRegistry(tree, folder + L"\\1.undo", record, why) && contents(app).empty(), "a key is removed with its subkeys");
+    std::vector<std::wstring> loaded;
+    check(load(folder + L"\\1.undo", loaded), "the registry backup reads back");
+    check(restoreRegistry(tree, loaded, why) && contents(app) == before, "a key comes back byte for byte");
+    BYTE read[16]{};
+    DWORD size = sizeof(read), type = 0;
+    check(RegGetValueW(HKEY_CURRENT_USER, app.c_str(), L"Data", RRF_RT_ANY, &type, read, &size) == ERROR_SUCCESS &&
+          type == REG_BINARY && size == sizeof(binary) && !std::memcmp(read, binary, size), "binary data is the same");
+    check(!restoreRegistry(tree, loaded, why) && contents(app) == before, "restore does not overwrite a key that exists");
+
+    const wchar_t command[] = L"C:\\App\\app.exe";
+    set(app, L"Run", REG_SZ, command, sizeof(command));
+    const Target value{fixmere_uninstaller_journal::Kind::RegistryValue, L"HKCU\\" + app, L"Run", 0, command};
+    const auto with = contents(app);
+    record = recordFor(value);
+    check(!removeRegistry(value, folder + L"\\missing\\2.undo", record, why) && contents(app) == with, "a value stays when its backup cannot be saved");
+    record = recordFor(value);
+    check(removeRegistry(value, folder + L"\\2.undo", record, why) && contents(app) == before, "only the value is removed");
+    check(load(folder + L"\\2.undo", loaded) && restoreRegistry(value, loaded, why), "the value is restored");
+    auto after = contents(app), wanted = with;
+    std::sort(after.begin(), after.end());
+    std::sort(wanted.begin(), wanted.end());
+    check(after == wanted, "the value is the same"); // Windows may list the values in another order
+    std::puts("PASS Fixmere Uninstaller remove and restore: registry key and value");
+}
+
+static void files(const BYTE (&binary)[8]) {
+    std::wstring why;
+    std::vector<std::wstring> loaded;
+    BYTE read[16]{};
+    file.path = folder + L"\\app data.bin";
+    {
+        const Handle made(CreateFileW(file.path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr));
+        DWORD written = 0;
+        check(WriteFile(made.value, binary, sizeof(binary), &written, nullptr) && written == sizeof(binary), "create the test file");
+    }
+    file.expected = fileIdentity(file.path);
+    const auto exists = [] { return GetFileAttributesW(file.path.c_str()) != INVALID_FILE_ATTRIBUTES; };
+    fileRecord = recordFor(file);
+    check(!removeFile(file, folder + L"\\missing\\3.undo", fileRecord, why) && exists(), "a file stays when its record cannot be saved");
+    auto changed = file;
+    changed.expected += L"0";
+    check(!removeFile(changed, folder + L"\\3.undo", fileRecord, why) && exists(), "a file that changed after review stays");
+    fileRecord = recordFor(file);
+    if (!removeFile(file, folder + L"\\3.undo", fileRecord, why)) {
+        check(exists(), "a file that could not be recycled stays");
+        std::printf("NOTE: Windows did not recycle the test file (%ls)\n", why.c_str());
+        check(false, "a file is removed to the Recycle Bin");
+    }
+    check(!exists() && load(folder + L"\\3.undo", loaded) && loaded.size() > 6 && !loaded[6].empty(), "a file is removed and recorded");
+    check(restoreFile(file, loaded[6], why) && exists(), "a file is restored");
+    {
+        const Handle back(CreateFileW(file.path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
+        DWORD got = 0;
+        check(ReadFile(back.value, read, sizeof(read), &got, nullptr) && got == sizeof(binary) && !std::memcmp(read, binary, got), "the file is the same");
+    }
+    check(!restoreFile(file, loaded[6], why) && exists(), "restore does not overwrite a file that exists");
+    std::puts("PASS Fixmere Uninstaller remove and restore: file");
+}
 }
 
 // Store apps: the Get-AppxPackage line, names, safe commands, what is hidden or never offered, and no leftover scan.
@@ -75,6 +237,7 @@ static void storeApps() {
 
 int main() {
     reviewSafety();
+    journalTest::run();
     Command store;
     store.store = true;
     static int launchCalls = 0;
@@ -252,6 +415,7 @@ int main() {
         check(judge(driver, signalsFor(driver, facts, {})).level == Level::None, "drivers are never worth a look");
         Program trial = later; trial.name = L"Acme Studio Trial"; trial.installDate = L"20261210";
         check(judge(trial, signalsFor(trial, facts, {})).reason == L"Trial version", "trial wording");
+        check(hasWord(L"tool (trial) 3", L"trial") && !hasWord(L"industrial designer", L"trial") && !hasWord(L"trials rising", L"trial"), "trial is matched as a word");
 
         Program spotify; spotify.store = true; spotify.name = L"Spotify"; spotify.publisher = L"Spotify AB";
         spotify.key = L"Store\\SpotifyAB.SpotifyMusic_1.0.0.0_x86__zpdnekdrzrea0";

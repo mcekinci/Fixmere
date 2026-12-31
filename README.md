@@ -5,13 +5,13 @@
 Fixmere Home brings together Windows diagnostics, maintenance and recovery tools for x64 and x86. Open Fixmere.exe from the complete portable package, or start Fixmere after installing it with Setup.
 
 - **Fixmere Files** copies and compares files in two panes.
-- **Fixmere Disk** captures, verifies and restores disk images, clones disks, and reports drive health.
+- **Fixmere Disk** captures, verifies and restores disk images, clones disks, manages partitions, and reports drive health.
 - **Windows Recovery** inspects offline Windows installations and offers reviewed repairs.
 - **Fixmere Network** (formerly Network Rescue) scans adapters and matches Windows drivers and technician-built packs. A scan installs nothing.
 - **WDIAG**, **Fixmere Sensors**, **Fixmere Crash Analyzer**, **Fixmere Latency** and **Fixmere Monitor** cover hardware diagnostics, live sensors, crash dumps, latency and running processes.
-- **Fixmere Startup**, **Fixmere Cleaner**, **Fixmere Uninstaller**, **Fixmere Repair** and **Fixmere Privacy** cover startup, temporary files, uninstall review, Windows repairs and privacy settings.
+- **Fixmere Startup**, **Fixmere Cleaner**, **Fixmere Uninstaller**, **Fixmere Apps**, **Fixmere Repair** and **Fixmere Privacy** cover startup, temporary files, uninstall review, installing common programs, Windows repairs and privacy settings.
 
-> **Public beta.** Fixmere is in active development (0.9.x). Try it on a test PC
+> **Before you start.** Try Fixmere on a test PC
 > first, and keep a backup before you capture, restore or clone a disk or repair
 > boot files. Please report problems and ideas in
 > [Issues](https://github.com/mcekinci/Fixmere/issues).
@@ -56,8 +56,8 @@ Checks are off in Fixmere PE.
 Public releases ship no bundled drivers. Fixmere Network uses the drivers already in Windows
 and driver packs you build or add yourself:
 
-- **Build offline driver pack** downloads signed drivers directly from the Microsoft
-  Update Catalog. Home can offer this on first start. **Update driver pack** reuses
+- **Driver pack**, then **Update pack**, downloads signed drivers directly from the
+  Microsoft Update Catalog. Home can offer this on first start. A later update reuses
   unchanged packages.
 - For a single adapter, Fixmere Network can show exact matches in the Catalog and download the
   one you choose.
@@ -143,5 +143,5 @@ python tools/prepare_network_driver_catalog.py --cab path\to\driver.cab --output
 ## License
 
 Free and open source (MIT); third-party components under their own licences, see
-THIRD-PARTY-NOTICES.txt. Copyright (c) 2026 [mcekinci](https://github.com/mcekinci).
-See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+[NOTICE](NOTICE) (it ships as THIRD-PARTY-NOTICES.txt). Copyright (c) 2026 [mcekinci](https://github.com/mcekinci).
+See [LICENSE](LICENSE).

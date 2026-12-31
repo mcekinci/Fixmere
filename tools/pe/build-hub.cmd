@@ -12,5 +12,5 @@ cd /d "%~dp0..\.."
 call tools\release\build-identity.cmd
 rc /nologo /I resources %FIXMERE_IDENTITY_RC% /D FIXMERE_APP_ICON=\"icons/winpe.ico\" /D FIXMERE_PE_STARTER /D FIXMERE_ICON_GALLERY /D "FIXMERE_APP_NAME=\"Fixmere PE Hub\"" /fo "%FIXMERE_HUB_WORK%\pe-hub.res" resources\app-icons.rc
 if errorlevel 1 exit /b 2
-cl /nologo /utf-8 /std:c++17 /MT /EHsc /O2 /W4 %FIXMERE_IDENTITY_CL% /Fo"%FIXMERE_HUB_WORK%\pe-hub.obj" src\pe_hub.cpp "%FIXMERE_HUB_WORK%\pe-hub.res" /link /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%FIXMERE_HUB_OUTPUT%"
+cl /nologo /utf-8 /std:c++17 /MT /EHsc /O2 /W4 %FIXMERE_IDENTITY_CL% /Fo"%FIXMERE_HUB_WORK%\pe-hub.obj" src\pe_hub.cpp "%FIXMERE_HUB_WORK%\pe-hub.res" /link /dependentloadflag:0x800 /subsystem:windows /manifest:embed /manifestuac:"level='asInvoker' uiAccess='false'" /out:"%FIXMERE_HUB_OUTPUT%"
 exit /b %errorlevel%

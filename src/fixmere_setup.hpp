@@ -19,7 +19,7 @@ using legacy_install::SetupLock;
 using legacy_install::previousFileList;
 static HWND win,titleText,subText,banner,pathLabel,pathBox,changeButton,startBox,desktopBox,openBox,settingsBox,delaysBox,retainedText,listText,primary,secondary;
 static int phase=0; /* 0 choose, 1 working, 2 finished */static int tone=2;static std::wstring note,root,testRoot;static bool quiet=false,removing=false,succeeded=false;
-static bool finishing=false,retryIntegration=false,recovered=false;
+static bool finishing=false,retryIntegration=false,recovered=false,wrongFolder=false; // wrongFolder: nothing was started, another folder can be entered
 static unsigned long long installedBytes=0;
 static std::wstring cleanupWarning,stagedWorker;
 static bool workerCleanupReady=false;
@@ -103,7 +103,7 @@ static bool canRegisterHere(){
  case RegistrationOwner::Elsewhere:{
   std::wstring recorded;
   registeredFolder(recorded);
-  note=L"Fixmere is registered in "+recorded+L". Use that folder or Uninstall Fixmere from Apps & features first.";break;}
+  wrongFolder=true;note=L"Fixmere is registered in "+recorded+L". Use that folder or Uninstall Fixmere from Apps & features first.";break;}
  case RegistrationOwner::Unknown:
   note=L"Setup could not check Fixmere's Apps & features entry. Repair or remove the existing entry before trying again.";break;
  }
@@ -200,6 +200,18 @@ static bool holdInstall(const std::wstring& path,secure_launch::DirectoryChain& 
  if(safe)return true;
  held=secure_launch::DirectoryChain();
  return (!create||Directory(path))&&held.open(path);
+}
+/* Outside Program Files the folder may have been prepared by somebody else. An empty one is made anew. One with files must
+   already belong to Administrators inside: an owner can always change the rights again. */
+static bool takeFolder(const std::wstring& path,secure_launch::DirectoryChain& held){
+ held=secure_launch::DirectoryChain();
+ const bool empty=RemoveDirectoryW(path.c_str())!=FALSE;
+ if((!empty&&GetLastError()!=ERROR_DIR_NOT_EMPTY)||(empty&&!secure_launch::createProtectedDirectory(path))||
+    !held.open(path)||!Protect(path)){
+  note=L"Setup could not limit who can change the install folder. Choose another folder, or Program Files.";return false;
+ }
+ if(protectedContents(path))return true;
+ note=L"Files in the install folder may belong to another user. Choose a new or empty folder, or Program Files.";return false;
 }
 static bool handoffPreviousInstall(){
  std::wstring oldRoot;
@@ -317,13 +329,13 @@ static void beginFinishing(){
  Text(L"Finishing Setup...");
 }
 static bool Install(bool shortcuts,bool onDesktop){
- retryIntegration=recovered=false;
+ retryIntegration=recovered=wrongFolder=false;
  cleanupWarning.clear();
  if(native==3){note=L"Fixmere runs on x64 and x86 Windows. This PC has an ARM processor.";return false;}
  wchar_t full[MAX_PATH]{};
  const auto length=GetFullPathNameW(root.c_str(),MAX_PATH,full,nullptr);
  if(root.size()<4||(testRoot.empty()&&root.size()>120)||root[1]!=L':'||root[2]!=L'\\'||!length||length>=MAX_PATH||root!=full){
-  note=L"Choose a folder on a local drive, with a path of at most 120 characters.";return false;
+  wrongFolder=true;note=L"Choose a folder on a local drive, with a path of at most 120 characters.";return false;
  }
  const SetupLock lock;
  if(!lock.acquired()){note=L"Close the other Fixmere Setup or uninstaller, then try again.";return false;}
@@ -342,7 +354,7 @@ static bool Install(bool shortcuts,bool onDesktop){
  const auto legacyOwnership=root+L"\\"+previousFileList;
  secure_launch::DirectoryChain held;
  bool safe=false;
- if(!holdInstall(root,held,true,safe)){note=L"Setup could not open or create this folder. Choose another folder, or Program Files.";return false;}
+ if(!holdInstall(root,held,true,safe)){wrongFolder=true;note=L"Setup could not open or create this folder. Choose another folder, or Program Files.";return false;}
  // An uninstall leaves its staged copy (.fixmere-uninstall-{GUID}.exe) for the next restart; once it has exited the copy can go now.
  // Only in a Fixmere folder or one holding nothing else: a folder Setup is about to refuse is left untouched.
  WIN32_FIND_DATAW stale{};
@@ -354,14 +366,12 @@ static bool Install(bool shortcuts,bool onDesktop){
   FindClose(found);
  }
  if(!inPlace&&!EmptyOrFixmere(root,install_plan::fileList)&&install_plan::entry(install_plan::workPath(root))!=install_plan::Entry::Directory){
-  note=L"The install folder already holds other files. Choose a new or empty folder, or Program Files.";return false;
+  wrongFolder=true;note=L"The install folder already holds other files. Choose a new or empty folder, or Program Files.";return false;
  }
  if(inPlace&&(!safe||install_plan::entry(root+L"\\.waymark-setup")!=install_plan::Entry::Missing)){
   note=L"Finish the previous Setup or restore its folder permissions, then try again.";return false;
  }
- if(!safe&&testRoot.empty()&&!UnderProgramFiles(root)&&!Protect(root)){
-  note=L"Setup could not limit who can change the install folder. Choose another folder, or Program Files.";return false;
- }
+ if(!safe&&testRoot.empty()&&!UnderProgramFiles(root)&&!takeFolder(root,held))return false;
  if(install_plan::entry(install_plan::workPath(root)+L"\\moves")==install_plan::Entry::File)beginFinishing();
  switch(install_plan::recover(root)){
  case install_plan::Recovery::Restored:
@@ -616,7 +626,10 @@ static void Go(){wchar_t path[MAX_PATH*2]{};GetWindowTextW(pathBox,path,MAX_PATH
    if(succeeded)finishPreviousIntegration(true);
   }
  }else succeeded=removing?Uninstall(settings,delays):Install(shortcuts,onDesktop);
- finishing=false;phase=2;Settle(succeeded);
+ finishing=false;
+ if(!succeeded&&!removing&&!retryIntegration&&!recovered&&wrongFolder){
+  phase=0;Announce(2,note);Layout();SetFocus(pathBox);SendMessageW(pathBox,EM_SETSEL,0,-1);return;}
+ phase=2;Settle(succeeded);
  Announce((retryIntegration||!cleanupWarning.empty()||recovered)?2:succeeded?1:3,note);Layout();SetFocus(primary);
  if(succeeded&&!removing&&open)ShellExecuteW(nullptr,nullptr,(root+L"\\"+target(install_plan::shortcuts()[0])).c_str(),nullptr,root.c_str(),SW_SHOWNORMAL);}
 static LRESULT CALLBACK Window(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT painted=0;ui::paintSurface(w,m,painted))return painted;switch(m){
@@ -638,6 +651,7 @@ static LRESULT CALLBACK Window(HWND w,UINT m,WPARAM a,LPARAM b){if(LRESULT paint
  case WM_DPICHANGED:ui::changeDpi(w,a,b);Layout();return 0;
  case WM_SETTINGCHANGE:if(!ui::settingsChanged(a,b))return 0;[[fallthrough]];case WM_THEMECHANGED:case WM_SYSCOLORCHANGE:if(primary&&secondary){ui::changeDpi(w,MAKELONG(ui::dpi,ui::dpi),0);Layout();}return 0; // High Contrast and theme changes while open
  case WM_COMMAND:if(HIWORD(a)!=BN_CLICKED)return 0;if(LOWORD(a)==31&&phase==0)Browse();else if(LOWORD(a)==40){if(phase==0||(phase==2&&(retryIntegration||recovered)))Go();else if(phase==2)DestroyWindow(w);}else if(LOWORD(a)==41||LOWORD(a)==IDCANCEL)SendMessageW(w,WM_CLOSE,0,0);return 0;
+ case WM_QUERYENDSESSION:return ui::endSession(w,phase==1,L"Fixmere Setup is still changing the installed files.");
  case WM_CLOSE:if(phase==1){if(!finishing)canceled=true;return 0;}DestroyWindow(w);return 0;
  case WM_DESTROY:win=nullptr;PostQuitMessage(0);return 0;}return DefWindowProcW(w,m,a,b);}
 // Window title "Fixmere - Setup" / "Fixmere - Uninstall"; header "Install Fixmere" / "Uninstall Fixmere". The window is created hidden.
@@ -649,10 +663,10 @@ static bool Build(){ui::awareness();INITCOMMONCONTROLSEX c{sizeof(c),ICC_STANDAR
  banner=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,win,(HMENU)20,nullptr,nullptr);
  pathLabel=ui::text(win,L"Install to",3,ui::strong);pathBox=CreateWindowExW(0,L"EDIT",root.c_str(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,0,0,1,1,win,(HMENU)30,nullptr,nullptr);SendMessageW(pathBox,WM_SETFONT,(WPARAM)ui::body,FALSE);ui::field(pathBox);changeButton=ui::button(win,L"Change...",31);
  auto box=[&](const wchar_t*label,int id,bool on){HWND c=CreateWindowW(L"BUTTON",label,WS_CHILD|WS_TABSTOP|BS_AUTOCHECKBOX,0,0,1,1,win,(HMENU)(INT_PTR)id,nullptr,nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)ui::body,FALSE);SendMessageW(c,BM_SETCHECK,on?BST_CHECKED:BST_UNCHECKED,0);ui::toggle(c);return c;};
- startBox=box(L"Start menu shortcuts for five tools and the uninstaller",32,true);desktopBox=box(L"Desktop shortcut",33,false);openBox=box(L"Open Fixmere when setup finishes",34,true);settingsBox=box(L"Also forget Fixmere settings and saved folder locations",35,false);
+ startBox=box(L"Create Start menu shortcuts for five tools and the uninstaller",32,true);desktopBox=box(L"Desktop shortcut",33,false);openBox=box(L"Open Fixmere when setup finishes",34,true);settingsBox=box(L"Also forget Fixmere settings and saved folder locations",35,false);
  delaysBox=box((L"Start "+std::to_wstring(delayed)+(delayed==1?L" delayed program":L" delayed programs")+L" together with Windows again").c_str(),38,true);
  retainedText=ui::text(win,L"Findings, repair history and downloaded driver packs are kept.",37);ui::secondary(retainedText);
- listText=ui::text(win,(L"✓  Program files in "+root+L"\r\n✓  Start menu and desktop shortcuts\r\n✓  Apps & features entry").c_str(),36);
+ listText=ui::text(win,(L"These are removed:\r\n✓  Program files in "+root+L"\r\n✓  Start menu and desktop shortcuts\r\n✓  Apps & features entry").c_str(),36);
  bootui::job=progress_card::Card();bootui::job.permille=0;bootui::view=CreateWindowExW(0,L"STATIC",L"Setup progress",WS_CHILD|SS_OWNERDRAW,0,0,1,1,win,(HMENU)(INT_PTR)bootui::viewId,nullptr,nullptr);
  primary=ui::button(win,L"Install",40,true);secondary=ui::button(win,L"Cancel",41);
  if(removing)Announce(1,L"Your images, reports and activity logs are kept");else Announce(0,L"Choose where to install Fixmere and which shortcuts to create.");

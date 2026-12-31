@@ -68,7 +68,7 @@ inline void select(HWND window,State& state){
  stop(window,state,L"Reading window details...");
  const auto details=snapshot(target,window,point);
  if(details.empty()){
-  SetWindowTextW(state.status,L"No inspectable window was selected. Try Pick window again.");
+  SetWindowTextW(state.status,target&&GetAncestor(target,GA_ROOT)==window?L"That is this window. Choose Pick window, then point at another one.":L"No window could be read there. Choose Pick window and try again.");
   return;
  }
  SetWindowTextW(state.details,details.c_str());EnableWindow(state.copy,TRUE);

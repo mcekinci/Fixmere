@@ -521,7 +521,7 @@ inline bool exportRegistry(const std::wstring& file, const Target& target, const
     std::wstring text = L"\ufeffWindows Registry Editor Version 5.00\r\n";
     for (const auto& key : saved) {
         const auto path = key.relativePath.empty() ? base : base + L"\\" + key.relativePath;
-        if (path.find_first_of(L"\r\n[]") != std::wstring::npos) return false;
+        if (path.find_first_of(L"\r\n") != std::wstring::npos) return false;
         text += L"\r\n[" + path + L"]\r\n";
         for (const auto& value : key.values) {
             if (value.name.find_first_of(L"\r\n") != std::wstring::npos) return false;

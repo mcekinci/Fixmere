@@ -78,6 +78,14 @@ static void checkVolume(const Vol&m,uint64_t length,const wchar_t*name,const cha
  f.read=memRead(v);std::vector<unsigned char> out(v.size());check(snapshotReads([](uint64_t,void*,size_t){return size_t(0);},{f})(0,out.data(),out.size())==out.size(),why);
  const std::vector<unsigned char> zero(512,0);for(size_t s=0;s<want.size();++s)same=same&&(want[s]?std::equal(out.begin()+s*512,out.begin()+s*512+512,v.begin()+s*512):std::equal(out.begin()+s*512,out.begin()+s*512+512,zero.begin()));check(same,why);}
 static bool refuses(std::vector<unsigned char> v,uint64_t length,std::function<size_t(uint64_t,void*,size_t)> custom=nullptr){Frozen f;f.length=length;bool threw=false;try{fatUsed(custom?custom:memRead(v),f);}catch(const std::exception&){threw=true;}return threw&&f.cluster==0&&f.used.empty();}
+// The disk inside a dynamic VHD, read as the format describes it: footer copy, header, block table, blocks.
+static std::vector<unsigned char> vhdDisk(const std::vector<unsigned char>& v){
+ auto be=[&](size_t at,int n){uint64_t x=0;for(int i=0;i<n;++i)x=(x<<8)|v.at(at+size_t(i));return x;};
+ if(v.size()<2048||memcmp(v.data(),"conectix",8)||be(60,4)!=3||be(16,8)!=512||memcmp(v.data()+512,"cxsparse",8))return {};
+ std::vector<unsigned char> d(size_t(be(48,8)),0);const size_t table=size_t(be(528,8)),block=size_t(be(544,4));
+ if(be(540,4)!=(d.size()+block-1)/block)return {};
+ for(size_t i=0;i*block<d.size();++i){const auto sector=be(table+i*4,4);if(sector==0xffffffff)continue;const size_t from=size_t(sector)*512+512,n=(std::min)(block,d.size()-i*block);if(from+block>v.size())return {};std::copy_n(v.begin()+ptrdiff_t(from),n,d.begin()+ptrdiff_t(i*block));}
+ return d;}
 int main(){bool extentSkip=false;try{checkObservedLayout();
  {STORAGE_DEVICE_NUMBER other{FILE_DEVICE_DISK,3,0},source{FILE_DEVICE_DISK,1,0},cd{FILE_DEVICE_CD_ROM,1,0};
   check(!live::sourceExtentQueryRequired(other,sizeof(other),1)&&!live::sourceExtentQueryRequired(cd,sizeof(cd),1),"a volume on another disk or a CD without extents does not block a live copy");
@@ -148,6 +156,7 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
   check(physical::capacityLabel(1000204886016ull)==L"1.0 TB"&&physical::capacityLabel(500107862016ull)==L"500.1 GB","decimal sizes as drive makers print them");
   check(physical::capacityLabel(999960000000ull)==L"1.0 TB"&&physical::capacityLabel(999940000000ull)==L"999.9 GB","a size that rounds to 1000.0 GB prints in TB");}
  {std::vector<physical::Part> parts(3);parts[0].start=1ull<<20;parts[1].start=2ull<<20;parts[2].start=(3ull<<20)+512;check(physical::alignmentNote(parts)==L" Alignment: partition 3 does not start on a 1 MB boundary; on an SSD that can slow it down.","a misaligned partition is named in the report");
+  {auto msr=parts;msr[2].kind=L"MSR";check(physical::alignmentNote(msr).find(L"slow")==std::wstring::npos,"the reserved partition holds no files, so it is not warned about");}
   parts[2].start=4ull<<20;check(physical::alignmentNote(parts)==L" Alignment: all 3 partitions start on 1 MB boundaries.","aligned partitions are confirmed");}
  {std::vector<physical::Part> image(2),target(3);image[0].start=1ull<<20;image[0].length=10ull<<20;image[1].start=11ull<<20;image[1].length=5ull<<20;
   target[0]=image[0];target[1].start=11ull<<20;target[1].length=6ull<<20;target[2].start=20ull<<20;target[2].length=1ull<<20;
@@ -264,7 +273,8 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
    const auto full=live::fileRuns(path,cluster);uint64_t mapped=0;for(const auto& r:full.runs)mapped+=r.count;
    check(!full.missing&&mapped==16,"a hidden system file's complete allocation has verified VCNs");
    const auto alias=std::wstring(path)+L".link";
-   check(CreateHardLinkW(alias.c_str(),path,nullptr)!=FALSE,"create a second name for the scratch file");Cleanup removeAlias{alias.c_str()};
+   const bool linked=CreateHardLinkW(alias.c_str(),path,nullptr)!=FALSE;if(!linked)std::cerr<<"CreateHardLinkW error "<<GetLastError()<<'\n';
+   check(linked,"create a second name for the scratch file");Cleanup removeAlias{alias.c_str()};
    check(live::fileRuns(path,cluster).runs.empty(),"files with another hard link are never eligible");
    check(live::fileRuns(std::wstring(path)+L".missing",cluster).missing,"a missing file can be distinguished from an unverified file");
    }
@@ -354,9 +364,10 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
     for(auto f:{sdst,swhole,image::resumePartial(sdst),image::journalPath(sdst)})DeleteFileW(f.c_str());}
    for(auto f:{rsrc,rdst,whole,partial,journalFile})DeleteFileW(f.c_str());wimg::testThreads()=0;}
   {auto vhd=base+L".vhd";DeleteFileW(vhd.c_str());auto ex=image::exportVhd(dst,stop,progress);auto v=readAll(vhd);
-   bool same=ex.success&&v.size()==disk.size()+512&&std::equal(disk.begin(),disk.end(),v.begin())&&!memcmp(v.data()+disk.size(),"conectix",8);
-   uint32_t sum=0;for(size_t i=disk.size();i<v.size();++i)if(i<disk.size()+64||i>=disk.size()+68)sum+=v[i];const uint32_t stored=(uint32_t(v[disk.size()+64])<<24)|(uint32_t(v[disk.size()+65])<<16)|(uint32_t(v[disk.size()+66])<<8)|v[disk.size()+67];
-   check(same&&stored==~sum&&ex.sha256==made.sha256,"export as VHD: the disk bytes, then a valid fixed-VHD footer; read back against the image SHA-256");
+   bool same=ex.success&&vhdDisk(v)==disk&&v.size()>=1024&&!memcmp(v.data(),v.data()+v.size()-512,512);
+   uint32_t sum=0;for(size_t i=0;i<512;++i)if(i<64||i>=68)sum+=v[i];const uint32_t stored=(uint32_t(v[64])<<24)|(uint32_t(v[65])<<16)|(uint32_t(v[66])<<8)|v[67];
+   check(same&&stored==~sum&&ex.sha256==made.sha256,"export as VHD: a dynamic VHD whose blocks give the disk bytes, with the same valid footer at both ends");
+   check(!(GetFileAttributesW(vhd.c_str())&FILE_ATTRIBUTE_SPARSE_FILE),"the VHD is not a sparse file, which Windows refuses to mount");
    check(!image::exportVhd(dst,stop,progress).success&&GetFileAttributesW((vhd+L".partial").c_str())==INVALID_FILE_ATTRIBUTES,"an existing VHD is never replaced, and no partial file is left");
    const BYTE id[16]{};auto f=image::vhdFooter(127ull<<20,0,id);check(f[56]==0x03&&f[57]==0xFB&&f[58]==15&&f[59]==17,"VHD geometry follows the specification (127 MiB: 1019 cylinders, 15 heads, 17 sectors)");
    DeleteFileW(vhd.c_str());}
@@ -366,7 +377,7 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
    auto h=std::make_shared<image::Handle>(CreateFileW(sparse.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));auto r=wimg::open(h->h);
    check(sm.success&&reads==3&&r&&r->header.version==3&&r->unusedChunk(0)&&!r->hashed(0)&&r->index[0].stored==0&&sm.sha256==image::hex(want.finish())&&sm.sha256!=made.sha256&&sm.message.find(L"chunk checksum")!=std::wstring::npos,"a capture with a free map skips the free chunk and hashes the others with their chunk numbers");
    auto vr=image::verifyImage(sparse,L"",stop,progress);auto ex=image::exportVhd(sparse,stop,progress);auto v=readAll(vhd);
-   check(vr.success&&vr.sha256==sm.sha256&&vr.message.find(L"Data SHA-256")!=std::wstring::npos&&ex.success&&v.size()==disk.size()+512&&std::equal(disk.begin(),disk.end(),v.begin()),"Verify and VHD export of a version-3 image skip the free chunk and still match");
+   check(vr.success&&vr.sha256==sm.sha256&&vr.message.find(L"Data SHA-256")!=std::wstring::npos&&ex.success&&vhdDisk(v)==disk,"Verify and VHD export of a version-3 image skip the free chunk and still match");
    h.reset();DeleteFileW(vhd.c_str());DeleteFileW(sparse.c_str());}
   {auto h=std::make_shared<image::Handle>(CreateFileW(dst.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));auto e=physical::imageEndpoint(h,dst,4096);auto s=e.state();check(s.bytes==disk.size()&&s.logical==512,"a .wimg restores with its own size and sector size");std::vector<unsigned char> back(disk.size());check(e.read(0,back.data(),back.size())==back.size()&&back==disk,"a .wimg decodes to the exact disk bytes");}
   auto broken=file;broken[wimg::HeaderBytes+100]^=0x40;write(dst,broken);auto bad=image::verifyImage(dst,L"",stop,progress);check(!bad.success&&bad.message.find(L"damaged")!=std::wstring::npos,"one flipped byte is reported as a damaged chunk");
@@ -431,7 +442,7 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
   Frozen f;f.start=mib;f.length=m.v.size();f.read=[&](uint64_t off,void*p,size_t n){deviceBytes+=n;return raw(mib+off,p,n);};check(std::wstring(fatUsed(f.read,f))==L"FAT32","the stick parses as FAT32");deviceBytes=0;
   const std::vector<Frozen> fv{f};auto read=snapshotReads(raw,fv);image::Hooks hooks;hooks.compression=wimg::Medium;hooks.unused=[fv](uint64_t o,uint64_t n){return allFree(fv,o,n);};auto at=std::make_shared<uint64_t>(0);
   auto reads=std::make_shared<int>(0);hooks.read=[read,at,reads](HANDLE,void*b,DWORD n,DWORD*got){++*reads;auto r=read(*at,b,n);*at+=r;*got=DWORD(r);return r==n?TRUE:FALSE;};hooks.readAt=[read](HANDLE,ULONGLONG off,void*b,DWORD n){return read(off,b,n)==n;};hooks.seek=[at](HANDLE,ULONGLONG off){*at=off;};
-  std::atomic<bool> stop{false};image::Progress progress;auto made=image::copy(src,dst,stop,progress,hooks);check(made.success,"capture of the FAT32 stick");
+  std::atomic<bool> stop{false};image::Progress progress;auto made=image::copy(src,dst,stop,progress,hooks);if(!made.success)std::wcerr<<L"The capture said: "<<made.message<<L" (Windows error "<<made.error<<L")\n";check(made.success,"capture of the FAT32 stick");
   const auto want=usedMap(m,m.v.size());const size_t sectors=disk.size()/512,perChunk=wimg::ChunkBytes/512;std::vector<bool> skip(sectors/perChunk,true);
   for(size_t s=0;s<sectors;++s){const bool inVolume=s>=2048&&s<2048+want.size();if(!inVolume||want[s-2048])skip[s/perChunk]=false;}
   auto h=std::make_shared<image::Handle>(CreateFileW(dst.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));auto r=wimg::open(h->h);check(r&&r->header.version==3,"the image has free chunks (version 3)");
@@ -444,9 +455,9 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
   bool exact=true;for(size_t s=0;s<sectors&&exact;++s){const auto b=t.target.begin()+s*512;exact=skip[s/perChunk]?std::all_of(b,b+512,[](unsigned char c){return c==0x5a;}):std::equal(b,b+512,expect.begin()+s*512);}
   check(exact,"restore writes used data and zeros in partly used chunks, and leaves wholly free chunks alone");
   Frozen g;g.length=m.v.size();std::vector<unsigned char> volume(t.target.begin()+mib,t.target.begin()+mib+m.v.size());check(std::wstring(fatUsed(memRead(volume),g))==L"FAT32"&&g.used==f.used,"the restored volume parses to the same map");
-  {auto vhd=image::fs::path(dst).replace_extension(L".vhd").wstring();DeleteFileW(vhd.c_str());auto ex=image::exportVhd(dst,stop,progress);image::Handle in(CreateFileW(vhd.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));std::vector<unsigned char> v(disk.size());DWORD got=0;
-   check(ex.success&&in.valid()&&ReadFile(in.h,v.data(),DWORD(v.size()),&got,nullptr)&&got==v.size()&&v==expect&&ex.sha256==made.sha256,"a version-3 image exports to a VHD whose bytes equal the decoded disk");in.close();DeleteFileW(vhd.c_str());}
-  h.reset();h2.reset();for(auto&p:{src,dst})DeleteFileW(p.c_str());}
+  {auto vhd=image::fs::path(dst).replace_extension(L".vhd").wstring();DeleteFileW(vhd.c_str());auto ex=image::exportVhd(dst,stop,progress);image::Handle in(CreateFileW(vhd.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));std::vector<unsigned char> v(in.valid()?size_t(wimg::fileSize(in.h)):0);DWORD got=0;
+   check(ex.success&&in.valid()&&ReadFile(in.h,v.data(),DWORD(v.size()),&got,nullptr)&&got==v.size()&&vhdDisk(v)==expect&&ex.sha256==made.sha256,"a version-3 image exports to a VHD whose bytes equal the decoded disk");in.close();DeleteFileW(vhd.c_str());}
+  r.reset();h.reset();h2.reset();e={};for(auto&p:{src,dst})check(DeleteFileW(p.c_str())!=FALSE,"the FAT capture files are removed"); /* a leftover fails a later run that gets the same process number */}
  {// compatibility: a real version-2 image from build 2026.11.12.1 (free chunks stored as Unused with a CRC and hashed as zeros) still verifies, restores and exports
   wchar_t dir[MAX_PATH]{};GetTempPathW(MAX_PATH,dir);auto old=std::wstring(dir)+L"fixmere-v2-"+std::to_wstring(GetCurrentProcessId())+L".wimg";const std::wstring sha=L"81b370ae575ae1299c68e346f641ad037d63b4c139a3a07fe3a22d37f2587abf";
   {image::Handle out(CreateFileW(old.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,0,nullptr));DWORD wrote=0;check(out.valid()&&WriteFile(out.h,fat32V2Image,DWORD(sizeof(fat32V2Image)),&wrote,nullptr)&&wrote==sizeof(fat32V2Image),"write the version-2 fixture");}
@@ -454,7 +465,7 @@ int main(){bool extentSkip=false;try{checkObservedLayout();
   check(checked.success&&checked.sha256==sha&&checked.message.find(L"Disk SHA-256")!=std::wstring::npos&&checked.message.find(L"Data SHA-256")==std::wstring::npos,"a version-2 image verifies against its recorded SHA-256 and is described as a Disk SHA-256");
   auto h=std::make_shared<image::Handle>(CreateFileW(old.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));auto e=physical::imageEndpoint(h,old,512);auto a=e.state();Fixture t;t.target.assign(size_t(a.bytes),0x5a);t.b.bytes=t.target.size();auto d=t.endpoint(true);
   auto restored=clone<image::Sha256>(e,d,a,t.b,t.cancel,[](uint64_t,uint64_t,unsigned){},false,{},true);check(e.hashFree&&restored.success&&restored.sha256==sha,"restoring a version-2 image reports the whole-disk SHA-256 recorded in it");
-  h.reset();auto vhd=image::fs::path(old).replace_extension(L".vhd").wstring();DeleteFileW(vhd.c_str());auto ex=image::exportVhd(old,stop,progress);check(ex.success&&ex.sha256==sha,"a version-2 image exports to a VHD");DeleteFileW(vhd.c_str());DeleteFileW(old.c_str());}
+  h.reset();auto vhd=image::fs::path(old).replace_extension(L".vhd").wstring();DeleteFileW(vhd.c_str());auto ex=image::exportVhd(old,stop,progress);check(ex.success&&ex.sha256==sha,"a version-2 image exports to a VHD");DeleteFileW(vhd.c_str());e={};check(DeleteFileW(old.c_str())!=FALSE,"the version-2 fixture is removed");}
  {// compare before write: a destination that already holds the bytes is read, not rewritten; any doubt means write. 3 chunks and a short last one.
   const size_t size=3*4*1024*1024+3*512,mib4=4u<<20;auto setup=[&](Fixture&f){f.source.resize(size);for(size_t i=1024;i<size;++i)f.source[i]=static_cast<unsigned char>(i*13+(i>>12));f.target=f.source;f.a.bytes=f.b.bytes=size;};
   auto none=[](uint64_t,uint64_t,unsigned){};const auto npos=std::wstring::npos;

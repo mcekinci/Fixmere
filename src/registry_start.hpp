@@ -28,7 +28,7 @@ inline void layout(HWND w,State& s){
  ui::place(ui::brandControl,24,16,40,40);ui::place(s.title,80,12,width-104,34);ui::place(s.intro,80,48,width-104,22);
  ui::card(w,24,88,width-48,(std::max)(60,actions-88-28));
  ui::place(s.list,36,100,width-72,(std::max)(36,actions-88-52));ui::place(s.empty,44,108,width-88,(std::max)(30,actions-88-68));
- const int openWidth=MulDiv(ui::fitButton(s.open),96,int(ui::dpi))+24;
+ const int openWidth=ui::fitButton(s.open);
  ui::place(s.open,24,actions,openWidth,36);ui::place(s.other,24+openWidth+12,actions,180,36);
  ui::actionBar(w,actions-12);ui::laidOut(w);}
 inline LRESULT CALLBACK proc(HWND w,UINT m,WPARAM a,LPARAM b){

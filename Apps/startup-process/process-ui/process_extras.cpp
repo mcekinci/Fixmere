@@ -68,28 +68,32 @@ bool readCrashes(std::map<std::wstring,Crashes>& out){
  out.clear();
  const std::wstring query=L"*[System[Provider[@Name='Application Error' or @Name='Application Hang'] and (EventID=1000 or EventID=1002) and TimeCreated[timediff(@SystemTime) <= "+std::to_wstring(static_cast<unsigned long long>(verdicts::CrashDays)*86400000ull)+L"]]]";
  const EVT_HANDLE results=EvtQuery(nullptr,L"Application",query.c_str(),EvtQueryChannelPath|EvtQueryReverseDirection);if(!results)return false;
- // Event, program, faulting module. Both events name their data; the render context refuses positional Data[n] (error 15001).
- LPCWSTR paths[]={L"Event/System/EventID",L"Event/EventData/Data[@Name='AppName']",L"Event/EventData/Data[@Name='ModuleName']"};
- const EVT_HANDLE values=EvtCreateRenderContext(3,paths,EvtRenderContextValues);if(!values){EvtClose(results);return false;}
+ // Windows 11 names the event data, Windows 10 does not, so it is read by its place: the program first, the faulting module fourth (event 1000).
+ LPCWSTR paths[]={L"Event/System/EventID"};
+ const EVT_HANDLE values=EvtCreateRenderContext(1,paths,EvtRenderContextValues),user=EvtCreateRenderContext(0,nullptr,EvtRenderContextUser);
+ if(!values||!user){if(values)EvtClose(values);if(user)EvtClose(user);EvtClose(results);return false;}
  // Modules are counted case-insensitively (the log writes ntdll.dll and NTDLL.DLL); the first spelling seen is shown.
  std::map<std::wstring,std::map<std::wstring,std::pair<int,std::wstring>>> modules;std::vector<BYTE> buffer(4096);int seen=0;EVT_HANDLE events[64];DWORD got=0;
  while(seen<2000&&EvtNext(results,64,events,1000,0,&got)){
   for(DWORD i=0;i<got;++i){
-   DWORD used=0,count=0;bool ok=EvtRender(values,events[i],EvtRenderEventValues,static_cast<DWORD>(buffer.size()),buffer.data(),&used,&count)!=FALSE;
-   if(!ok&&GetLastError()==ERROR_INSUFFICIENT_BUFFER){buffer.resize(used);ok=EvtRender(values,events[i],EvtRenderEventValues,static_cast<DWORD>(buffer.size()),buffer.data(),&used,&count)!=FALSE;}
-   const auto* v=reinterpret_cast<const EVT_VARIANT*>(buffer.data());
-   if(ok&&count>=3&&v[0].Type==EvtVarTypeUInt16&&v[1].Type==EvtVarTypeString&&v[1].StringVal&&*v[1].StringVal){
-    const auto program=verdicts::lower(v[1].StringVal);
-    if(v[0].UInt16Val==1000){++out[program].crashes;if(v[2].Type==EvtVarTypeString&&v[2].StringVal&&*v[2].StringVal){auto& m=modules[program][verdicts::lower(v[2].StringVal)];++m.first;if(m.second.empty())m.second=v[2].StringVal;}}
-    else if(v[0].UInt16Val==1002)++out[program].hangs;
+   DWORD count=0;const auto render=[&](EVT_HANDLE context){DWORD used=0;count=0;
+    if(EvtRender(context,events[i],EvtRenderEventValues,static_cast<DWORD>(buffer.size()),buffer.data(),&used,&count))return true;
+    if(GetLastError()!=ERROR_INSUFFICIENT_BUFFER)return false;
+    buffer.resize(used);return EvtRender(context,events[i],EvtRenderEventValues,static_cast<DWORD>(buffer.size()),buffer.data(),&used,&count)!=FALSE;};
+   const auto value=[&](DWORD at){return reinterpret_cast<const EVT_VARIANT*>(buffer.data())+at;};
+   const auto textAt=[&](DWORD at)->std::wstring{return at<count&&value(at)->Type==EvtVarTypeString&&value(at)->StringVal?value(at)->StringVal:L"";};
+   const unsigned id=render(values)&&count&&value(0)->Type==EvtVarTypeUInt16?value(0)->UInt16Val:0u;
+   if(id&&render(user))if(const auto program=verdicts::lower(textAt(0));!program.empty()){
+    if(id==1000){++out[program].crashes;if(const auto module=textAt(3);!module.empty()){auto& m=modules[program][verdicts::lower(module)];++m.first;if(m.second.empty())m.second=module;}}
+    else if(id==1002)++out[program].hangs;
    }
    EvtClose(events[i]);++seen;
   }
  }
  // EvtNext ends with ERROR_NO_MORE_ITEMS when the log was read to the end; a timeout or failure leaves the counts short.
- if(seen<2000&&GetLastError()!=ERROR_NO_MORE_ITEMS){EvtClose(values);EvtClose(results);out.clear();return false;}
+ if(seen<2000&&GetLastError()!=ERROR_NO_MORE_ITEMS){EvtClose(values);EvtClose(user);EvtClose(results);out.clear();return false;}
  for(const auto& [program,list]:modules){int best=0;for(const auto& [key,n]:list)if(n.first>best){best=n.first;out[program].module=n.second;}}
- EvtClose(values);EvtClose(results);return true;
+ EvtClose(values);EvtClose(user);EvtClose(results);return true;
 }
 struct Reader::State {PDH_HQUERY query=nullptr;PDH_HCOUNTER engine=nullptr,pagesIn=nullptr,idle=nullptr,transfer=nullptr;bool ok=false,primed=false;
  std::set<std::uint64_t> gpus;std::vector<Adapter> adapters;ULONGLONG crashesAt=0;bool crashesRead=false;std::map<std::wstring,Crashes> crashes;};
@@ -111,10 +115,12 @@ static void connections(Reading& out){
  const auto table=[](ULONG family,auto read,auto visit)->bool{DWORD size=0;if(read(nullptr,&size,FALSE,family)!=ERROR_INSUFFICIENT_BUFFER)return false;for(int tries=0;tries<3;++tries){std::vector<BYTE> buffer(size+1024);size=static_cast<DWORD>(buffer.size());const auto status=read(buffer.data(),&size,FALSE,family);if(status==NO_ERROR){visit(buffer.data());return true;}if(status!=ERROR_INSUFFICIENT_BUFFER)return false;}return false;};
  const auto tcp=[](PVOID b,PDWORD s,BOOL o,ULONG f){return GetExtendedTcpTable(b,s,o,f,TCP_TABLE_OWNER_PID_ALL,0);};const auto udp=[](PVOID b,PDWORD s,BOOL o,ULONG f){return GetExtendedUdpTable(b,s,o,f,UDP_TABLE_OWNER_PID,0);};
  const auto add=[&](DWORD pid,DWORD state,unsigned short port,bool listening){auto& n=out.net[pid];if(state==MIB_TCP_STATE_ESTAB)++n.established;if(listening){++n.listening;if(std::find(n.ports.begin(),n.ports.end(),port)==n.ports.end()&&n.ports.size()<32)n.ports.push_back(port);}};
+ // Windows hands ports from 49152 up to programs that only send, so those are not a service waiting for callers.
+ const auto udpPort=[&](DWORD pid,unsigned short port){add(pid,0,port,port<49152);};
  bool any=table(AF_INET,tcp,[&](BYTE* b){auto t=reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(b);for(DWORD i=0;i<t->dwNumEntries;++i){const auto& r=t->table[i];add(r.dwOwningPid,r.dwState,ntohs(static_cast<u_short>(r.dwLocalPort)),r.dwState==MIB_TCP_STATE_LISTEN);}});
  any=table(AF_INET6,tcp,[&](BYTE* b){auto t=reinterpret_cast<MIB_TCP6TABLE_OWNER_PID*>(b);for(DWORD i=0;i<t->dwNumEntries;++i){const auto& r=t->table[i];add(r.dwOwningPid,r.dwState,ntohs(static_cast<u_short>(r.dwLocalPort)),r.dwState==MIB_TCP_STATE_LISTEN);}})||any;
- any=table(AF_INET,udp,[&](BYTE* b){auto t=reinterpret_cast<MIB_UDPTABLE_OWNER_PID*>(b);for(DWORD i=0;i<t->dwNumEntries;++i)add(t->table[i].dwOwningPid,0,ntohs(static_cast<u_short>(t->table[i].dwLocalPort)),true);})||any;
- any=table(AF_INET6,udp,[&](BYTE* b){auto t=reinterpret_cast<MIB_UDP6TABLE_OWNER_PID*>(b);for(DWORD i=0;i<t->dwNumEntries;++i)add(t->table[i].dwOwningPid,0,ntohs(static_cast<u_short>(t->table[i].dwLocalPort)),true);})||any;
+ any=table(AF_INET,udp,[&](BYTE* b){auto t=reinterpret_cast<MIB_UDPTABLE_OWNER_PID*>(b);for(DWORD i=0;i<t->dwNumEntries;++i)udpPort(t->table[i].dwOwningPid,ntohs(static_cast<u_short>(t->table[i].dwLocalPort)));})||any;
+ any=table(AF_INET6,udp,[&](BYTE* b){auto t=reinterpret_cast<MIB_UDP6TABLE_OWNER_PID*>(b);for(DWORD i=0;i<t->dwNumEntries;++i)udpPort(t->table[i].dwOwningPid,ntohs(static_cast<u_short>(t->table[i].dwLocalPort)));})||any;
  out.netRead=any;
 }
 NetworkCounters readAdapters(){
@@ -172,8 +178,9 @@ void readCounts(Reading& out){
  readThreadStates(out);
 }
 // Visible top-level windows by process; Windows marks a window not responding after about 5 s without an answer.
+// It then lays a "Ghost" window of Desktop Window Manager over it: skipped, or that program would be named instead of the hung one.
 void readWindows(Reading& out){
- out.windowsRead=EnumWindows([](HWND w,LPARAM p)->BOOL{if(!IsWindowVisible(w)||GetWindow(w,GW_OWNER))return TRUE;DWORD pid=0;GetWindowThreadProcessId(w,&pid);if(!pid)return TRUE;
+ out.windowsRead=EnumWindows([](HWND w,LPARAM p)->BOOL{if(!IsWindowVisible(w)||GetWindow(w,GW_OWNER))return TRUE;wchar_t kind[8]{};if(GetClassNameW(w,kind,8)&&!wcscmp(kind,L"Ghost"))return TRUE;DWORD pid=0;GetWindowThreadProcessId(w,&pid);if(!pid)return TRUE;
   auto& map=*reinterpret_cast<std::map<DWORD,bool>*>(p);auto& hung=map[pid];hung=hung||IsHungAppWindow(w);return TRUE;},reinterpret_cast<LPARAM>(&out.windows))!=FALSE;
 }
 void readServices(Reading& out){

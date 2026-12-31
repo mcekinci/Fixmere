@@ -6,6 +6,7 @@
 #include "registry_viewer.hpp"
 #include "account_recovery_ui.hpp"
 #include "progress_card.hpp"
+#include "stay_awake.hpp"
 #include <atomic>
 #include <dbt.h>
 #include <memory>
@@ -20,7 +21,7 @@ static int step=0,tone=0;static void recoveryLayout(HWND w);
 static recovery_report::SessionSave sessionReport;
 struct Install{std::wstring windows;offline_windows::Facts facts;bool running=false,locked=false;};
 static std::vector<Install> installs;static std::vector<offline_windows::Check> checks;
-struct Diagnosis {Install install;int recommended=0;bool blankCode=false;std::vector<offline_windows::Check> result;std::atomic<bool>done{false};bool failed=false;};
+struct Diagnosis {Install install;int recommended=0;std::vector<offline_windows::Check> result;std::atomic<bool>done{false};bool failed=false;};
 static std::shared_ptr<Diagnosis> diagnosis;static bool closeAfterDiagnosis=false;
 static void diagnosisEnabled(HWND w,bool yes){for(int id:{20,30,205,206,207,209,214,220,221})EnableWindow(GetDlgItem(w,id),yes);}
 static std::wstring text(HWND c){int n=GetWindowTextLengthW(c);std::wstring s(n+1,L'\0');GetWindowTextW(c,s.data(),n+1);s.resize(n);return s;}
@@ -35,7 +36,7 @@ static int statusHeight(HWND w,int width,const std::wstring& message){
 }
 // The activity bar under the status banner (no total is known): the shared indeterminate bar, swept by timer 4.
 static int busySweep=0;static void busyBar(HWND w,bool on){busySweep=0;ShowWindow(progress,on?SW_SHOWNA:SW_HIDE);if(on)SetTimer(w,4,120,nullptr);else KillTimer(w,4);}
-static void say(int level,const std::wstring&message){tone=sessionReport.pending&&level<2?2:level;const auto display=sessionReport.pending?message+L" Session report could not be saved. Use Export session report.":message;SetWindowTextW(statusLabel,display.c_str());
+static void say(int level,const std::wstring&message){tone=sessionReport.pending&&level<2?2:level;const auto display=sessionReport.pending?message+L" Session report could not be saved. Use Export session report.":message;SetWindowTextW(statusLabel,display.c_str());ui::named(statusLabel,display.c_str());
  const HWND w=GetParent(statusLabel);RECT client{},banner{};
  GetClientRect(w,&client);GetClientRect(statusLabel,&banner);
  if(ui::d(statusHeight(w,MulDiv(client.right,96,ui::dpi)-48,display))!=banner.bottom)recoveryLayout(w);
@@ -84,9 +85,11 @@ static void addMbr2GptLogs(const std::wstring& output){
  writeUTF8(output,text,true);}
 // Windows PE has no program registered for text files: fall back to Notepad.
 static bool openText(HWND w,const std::wstring& path){
- if(reinterpret_cast<INT_PTR>(ShellExecuteW(w,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32)return true;
+ if(ui::openOutside(w,path))return true;
  wchar_t system[MAX_PATH]{};if(!GetSystemDirectoryW(system,MAX_PATH))return false;
- return reinterpret_cast<INT_PTR>(ShellExecuteW(w,L"open",(std::wstring(system)+L"\\notepad.exe").c_str(),(L"\""+path+L"\"").c_str(),nullptr,SW_SHOWNORMAL))>32;}
+ const auto notepad=std::wstring(system)+L"\\notepad.exe",file=L"\""+path+L"\"";
+ SHELLEXECUTEINFOW s{sizeof(s)};s.hwnd=w;s.fMask=SEE_MASK_NOASYNC|SEE_MASK_FLAG_NO_UI;s.lpVerb=L"open";s.lpFile=notepad.c_str();s.lpParameters=file.c_str();s.nShow=SW_SHOWNORMAL;
+ return ui::shellRun(s);}
 static bool bcdEditChoice(){const int o=chosen();return o<=-6&&o>=-8;}
 static bool registryChoice(){return chosen()==-3;}
 static bool uefiChoice(){const int o=chosen();return o==-1||o==-4||(bcdEditChoice()&&fs.File(StorePath(text(sourceEdit),true)));} // a BCD edit works on the store that is there
@@ -94,6 +97,9 @@ static bool sourceChoice(){return bootChoice()||registryChoice()||chosen()==int(
 static bool repairChoice(){return bootChoice()||registryChoice()||chosen()==-11||(!gptChoice()&&IsRepair(Operation(chosen())));}
 static bool sfcChoice(){return chosen()==int(Operation::VerifyFiles)||chosen()==int(Operation::RepairFiles);}
 static int choiceOf(int op){for(int i=0;i<int(std::size(choices));++i)if(choices[i].op==op)return i;return 0;}
+static bool diskCheck(){return chosen()==int(Operation::CheckDisk)||chosen()==int(Operation::CheckSurface);}
+// What the result of CHKDSK means; its own numbers say little.
+static std::wstring diskCheckResult(DWORD code){return code==0?L"CHKDSK found no errors on this drive.":code==1?L"CHKDSK found errors and repaired them.":code==2?L"CHKDSK cleaned up the drive, or found something it did not repair. Read the output.":code==3?L"CHKDSK could not check or repair this drive. Another program may be using it. Read the output.":L"CHKDSK ended with exit code "+std::to_wstring(code)+L". Read the output.";}
 static std::wstring logSuffix(){return sfcChoice()?L".sfc.log":chosen()==int(Operation::CheckDisk)||chosen()==int(Operation::CheckSurface)?L".chkdsk.log":L".dism.log";}
 // Repair source for DISM: another Windows found in step 1 (not the one being repaired) fills an empty field, so nobody has to browse
 // for it; the usual checks still run before anything starts. Choosing another operation clears only the value Fixmere filled in.
@@ -294,6 +300,13 @@ static void drawStatus(DRAWITEMSTRUCT*p){ui::banner(p->hDC,p->rcItem,tone,text(s
 // ---------- step 2: diagnosis ----------
 // The repair that fits the worst finding, in the order a technician fixes things: boot, file system, files, updates.
 static constexpr int SelectBootMode=-12;
+static bool noBootCode(const std::wstring& windows,FileSystem& files=fs){
+ unsigned long disk=0;bool mbr=false;std::wstring error;
+ return files.DiskOf(windows,disk,mbr,error)&&mbr&&files.BlankBootCode(disk);
+}
+static void checkBootCode(std::vector<offline_windows::Check>& checks,const std::wstring& windows,FileSystem& files=fs){
+ if(noBootCode(windows,files))checks.push_back({L"MBR boot code",L"The first sector of this Windows disk has no boot code, so a BIOS PC cannot start from it.",offline_windows::Bad});
+}
 static int suggestion(const std::vector<offline_windows::Check>&c,const std::wstring&windows,FileSystem& files=fs){
  if(c.size()<5)return int(Operation::VerifyFiles);
  unsigned long disk=0;bool mbr=false;std::wstring error;
@@ -302,7 +315,7 @@ static int suggestion(const std::vector<offline_windows::Check>&c,const std::wst
   if(mbr)return -2;
   return -1;
  }
- if(files.DiskOf(windows,disk,mbr,error)&&mbr&&files.BlankBootCode(disk))return -9; // the boot files are fine but the disk's MBR has no code
+ if(noBootCode(windows,files))return -9; // the boot files are fine but the disk's MBR has no code
  if(c[4].level==offline_windows::Warn)return int(Operation::CheckDisk);if(c[2].level==offline_windows::Bad&&!registry_restore::plan(windows,windows+L"\\System32\\config\\RegBack").steps.empty())return -3; // damaged hives with usable backups
  if(c[1].level==offline_windows::Bad||c[2].level==offline_windows::Bad)return int(Operation::RepairFiles);if(c[3].level==offline_windows::Warn)return int(Operation::RevertPending);return int(Operation::VerifyFiles);}
 // Fixmere Crash Analyzer, beside this tool in Apps\Support\<arch>.
@@ -317,7 +330,7 @@ static void diagnose(HWND w){if(diagnosis||child)return;const auto*i=current();i
  try{std::thread([run,system]{try{
   if(!run->install.facts.registrySpaceAdvice.empty())run->install.facts=offline_windows::read(run->install.windows);
   run->result=offline_windows::diagnose(run->install.windows,run->install.facts,system);run->recommended=suggestion(run->result,run->install.windows);
-  unsigned long disk=0;bool mbr=false;std::wstring error;run->blankCode=fs.DiskOf(run->install.windows,disk,mbr,error)&&mbr&&fs.BlankBootCode(disk);}catch(...){run->failed=true;}run->done=true;}).detach();}
+  checkBootCode(run->result,run->install.windows);}catch(...){run->failed=true;}run->done=true;}).detach();}
  catch(...){KillTimer(w,2);say(3,L"The checks could not start. Try Check again.");return;}
  diagnosis=run;diagnosisEnabled(w,false);say(0,L"Checking "+i->facts.product+L" on "+i->windows.substr(0,2)+L"... (read-only)");busyBar(w,true);
 }
@@ -330,7 +343,6 @@ static void finishDiagnosis(HWND w){if(!diagnosis||!diagnosis->done.load())retur
   install.facts=i.facts;fillInstalls();SendMessageW(installList,LB_SETCURSEL,selected,0);break;
  }
  checks=std::move(run->result);int bad=0,warn=0;for(auto&c:checks){SendMessageW(checkList,LB_ADDSTRING,0,(LPARAM)(c.name+L": "+c.detail).c_str());bad+=c.level==offline_windows::Bad;warn+=c.level==offline_windows::Warn;}
- if(run->blankCode){SendMessageW(checkList,LB_ADDSTRING,0,(LPARAM)L"MBR boot code: The first sector of this Windows disk has no boot code, so a BIOS PC cannot start from it.");++bad;}
  SetWindowTextW(checkLabel,(L"Checks for "+i.facts.product+L" on "+i.windows.substr(0,2)).c_str());
  auto count=[](int n,const wchar_t*one,const wchar_t*many){return std::to_wstring(n)+L" "+(n==1?one:many);};
  if(bad)say(3,count(bad,L"problem",L"problems")+(warn?L" and "+count(warn,L"warning",L"warnings"):L"")+L" found. Next suggests a repair.");else if(warn)say(2,count(warn,L"warning",L"warnings")+L" found. Nothing looks broken, but check the warnings.");else say(1,L"No problems found. This Windows looks healthy from the outside.");
@@ -364,7 +376,7 @@ static bool plan(Command& command,std::wstring& prefix,std::wstring& description
  description=ok?L"Offline Windows: "+text(targetEdit)+L"\r\n\r\n"+command.Line()+L"\r\n\r\n"+command.facts+L"\r\n\r\nReport prefix: "+prefix:error;return ok;
 }
 // A repair can run for hours: keep the PC awake (a sleeping laptop can drop the USB disk) and show it on the taskbar.
-static void servicing(HWND w,bool running){SetThreadExecutionState(running?ES_CONTINUOUS|ES_SYSTEM_REQUIRED:ES_CONTINUOUS);if(running)progress_card::taskbarProgress(w,0,0,TBPF_INDETERMINATE);}
+static void servicing(HWND w,bool running){stay_awake::set(running);if(running)progress_card::taskbarProgress(w,0,0,TBPF_INDETERMINATE);}
 static void enabled(HWND w,bool yes){for(int id:{21,22,201,204,205,206,208,209,211,212,213,216,217,240,241,242,243,244,245})EnableWindow(GetDlgItem(w,id),yes);if(yes)modes(w);}
 static report_io::Outcome outcome;
 static std::wstring readTail(){return report_io::Tail(outputPath);}
@@ -376,7 +388,7 @@ static void showTail(){auto tail=readTail();const auto shown=text(previewEdit);i
   const int first=int(SendMessageW(previewEdit,EM_GETFIRSTVISIBLELINE,0,0));SendMessageW(previewEdit,WM_SETREDRAW,FALSE,0);SendMessageW(previewEdit,EM_SETSEL,(WPARAM)shown.size(),(LPARAM)-1);SendMessageW(previewEdit,EM_REPLACESEL,FALSE,(LPARAM)(tail.c_str()+shown.size()));
   if(follow)SendMessageW(previewEdit,EM_SCROLLCARET,0,0);else{SendMessageW(previewEdit,EM_SETSEL,from,to);SendMessageW(previewEdit,EM_LINESCROLL,0,first-int(SendMessageW(previewEdit,EM_GETFIRSTVISIBLELINE,0,0)));}
   SendMessageW(previewEdit,WM_SETREDRAW,TRUE,0);InvalidateRect(previewEdit,nullptr,FALSE);return;}
- SetWindowTextW(previewEdit,tail.c_str());SendMessageW(previewEdit,EM_SETSEL,(WPARAM)-1,(LPARAM)-1);SendMessageW(previewEdit,EM_SCROLLCARET,0,0);}
+ SetWindowTextW(previewEdit,tail.c_str());SendMessageW(previewEdit,EM_SETSEL,(WPARAM)tail.size(),(LPARAM)tail.size());SendMessageW(previewEdit,EM_SCROLLCARET,0,0);}
 // A tool that loaded this disk's BCD store and then stopped (MBR2GPT does, on a boot entry it cannot read) leaves it
 // loaded and locked until a restart. Unloads only that store; RegUnLoadKey refuses while any handle is still open.
 static void releaseStore(const std::wstring& store){
@@ -484,6 +496,14 @@ static void finishRepair(HWND w){
  if(!job->description.empty())SetWindowTextW(previewEdit,job->description.c_str());
  if(!job->message.empty())say(job->level,job->message);
  repairJob.reset();recoveryLayout(w);
+}
+// X: in Fixmere PE is a RAM disk: backups saved there are gone after the restart that tests the repair.
+static bool (*inFixmerePE)()=pe_keyboard::isPE; // tests replace it
+static const wchar_t temporaryFolderMessage[]=L"In Fixmere PE the X: drive is temporary and is lost at restart. Choose a report folder on a USB stick or another disk, so the boot backups survive.";
+static bool temporaryFolder(const std::wstring& folder){
+ if(!inFixmerePE())return false;
+ wchar_t drive[8]{};const auto ramDisk=GetEnvironmentVariableW(L"SystemDrive",drive,_countof(drive))==2?FinalPath(std::wstring(drive)+L"\\"):L"";
+ return ramDisk.empty()||FinalPath(folder).rfind(ramDisk,0)==0;
 }
 static bool repairFolder(std::wstring& folder){
  if(!SafeLocal(folder)||!fs.Directory(folder)||!fs.NoReparse(folder))return false;
@@ -838,6 +858,7 @@ static void editBcd(HWND w){
  const auto edit=operation==-6?BcdEdit::RemoveDead:operation==-7?BcdEdit::SafeModeOn:BcdEdit::SafeModeOff;
  startRepair(w,job,[root,system,label,edit](RepairJob& preview){
   if(!repairFolder(preview.folder)){preview.message=L"Choose an existing local report folder first.";return;}
+  if(temporaryFolder(preview.folder)){preview.message=temporaryFolderMessage;return;}
   Target target;std::wstring rootIdentity,tool;
   if(!fs.WinPE()){preview.message=L"Boot configuration changes are available only in WinPE.";return;}
   if(!ValidateWindows(fs,preview.target,target,preview.message)||!ValidBootRoot(fs,root,rootIdentity,preview.message)||
@@ -973,7 +994,7 @@ static void execute(HWND w){
 #ifdef FIXMERE_READ_ONLY_UI
  (void)w;return;
 #endif
-if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuildPending();return;}if(registryChoice()){restoreRegistry(w);return;}if(bcdEditChoice()){editBcd(w);return;}Command c;std::wstring prefix,description;if(!plan(c,prefix,description)){SetWindowTextW(previewEdit,description.c_str());say(3,L"This cannot start yet. The reason is shown below.");return;}
+if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuildPending();return;}if(registryChoice()){restoreRegistry(w);return;}if(bcdEditChoice()){editBcd(w);return;}Command c;std::wstring prefix,description;if(!plan(c,prefix,description)){SetWindowTextW(previewEdit,description.c_str());say(3,L"This cannot start yet. "+description);return;}
  bool hasSource=sourceChoice();ReviewedDirectory targetGuard(text(targetEdit)),sourceGuard(hasSource?text(sourceEdit):L"");
  auto targetIdentity=targetGuard.identity,bootIdentity=sourceGuard.identity;
  if(targetIdentity.empty()||targetIdentity!=c.targetIdentity||(hasSource&&(bootIdentity.empty()||bootIdentity!=c.sourceIdentity))){say(3,L"The selected folder changed or could not be pinned. Nothing was started.");return;}
@@ -1000,12 +1021,7 @@ if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuild
    say(3,L"Choose a report folder outside the boot files being repaired.");return;
   }
  }
- if(boot&&pe_keyboard::isPE()){ // X: in Fixmere PE is a RAM disk: backups saved there are gone after the restart that tests the repair
-  wchar_t drive[8]{};const auto ramDisk=GetEnvironmentVariableW(L"SystemDrive",drive,_countof(drive))==2?FinalPath(std::wstring(drive)+L"\\"):L"";
-  if(ramDisk.empty()||FinalPath(text(folderEdit)).rfind(ramDisk,0)==0){
-   say(3,L"In Fixmere PE the X: drive is temporary and is lost at restart. Choose a report folder on a USB stick or another disk, so the boot backups survive.");return;
-  }
- }
+ if(boot&&temporaryFolder(text(folderEdit))){say(3,temporaryFolderMessage);return;}
  const auto privatePrefix=recovery_report::detailPrefix(prefix);
  if(privatePrefix.empty()||!recovery_report::prepareDetails(privatePrefix)){say(3,L"The local diagnostic log folder is unavailable. Nothing was started.");return;}
  const auto candidate=prefix+L".report.txt";
@@ -1053,6 +1069,8 @@ if(child||repairJob||selection()<0)return;if(!finishStoreRebuild(w)){showRebuild
   DeleteProcThreadAttributeList(si.lpAttributeList);CloseHandle(input);CloseHandle(output);
   writeUTF8(reportPath,error+L"\r\n",true);say(3,error);return;
  }
+ // CHKDSK needs the drive to itself, so the folder that was reviewed cannot stay open. It is named by its drive letter anyway.
+ if(diskCheck())if(const HANDLE held=targetGuard.release();held!=INVALID_HANDLE_VALUE)CloseHandle(held);
  PROCESS_INFORMATION pi{};BOOL ok=setup&&CreateProcessW(c.tool.c_str(),line.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW|EXTENDED_STARTUPINFO_PRESENT,nullptr,workingDirectory.c_str(),&si.StartupInfo,&pi);DWORD failure=GetLastError();if(initialized)DeleteProcThreadAttributeList(si.lpAttributeList);CloseHandle(input);CloseHandle(output);
  runningLine=c.Line();runningLabel=choices[selection()].label;
  if(!ok){writeUTF8(reportPath,L"CreateProcess failed: "+std::to_wstring(failure)+L"\r\n",true);ran(runningLine,L"could not start ("+std::to_wstring(failure)+L")");say(3,L"The tool could not start. See the report.");recoveryLayout(w);return;}
@@ -1097,8 +1115,8 @@ static void recoveryLayout(HWND w){RECT r;GetClientRect(w,&r);int width=MulDiv(r
  if(choose){ui::card(w,24,y,span,end-y);ui::place(listLabel,cx,y+16,inner-320,24);ui::place(GetDlgItem(w,20),cx+inner-180,y+10,180,34);const bool guide=needsGuide()&&!discovery;show(guideLabel,guide);const int listH=guide?std::min(end-y-68,std::max(1,int(installs.size()))*78+8):end-y-68;ui::place(installList,cx-6,y+56,inner+12,listH);if(guide){ui::place(guideLabel,cx,y+56+listH+16,inner,std::max(0,end-y-56-listH-28));InvalidateRect(guideLabel,nullptr,FALSE);}}
  if(!choose)show(guideLabel,false);
  if(checking){ui::card(w,24,y,span,end-y);int right=inner; /* buttons run left to right: check again, registry, crash dumps */if(dumps){right-=196;ui::place(GetDlgItem(w,214),cx+right,y+10,196,34);right-=8;}right-=160;ui::place(GetDlgItem(w,209),cx+right,y+10,160,34);right-=8+124;ui::place(GetDlgItem(w,207),cx+right,y+10,124,34);ui::place(checkLabel,cx,y+16,right-16,24);ui::place(checkList,cx-6,y+52,inner+12,end-y-62);}
- if(repairing){ui::card(w,24,y,span,214);ui::place(modeLabel,cx,y+14,inner,22);{const int pw=(inner-4*8)/ProblemCount;for(int i=0;i<ProblemCount;++i)ui::place(problemButtons[i],cx+i*(pw+8),y+42,pw,34);}ui::place(taskCombo,cx,y+86,inner,220);y+=44;const int half=(inner-24)/2;ui::place(sourceLabel,cx,y+88,half,22);ui::place(sourceEdit,cx,y+116,half-108,32);ui::place(GetDlgItem(w,21),cx+half-100,y+116,100,32);
-  ui::place(folderLabel,cx+half+24,y+88,half,22);ui::place(folderEdit,cx+half+24,y+116,half-108,32);ui::place(GetDlgItem(w,22),cx+inner-100,y+116,100,32);y+=182;ui::card(w,24,y,span,end-y);ui::place(previewEdit,40,y+12,span-32,std::max(24,end-y-24));}
+ if(repairing){const bool low=end-y<360; /* 200% on a small screen: labels beside their boxes, so the explanation and the tool's output stay readable */const int up=low?28:0;show(modeLabel,!low);ui::card(w,24,y,span,low?148:214);ui::place(modeLabel,cx,y+14,inner,22);{const int pw=(inner-4*8)/ProblemCount;for(int i=0;i<ProblemCount;++i)ui::place(problemButtons[i],cx+i*(pw+8),y+42-up,pw,34);}ui::place(taskCombo,cx,y+86-up,inner,220);y+=44-up;const int half=(inner-24)/2;const int row=low?y+88:y+116,beside=low?122:0;ui::place(sourceLabel,cx,low?row+5:y+88,low?118:half,22);ui::place(sourceEdit,cx+beside,row,half-108-beside,32);ui::place(GetDlgItem(w,21),cx+half-100,row,100,32);
+  ui::place(folderLabel,cx+half+24,low?row+5:y+88,low?118:half,22);ui::place(folderEdit,cx+half+24+beside,row,half-108-beside,32);ui::place(GetDlgItem(w,22),cx+inner-100,row,100,32);y+=low?144:182;ui::card(w,24,y,span,end-y);ui::place(previewEdit,40,y+12,span-32,std::max(24,end-y-24));}
  ui::place(statusLabel,24,84,span,bannerHeight);ui::place(progress,24,bottom-14,span,8);
  /* one action row in workflow order: back, then the main action (primary), then what follows a run */
  ui::actionBar(w,bottom-12);{int x=24;for(int id:{206,205,int(OpenFixes),201,202,203,204,208,217}){HWND c=GetDlgItem(w,id);if(!(GetWindowLongW(c,GWL_STYLE)&WS_VISIBLE))continue;const int wide=std::max(id==205||id==201||id==OpenFixes?160:id==206?96:116,ui::fitButton(c));ui::place(c,x,bottom,wide,38);x+=wide+8;}}
@@ -1112,6 +1130,13 @@ static RECT recoveryBounds(RECT bounds){
   return ui::fitWindowBounds(bounds,monitor.rcWork);
  return bounds;
 }
+static bool working(){return diagnosis||discovery||repairJob||child;}
+// Work ended: screen readers hear the result, and a focus lost to a control that was disabled comes back.
+static void settled(HWND w){
+ if(ui::lostFocus(w))for(int id:{step==0?220:step==1?221:201,205,206,20})if(const HWND c=GetDlgItem(w,id);IsWindowEnabled(c)&&(GetWindowLongPtrW(c,GWL_STYLE)&WS_VISIBLE)){SetFocus(c);break;}
+ ui::announce(statusLabel,text(statusLabel).c_str());
+}
+static void collect(HWND w,void(*finish)(HWND)){const bool was=working();finish(w);if(was&&!working()&&IsWindow(w))settled(w);}
 static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT painted=0;ui::paintSurface(w,msg,painted))return painted;switch(msg){case WM_CREATE:{ui::init(w);ui::surface(w);nativeProcess=native();heading=ui::text(w,L"Windows Recovery",1,ui::title);subtitle=ui::text(w,L"",2);ui::secondary(subtitle);for(auto c:{heading,subtitle})SetPropW(c,L"FixmereCanvas",(HANDLE)1);
  stepper=CreateWindowW(L"STATIC",L"Steps",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)40,nullptr,nullptr);statusLabel=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,w,(HMENU)6,nullptr,nullptr);
  listLabel=ui::text(w,L"Windows installations on this computer",3,ui::section,SS_ENDELLIPSIS);checkLabel=ui::text(w,L"Checks",7,ui::section,SS_ENDELLIPSIS);modeLabel=ui::text(w,L"What is wrong with this Windows?",8,ui::section); // a long name ends in ... instead of losing words
@@ -1119,7 +1144,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pai
  installList=CreateWindowW(L"LISTBOX",L"Windows installations",WS_CHILD|WS_TABSTOP|WS_VSCROLL|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,0,0,1,1,w,(HMENU)220,nullptr,nullptr);
  checkList=CreateWindowW(L"LISTBOX",L"Checks",WS_CHILD|WS_TABSTOP|WS_VSCROLL|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,0,0,1,1,w,(HMENU)221,nullptr,nullptr);for(auto l:{installList,checkList})ui::modern(l);
  targetEdit=edit(w,210);sourceLabel=ui::text(w,L"Repair source",4,ui::section);sourceEdit=edit(w,211);SendMessageW(sourceEdit,EM_SETCUEBANNER,TRUE,(LPARAM)L"Another Windows folder, or choose one");
- folderLabel=ui::text(w,L"Report folder (persistent storage in WinPE)",5,ui::section);folderEdit=edit(w,212);previewEdit=edit(w,215,true);ui::autoScroll(previewEdit);modeCombo=combo(w,213);
+ folderLabel=ui::text(w,L"Report folder",5,ui::section);folderEdit=edit(w,212);previewEdit=edit(w,215,true);ui::autoScroll(previewEdit);modeCombo=combo(w,213);
  for(auto&choice:choices)SendMessageW(modeCombo,CB_ADDSTRING,0,(LPARAM)choice.label);SendMessageW(modeCombo,CB_SETCURSEL,0,0);ShowWindow(modeCombo,SW_HIDE);
  for(int i=0;i<ProblemCount;++i)problemButtons[i]=ui::button(w,problemNames[i],ProblemFirst+i);taskCombo=combo(w,TaskPick);ui::button(w,L"Repair this Windows in Fixmere Repair",OpenFixes,true);ShowWindow(GetDlgItem(w,OpenFixes),SW_HIDE);syncPicker();
  ui::button(w,L"Another location...",20);ui::button(w,L"Choose...",21);ui::button(w,L"Change...",22);ui::button(w,L"Find again",30);ui::button(w,L"Check again",207);ui::button(w,L"Registry Viewer",209);ui::button(w,L"Open crash dumps",214);ui::button(w,L"Undo all",208);ui::button(w,L"Copy summary",217);ui::button(w,L"Run diagnostic",201,true);ui::button(w,L"Export result",204);ui::button(w,L"Open report",202);ui::button(w,L"Open output",203);ui::button(w,L"Next: Diagnose",205,true);ui::button(w,L"‹  Back",206);
@@ -1156,7 +1181,7 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pai
   switch(id){case 20:addBrowsed(w);break;case 21:chooseSource(w);break;case 22:browse(w,folderEdit);break;case 30:discover(w);break;case 207:diagnose(w);InvalidateRect(checkList,nullptr,TRUE);break;case 208:undoAll(w);break;case 217:copySummary(w);break;case 214:openDumps(w);break;case 209:if(auto*i=current();i&&!viewer::open(w,i->windows,i->facts.product+L" on "+i->windows.substr(0,2)))say(2,L"The registry viewer is still reading the previous Windows. Press Registry viewer again when it has finished.");break;case 205:if(!text(targetEdit).empty())setStep(w,step+1);break;case 206:setStep(w,step-1);break;
    case 201:execute(w);break;case 204:exportOutcome(w);break;case 202:{const auto open=sessionReport.openPath(reportPath);if(!open.empty()&&!openText(w,open))say(2,L"Windows could not open "+open+L".");break;}case 203:if(!outputPath.empty()&&!openText(w,outputPath))say(2,L"Windows could not open "+outputPath+L".");break;}return 0;}
  case WM_DEVICECHANGE:if(wp==DBT_DEVICEARRIVAL||wp==DBT_DEVICEREMOVECOMPLETE)SetTimer(w,41,1500,nullptr);return TRUE;
- case WM_TIMER:if(wp==41){KillTimer(w,41);if(step==0&&!discovery&&!diagnosis&&!child&&!repairJob&&session.empty()&&runs.empty()&&sessionPath.empty())discover(w);return 0;}if(wp==4){busySweep=(busySweep+60)%1000;InvalidateRect(progress,nullptr,FALSE);return 0;}if(wp==2){finishDiagnosis(w);return 0;}if(wp==3){finishDiscovery(w);return 0;}if(wp==5){finishRepair(w);return 0;}if(child){showTail();if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){DWORD code=ERROR_GEN_FAILURE;if(!GetExitCodeProcess(child,&code))code=ERROR_GEN_FAILURE;CloseHandle(child);child=nullptr;if(servicingTarget!=INVALID_HANDLE_VALUE)CloseHandle(servicingTarget);if(servicingSource!=INVALID_HANDLE_VALUE)CloseHandle(servicingSource);servicingTarget=servicingSource=INVALID_HANDLE_VALUE;const auto movedStore=freshKept;KillTimer(w,1);busyBar(w,false);servicing(w,false);progress_card::taskbarProgress(w,0,0,code?TBPF_ERROR:TBPF_NOPROGRESS);progress_card::flashIfAway(w);if(freshFiles){
+ case WM_TIMER:if(wp==41){KillTimer(w,41);if(step==0&&!discovery&&!diagnosis&&!child&&!repairJob&&session.empty()&&runs.empty()&&sessionPath.empty())discover(w);return 0;}if(wp==4){busySweep=(busySweep+60)%1000;InvalidateRect(progress,nullptr,FALSE);return 0;}if(wp==2){collect(w,finishDiagnosis);return 0;}if(wp==3){collect(w,finishDiscovery);return 0;}if(wp==5){collect(w,finishRepair);return 0;}if(child){showTail();if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){DWORD code=ERROR_GEN_FAILURE;if(!GetExitCodeProcess(child,&code))code=ERROR_GEN_FAILURE;CloseHandle(child);child=nullptr;if(servicingTarget!=INVALID_HANDLE_VALUE)CloseHandle(servicingTarget);if(servicingSource!=INVALID_HANDLE_VALUE)CloseHandle(servicingSource);servicingTarget=servicingSource=INVALID_HANDLE_VALUE;const auto movedStore=freshKept;KillTimer(w,1);busyBar(w,false);servicing(w,false);progress_card::taskbarProgress(w,0,0,code?TBPF_ERROR:TBPF_NOPROGRESS);progress_card::flashIfAway(w);if(freshFiles){
   if(!finishStoreRebuild(w))writeUTF8(reportPath,rebuildPendingMessage()+L"\r\n",true);
   else writeUTF8(reportPath,L"The boot rebuild journal was resolved. Saved boot configurations are retained for review.\r\n",true);
  }if(recording){
@@ -1164,8 +1189,9 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){if(LRESULT pai
    journal::finishBootRepair(pending,pendingBootVolume,pendingBootUefi,movedStore);
    if(!pending.note.empty())writeUTF8(reportPath,pending.note+L"\r\n",true);
   }
-  pendingBootVolume.clear();pending.what+=L" (exit code "+std::to_wstring(code)+L")";journal::pin(pending);session.push_back(pending);recording=false;}if(gptChoice())addMbr2GptLogs(outputPath);report_io::Finish(outcome,code,outputPath,[](const std::wstring& value){return writeUTF8(reportPath,value,true);});ran(runningLine,L"exit code "+std::to_wstring(code));bench(runningLabel,L"exit code "+std::to_wstring(code));enabled(w,true);
-  say(code==0?1:2,outcome.persisted?L"The tool finished with exit code "+std::to_wstring(code)+L". The command report is saved. Read the output and check Windows before calling it repaired.":L"The tool finished with exit code "+std::to_wstring(code)+L", but the report could not be saved. Use Export result; the outcome is kept.");EnableWindow(GetDlgItem(w,204),TRUE);showTail();if(readTail()==L"Waiting for tool output...")SetWindowTextW(previewEdit,L"The tool finished without printing any output. Its exit code is shown above.");EnableWindow(GetDlgItem(w,202),TRUE);EnableWindow(GetDlgItem(w,203),TRUE);recoveryLayout(w);if(freshFiles)showRebuildPending();}}return 0;
+  pendingBootVolume.clear();pending.what+=L" (exit code "+std::to_wstring(code)+L")";if(diskCheck()&&(code==0||code>2))pending.changed=false;journal::pin(pending);session.push_back(pending);recording=false;}if(gptChoice())addMbr2GptLogs(outputPath);report_io::Finish(outcome,code,outputPath,[](const std::wstring& value){return writeUTF8(reportPath,value,true);});ran(runningLine,L"exit code "+std::to_wstring(code));bench(runningLabel,L"exit code "+std::to_wstring(code));enabled(w,true);
+  if(diskCheck()&&outcome.persisted)say(code<2?1:code==3?3:2,diskCheckResult(code)+L" The report is saved.");else say(code==0?1:2,outcome.persisted?L"The tool finished with exit code "+std::to_wstring(code)+L". The command report is saved. Read the output and check Windows before calling it repaired.":L"The tool finished with exit code "+std::to_wstring(code)+L", but the report could not be saved. Use Export result; the outcome is kept.");EnableWindow(GetDlgItem(w,204),TRUE);showTail();if(readTail()==L"Waiting for tool output...")SetWindowTextW(previewEdit,L"The tool finished without printing any output. Its exit code is shown above.");EnableWindow(GetDlgItem(w,202),TRUE);EnableWindow(GetDlgItem(w,203),TRUE);recoveryLayout(w);if(freshFiles)showRebuildPending();settled(w);}}return 0;
+ case WM_QUERYENDSESSION:return ui::endSession(w,repairJob||child,L"Windows Recovery is still repairing. Stopping now can leave that Windows half repaired.");
  case WM_CLOSE:if(repairJob){say(2,L"A repair is still in progress. Wait for it to finish before closing.");return 0;}if(viewer::busy()){viewer::closeOwner=true;SendMessageW(viewer::win,WM_CLOSE,0,0);say(2,L"Closing when the read-only registry request finishes.");return 0;}if(discovery){closeAfterDiscovery=true;say(2,L"Closing when the search for Windows installations finishes. Nothing was changed.");return 0;}if(diagnosis){closeAfterDiagnosis=true;say(2,L"Closing when the current read-only checks finish. No repair was started.");return 0;}if(child){say(2,L"A servicing operation is still running. Wait for it to finish before closing.");return 0;}DestroyWindow(w);return 0;case WM_DESTROY:ui::cleanup();PostQuitMessage(0);return 0;}
  return DefWindowProcW(w,msg,wp,lp);}
 static bool routeRecoveryMessage(HWND owner,MSG*message){

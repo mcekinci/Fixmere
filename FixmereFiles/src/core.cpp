@@ -72,7 +72,10 @@ wchar_t* CanonicalDirectory(const wchar_t* path, HANDLE* pinned) {
     auto full = static_cast<wchar_t*>(Allocate(PATH_LIMIT*sizeof(wchar_t)));
     auto extended = static_cast<wchar_t*>(Allocate(PATH_LIMIT*sizeof(wchar_t)));
     if (!full || !extended) { Release(full); Release(extended); SetLastError(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-    DWORD n = GetFullPathNameW(path, PATH_LIMIT, full, nullptr);
+    // An exact path stays as it is: tidying takes a dot or space off the end of a folder name, and names another folder.
+    const bool exact = path && wcsncmp(path, L"\\\\?\\", 4)==0;
+    if (exact) CopyText(full, PATH_LIMIT, path);
+    DWORD n = exact ? Length(path) : GetFullPathNameW(path, PATH_LIMIT, full, nullptr);
     if (!n || n >= PATH_LIMIT-8) { Release(full); Release(extended); SetLastError(ERROR_BAD_PATHNAME); return nullptr; }
     if (full[0]==L'\\' && full[1]==L'\\' && full[2]==L'?') CopyText(extended, PATH_LIMIT, full);
     else if (full[0]==L'\\' && full[1]==L'\\') {
@@ -146,6 +149,7 @@ void SizeText(wchar_t* out, unsigned capacity, ULONGLONG bytes) {
     if (Length(out)+Length(units[unit])<capacity) lstrcatW(out,units[unit]);
 }
 void ErrorText(DWORD error, wchar_t* out, unsigned capacity) {
+    if (error==ERROR_STREAMS_NOT_KEPT) { lstrcpynW(out,L"This file has extra data (a named stream) that the target drive cannot store. The original was kept.",static_cast<int>(capacity)); return; }
     if (!FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM|FORMAT_MESSAGE_IGNORE_INSERTS,nullptr,error,0,out,capacity,nullptr)) {
         CopyText(out,capacity,L"Windows error "); Number(out+Length(out),capacity-Length(out),error);
     }
@@ -158,7 +162,22 @@ bool DeleteOpened(HANDLE handle) {
     if (SetFileInformationByHandle(handle,static_cast<FILE_INFO_BY_HANDLE_CLASS>(21),&extended,sizeof(extended))) return true; // FileDispositionInfoEx
     DWORD error=GetLastError();
     if (error!=ERROR_INVALID_PARAMETER && error!=ERROR_NOT_SUPPORTED && error!=ERROR_INVALID_FUNCTION) return false;
-    FILE_DISPOSITION_INFO remove={TRUE}; return SetFileInformationByHandle(handle,FileDispositionInfo,&remove,sizeof(remove))!=FALSE;
+    FILE_DISPOSITION_INFO remove={TRUE}; if (SetFileInformationByHandle(handle,FileDispositionInfo,&remove,sizeof(remove))) return true;
+    // FAT and exFAT: the read-only mark has to go first. It comes back when the item stays.
+    error=GetLastError(); FILE_BASIC_INFO info={};
+    if (error==ERROR_ACCESS_DENIED && GetFileInformationByHandleEx(handle,FileBasicInfo,&info,sizeof(info)) && (info.FileAttributes&FILE_ATTRIBUTE_READONLY)) {
+        // By its path: ReOpenFile refuses folders there. The caller's handle keeps the item from being renamed or swapped meanwhile.
+        auto path=static_cast<wchar_t*>(Allocate(PATH_LIMIT*sizeof(wchar_t))); const DWORD length=path ? GetFinalPathNameByHandleW(handle,path,PATH_LIMIT,VOLUME_NAME_GUID) : 0;
+        HANDLE marks=length && length<PATH_LIMIT ? CreateFileW(path,FILE_READ_ATTRIBUTES|FILE_WRITE_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr) : INVALID_HANDLE_VALUE;
+        Release(path);
+        if (marks!=INVALID_HANDLE_VALUE) {
+            FILE_BASIC_INFO plain={}; plain.FileAttributes=info.FileAttributes&~static_cast<DWORD>(FILE_ATTRIBUTE_READONLY); if (!plain.FileAttributes) plain.FileAttributes=FILE_ATTRIBUTE_NORMAL;
+            bool ok=SetFileInformationByHandle(marks,FileBasicInfo,&plain,sizeof(plain))!=FALSE;
+            if (ok && !SetFileInformationByHandle(handle,FileDispositionInfo,&remove,sizeof(remove))) { ok=false; error=GetLastError(); plain.FileAttributes=info.FileAttributes; SetFileInformationByHandle(marks,FileBasicInfo,&plain,sizeof(plain)); }
+            CloseHandle(marks); if (ok) return true;
+        }
+    }
+    SetLastError(error); return false;
 }
 // Locks and dismounts a volume so it can be unplugged.
 // Eject is best effort: USB disks often refuse it, and a dismounted volume is already safe.
